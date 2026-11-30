@@ -1,0 +1,6 @@
+axiom Document
+terminal LEFT
+terminal RIGHT
+
+Document = Group*
+Group = LEFT Document RIGHT

@@ -3,6 +3,8 @@ resolver = "2"
 members = [
     "crates/calculator",
     "crates/convergence",
+    "crates/pyglot-lab",
+    "crates/token-source",
 ]
 
 [workspace.package]

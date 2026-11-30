@@ -1,0 +1,9 @@
+[package]
+name = "token-source"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+pyglot.workspace = true

@@ -1,0 +1,21 @@
+axiom Value
+terminal LBRACE
+terminal RBRACE
+terminal LBRACKET
+terminal RBRACKET
+terminal COMMA
+terminal COLON
+terminal STRING
+terminal NUMBER
+terminal TRUE
+terminal FALSE
+terminal NULL
+
+# Every JSON value kind is valid as a complete top-level input.
+Value = Object | Array | STRING | NUMBER | TRUE | FALSE | NULL
+# Optional contents admit empty objects and arrays without a trailing comma.
+Object = LBRACE Members? RBRACE
+Members = Member (COMMA Member)*
+Member = STRING COLON Value
+Array = LBRACKET Elements? RBRACKET
+Elements = Value (COMMA Value)*
