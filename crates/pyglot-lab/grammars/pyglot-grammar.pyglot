@@ -1,0 +1,25 @@
+axiom Grammar
+terminal IDENT
+terminal STRING
+terminal EQUALS
+terminal PIPE
+terminal LPAREN
+terminal RPAREN
+terminal OPTIONAL
+terminal STAR
+terminal PLUS
+terminal NEWLINE
+terminal COMMENT
+
+Grammar = NEWLINE* Line NEWLINE (Line NEWLINE)*
+Line = Statement COMMENT? | COMMENT
+Statement = HeaderDeclaration | RuleDefinition
+HeaderDeclaration = DeclarationKind DeclarationName
+DeclarationKind = IDENT
+DeclarationName = IDENT
+RuleDefinition = IDENT EQUALS Expression
+Expression = Sequence (PIPE Sequence)*
+Sequence = Postfix+
+Postfix = Atom Quantifier?
+Atom = IDENT | STRING | LPAREN Expression RPAREN
+Quantifier = OPTIONAL | STAR | PLUS

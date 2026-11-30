@@ -1,30 +1,97 @@
-# Neovim JSON validation with generated Pyglot plans
+# Pyglot editor workbench
 
-This prototype validates the current whole JSON buffer with `pyglot-lab parse`. It reads the authored [JSON grammar](../../crates/pyglot-lab/grammars/json.pyglot) and [JSON lexer](../../crates/pyglot-lab/grammars/json.lex), builds a generated scanner plan and a generated ELR(1) parser plan, and sends the buffer as target input on stdin. The editor path does not call `pyglot::json::parse` or use the handwritten JSON lexer. It checks syntax acceptance only; it does not construct JSON values, provide partial trees, or claim incremental parsing or Tree-sitter compatibility.
+This experiment exposes one shared analysis engine through two Neovim backends:
 
-From the examples workspace root, build the generic lab executable:
+- **LSP**: a persistent Rust `pyglot-lsp` process attached with Neovim's built-in client. It publishes syntax diagnostics and standard `textDocument/semanticTokens/full` and `textDocument/documentSymbol` results.
+- **Native**: an optional `nvim-oxi` Rust shared library called synchronously from a thin Lua buffer/presentation wrapper.
+
+Both backends use `pyglot-lab::analysis::DefinitionCache` and authored `.pyglot` grammar plus `.lex` source to generate scanners and ELR parsers. The catalog at `crates/pyglot-lab/languages.json` includes JSON, balanced parentheses, and the two meta-languages that parse Pyglot's own grammar/lexer descriptions. Language ids and target-file extensions are unique. The workbench opens the grammar, lexer, and example input in synchronized buffers and shows token spans plus component-collapsed structure.
+
+## Implementation boundary and authored descriptions
+
+Rust owns reusable scanning, parsing, source spans, parser-context observations, diagnostics, and lexical/structural style selection. The Lua modules handle Neovim setup, filetype registration, buffers/windows, diagnostics, and extmarks; they do not recognize either source language. There are no handwritten Vimscript syntax definitions. The examples intentionally use Pyglot itself to recognize `.pyglot` and `.lex`: their meta-grammar and meta-lexer are ordinary catalog entries, compiled through `DefinitionCache`, and the same reports drive LSP semantic tokens and native extmarks. A virtual final newline is supplied only by the Rust description-analysis adapter when required by the line-oriented meta-grammar; its token is removed and spans are clipped to the original UTF-8 bytes.
+
+The native workbench memoizes its two description reports by exact source text and meta-language definition revision, so input-only edits do not rescan unchanged grammar and lexer buffers while edits to a meta-language definition refresh dependent workbenches. The manifest's `highlights` objects are presentation mappings, not grammar annotations or parser-generation inputs:
+
+```json
+"highlights": {
+  "default_type": "variable",
+  "terminal_types": { "STRING": "string" },
+  "terminal_groups": { "COLON": "Delimiter" },
+  "structural_rules": [
+    {
+      "terminal": "STRING",
+      "component_path_suffix": ["Member"],
+      "token_type": "property",
+      "group": "@lsp.type.property",
+      "modifier": "declaration"
+    }
+  ]
+}
+```
+
+`terminal_types` supplies default semantic-token roles; `terminal_groups` supplies native extmark groups. `structural_rules` are evaluated in array order, and the first rule whose terminal and component-path suffix match overrides the role. Its `token_type` and optional `modifier` feed LSP semantic tokens; its optional `group` chooses the native extmark group. JSON's `STRING` therefore remains lexically a string except when parser ancestry identifies a `Member` key, where the mapping selects the `property` role. The current component-collapsed observer exposes neither grammar-occurrence identity nor a source-facing tree schema. This bounded suffix selector is not a general structural query language; richer queries or source annotations remain open until a stable source-facing tree/schema and multiple concrete consumers justify them. Existing grammar/lexer diagnostics and compiler validation remain authoritative; meta-language reports provide editor structure and highlighting rather than replacing those checks.
+
+This repository convention is Rust-first for substantive/shared language logic and Lua-first for Neovim-specific integration. Other implementation languages remain appropriate when an example is specifically demonstrating that ecosystem.
+
+## Built-in LSP backend
+
+From the examples workspace root:
 
 ```sh
-cargo build --locked -p pyglot-lab
+cargo build --locked -p pyglot-lab --features lsp --bin pyglot-lsp
+nvim -u NONE -i NONE
 ```
 
-Add this to your Neovim configuration (adjust paths if launched elsewhere):
+Then in Neovim:
 
-```lua
-local root = vim.fn.getcwd()
-vim.g.pyglot_lab_command = root .. "/target/debug/pyglot-lab"
-vim.g.pyglot_json_grammar = root .. "/crates/pyglot-lab/grammars/json.pyglot"
-vim.g.pyglot_json_lexer = root .. "/crates/pyglot-lab/grammars/json.lex"
-dofile(root .. "/editors/neovim/pyglot-json.lua")
+```vim
+:lua dofile(vim.fn.getcwd() .. '/editors/neovim/pyglot-lsp.lua').open_workbench('json')
 ```
 
-Open a JSON buffer. The plugin performs a full-buffer generated parse on attach and after edits (debounced); `:PyglotJsonCheck` requests an immediate check. Diagnostics are cleared while an edit is pending, and asynchronous responses are applied only if the buffer still exists and its changedtick is unchanged. The generic lab's JSON output uses protocol version 1 and reports failure kind, message, and optional half-open UTF-8 byte span. The adapter maps those byte spans to zero-based Neovim rows and byte columns, including EOF after a final newline.
+Choose `parentheses` instead of `json` to open the second authored language. The Lua module starts or reuses one `pyglot-lsp` client for the workspace root; it does not install or change personal Neovim configuration.
 
-The executable differential corpus in `tests/cli.rs` runs the authored generated frontend against `pyglot::json::parse` for shared valid and invalid JSON samples. The latter remains an independent handwritten reference; it is not the editor's recognizer, and the differential asserts syntax acceptance/rejection rather than matching semantic values or error taxonomy.
+## Native `nvim-oxi` backend
 
-A headless smoke test exercises UTF-8 byte diagnostics, incomplete input, valid edits, and stale-result suppression:
+Build the optional shared library and place it on Lua's native module path (Linux example):
 
 ```sh
-cargo build --locked -p pyglot-lab
-nvim --headless -u NONE -l tests/neovim-json.lua
+cargo build --locked -p pyglot-lab --features native-nvim --lib
+mkdir -p target/pyglot-native/lua
+cp target/debug/libpyglot_lab.so target/pyglot-native/lua/pyglot_lab.so
+nvim -u NONE -i NONE
 ```
+
+Then in Neovim:
+
+```vim
+:lua package.cpath = vim.fn.getcwd() .. '/target/pyglot-native/lua/?.so;' .. package.cpath
+:lua dofile(vim.fn.getcwd() .. '/editors/neovim/pyglot-native.lua').open_workbench('json')
+```
+
+The native module uses `nvim-oxi =0.6.0` with its `neovim-0-11` API feature and was built/loaded against Neovim 0.12.6. Shared-library naming and Lua module search paths are platform-specific; the commands above are for Linux.
+
+## Validation
+
+```sh
+cargo test --locked -p pyglot-lab --lib
+cargo test --locked -p pyglot-lab --features lsp --test lsp_protocol -- --nocapture
+cargo build --locked -p pyglot-lab --features native-nvim --lib
+mkdir -p target/pyglot-native-test/lua
+cp target/debug/libpyglot_lab.so target/pyglot-native-test/lua/pyglot_lab.so
+mkdir -p target/pyglot-nvim-state target/pyglot-nvim-runtime
+chmod 700 target/pyglot-nvim-runtime
+XDG_STATE_HOME="$PWD/target/pyglot-nvim-state" XDG_RUNTIME_DIR="$PWD/target/pyglot-nvim-runtime" nvim --headless -u NONE -i NONE -l tests/neovim-native.lua
+XDG_STATE_HOME="$PWD/target/pyglot-nvim-state" XDG_RUNTIME_DIR="$PWD/target/pyglot-nvim-runtime" nvim --headless -u NONE -i NONE -l tests/neovim-lsp-race.lua
+XDG_STATE_HOME="$PWD/target/pyglot-nvim-state" XDG_RUNTIME_DIR="$PWD/target/pyglot-nvim-runtime" nvim --headless -u NONE -i NONE -l tests/neovim-lsp.lua
+```
+
+The native headless smoke test checks generated meta-language highlights on `.pyglot`/`.lex`, JSON property extmarks, UTF-8 byte and EOF mapping, partial input, lexical-only highlighting during invalid grammar edits, stale-plan rejection, exact-source restoration, the parentheses workbench, and a two-workbench regression in which editing a meta-language definition invalidates and restores a peer workbench's cached description report. It prints a bounded warm-update latency sample. The LSP protocol test checks generated semantic tokens on the grammar, lexer, and arbitrary `.pyglot`/`.lex` targets, plus JSON structural roles, UTF-16/CRLF positions, merged compiler/meta diagnostics with repair-and-clear, dependent-document reanalysis, partial tokens versus withheld partial symbols, stale versions, a second language, and shutdown; `-- --nocapture` prints one-shot CLI and persistent-process timing samples. `tests/neovim-lsp-race.lua` exercises stale asynchronous panel results with a stub client. `tests/neovim-lsp.lua` verifies Neovim's semantic-token extmarks on input and both authored-description buffers. When running either Neovim smoke headlessly, set `XDG_STATE_HOME` and `XDG_RUNTIME_DIR` in the shell before Neovim starts so logs stay out of personal state. All three Neovim smokes and the LSP protocol test passed in the validation environment (Neovim 0.12.6). Timings are local smoke measurements without thresholds: the LSP protocol sample excludes Neovim UI rendering, so neither it nor the native headless sample establishes a general performance claim.
+
+## Scope and limits
+
+- Input parsing is full-buffer. This is not an incremental Tree-sitter parser and does not reuse an old syntax tree between edits.
+- Generated plans are reused across inputs and exact definition restoration. An invalid current definition is never parsed using the last-good plan.
+- Parser events provide consumed terminals and bottom-up component reductions, not grammar-occurrence identities. The displayed structure is therefore explicitly component-collapsed, not a concrete syntax tree or exact grammar-node correspondence. Native views retain partial reductions on failure; LSP document symbols are withheld for rejected input, while semantic tokens may still show consumed terminals.
+- Some grammar-generation and scanner-build conflicts have no upstream source range. Those remain unlocated diagnostics; the adapters do not fabricate editor spans.
+- The LSP backend has a process boundary and interoperable standard requests, at the cost of JSON-RPC/full-text synchronization. The native backend avoids that transport layer but shares Neovim's process and has a tighter ABI/platform boundary. Both currently use the same analysis/cache semantics.

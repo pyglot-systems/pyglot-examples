@@ -1,0 +1,126 @@
+{
+  "description_languages": {"grammar": "pyglot-grammar", "lexer": "pyglot-lexer"},
+  "languages": [
+    {
+      "id": "json",
+      "extensions": ["json"],
+      "filetype": "json",
+      "grammar": "crates/pyglot-lab/grammars/json.pyglot",
+      "lexer": "crates/pyglot-lab/grammars/json.lex",
+      "example": "crates/pyglot-lab/fixtures/editor-example.json",
+      "highlights": {
+        "default_type": "variable",
+        "terminal_types": {
+          "LBRACE": "operator",
+          "RBRACE": "operator",
+          "LBRACKET": "operator",
+          "RBRACKET": "operator",
+          "COMMA": "operator",
+          "COLON": "operator",
+          "STRING": "string",
+          "NUMBER": "number",
+          "TRUE": "keyword",
+          "FALSE": "keyword",
+          "NULL": "keyword"
+        },
+        "terminal_groups": {
+          "LBRACE": "Delimiter",
+          "RBRACE": "Delimiter",
+          "LBRACKET": "Delimiter",
+          "RBRACKET": "Delimiter",
+          "COMMA": "Delimiter",
+          "COLON": "Delimiter"
+        },
+        "structural_rules": [
+          {
+            "terminal": "STRING",
+            "component_path_suffix": ["Member"],
+            "token_type": "property",
+            "group": "@lsp.type.property",
+            "modifier": "declaration"
+          }
+        ]
+      }
+    },
+    {
+      "id": "parentheses",
+      "extensions": ["paren"],
+      "filetype": "paren",
+      "grammar": "crates/pyglot-lab/grammars/parentheses.pyglot",
+      "lexer": "crates/pyglot-lab/grammars/parentheses.lex",
+      "example": "crates/pyglot-lab/fixtures/editor-example.paren",
+      "highlights": {
+        "default_type": "variable",
+        "terminal_types": {
+          "LEFT": "operator",
+          "RIGHT": "operator"
+        },
+        "terminal_groups": {
+          "LEFT": "Delimiter",
+          "RIGHT": "Delimiter"
+        },
+        "structural_rules": []
+      }
+    },
+    {
+      "id": "pyglot-grammar",
+      "extensions": ["pyglot"],
+      "filetype": "pyglot",
+      "grammar": "crates/pyglot-lab/grammars/pyglot-grammar.pyglot",
+      "lexer": "crates/pyglot-lab/grammars/pyglot-grammar.lex",
+      "example": "crates/pyglot-lab/grammars/json.pyglot",
+      "highlights": {
+        "default_type": "variable",
+        "terminal_types": {
+          "IDENT": "variable",
+          "STRING": "string",
+          "EQUALS": "operator",
+          "PIPE": "operator",
+          "LPAREN": "operator",
+          "RPAREN": "operator",
+          "OPTIONAL": "operator",
+          "STAR": "operator",
+          "PLUS": "operator",
+          "NEWLINE": "comment",
+          "COMMENT": "comment"
+        },
+        "structural_rules": [
+          {"terminal": "IDENT", "component_path_suffix": ["DeclarationKind"], "token_type": "keyword"},
+          {"terminal": "IDENT", "component_path_suffix": ["DeclarationName"], "token_type": "type"},
+          {"terminal": "IDENT", "component_path_suffix": ["RuleDefinition"], "token_type": "type"}
+        ]
+      }
+    },
+    {
+      "id": "pyglot-lexer",
+      "extensions": ["lex"],
+      "filetype": "pyglotlex",
+      "grammar": "crates/pyglot-lab/grammars/pyglot-lexer.pyglot",
+      "lexer": "crates/pyglot-lab/grammars/pyglot-lexer.lex",
+      "example": "crates/pyglot-lab/grammars/json.lex",
+      "highlights": {
+        "default_type": "variable",
+        "terminal_types": {
+          "IDENT": "variable",
+          "STRING": "string",
+          "REGEX": "regexp",
+          "CHARACTER_CLASS": "regexp",
+          "EQUALS": "operator",
+          "ARROW": "operator",
+          "PIPE": "operator",
+          "LPAREN": "operator",
+          "RPAREN": "operator",
+          "PLUS": "operator",
+          "STAR": "operator",
+          "QUESTION": "operator",
+          "NEWLINE": "comment",
+          "COMMENT": "comment"
+        },
+        "structural_rules": [
+          {"terminal": "IDENT", "component_path_suffix": ["Rule"], "token_type": "function"},
+          {"terminal": "IDENT", "component_path_suffix": ["Target"], "token_type": "enumMember"}
+        ]
+      }
+    }
+  ]
+}

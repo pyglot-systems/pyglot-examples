@@ -1,0 +1,22 @@
+axiom LexerSource
+terminal IDENT
+terminal STRING
+terminal REGEX
+terminal CHARACTER_CLASS
+terminal EQUALS
+terminal ARROW
+terminal PIPE
+terminal LPAREN
+terminal RPAREN
+terminal PLUS
+terminal STAR
+terminal QUESTION
+terminal NEWLINE
+terminal COMMENT
+
+LexerSource = NEWLINE* Line NEWLINE (Line NEWLINE)*
+Line = Rule COMMENT? | COMMENT
+Rule = IDENT EQUALS Pattern ARROW Target
+Target = IDENT
+Pattern = PatternUnit+
+PatternUnit = STRING | REGEX | CHARACTER_CLASS | PIPE | LPAREN | RPAREN | PLUS | STAR | QUESTION

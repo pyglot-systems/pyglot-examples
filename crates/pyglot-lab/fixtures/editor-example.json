@@ -1,0 +1,5 @@
+{
+  "name": "Pyglot",
+  "languages": ["json", "parentheses"],
+  "valid": true
+}
