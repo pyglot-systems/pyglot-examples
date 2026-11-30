@@ -1,0 +1,617 @@
+#![cfg(feature = "lsp")]
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::ops::{Deref, DerefMut};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+use url::Url;
+
+struct ChildGuard(Child);
+
+impl Deref for ChildGuard {
+    type Target = Child;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for ChildGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+    }
+}
+
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("examples workspace exists")
+}
+
+fn file_uri(path: &Path) -> String {
+    Url::from_file_path(path)
+        .expect("workspace file has a file URI")
+        .to_string()
+}
+
+fn send(stdin: &mut impl Write, message: Value) {
+    let body = serde_json::to_vec(&message).expect("JSON-RPC message serializes");
+    write!(stdin, "Content-Length: {}\r\n\r\n", body.len()).unwrap();
+    stdin.write_all(&body).unwrap();
+    stdin.flush().unwrap();
+}
+
+fn read_message(reader: &mut impl BufRead) -> std::io::Result<Value> {
+    let mut content_length = None;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "LSP server closed stdout",
+            ));
+        }
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some(value) = line.strip_prefix("Content-Length:") {
+            content_length = Some(
+                value
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(std::io::Error::other)?,
+            );
+        }
+    }
+    let length = content_length.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "LSP frame omitted Content-Length",
+        )
+    })?;
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body)?;
+    serde_json::from_slice(&body).map_err(std::io::Error::other)
+}
+
+fn output_receiver(stdout: impl Read + Send + 'static) -> Receiver<Value> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        while let Ok(message) = read_message(&mut reader) {
+            if sender.send(message).is_err() {
+                return;
+            }
+        }
+    });
+    receiver
+}
+
+fn receive_until(receiver: &Receiver<Value>, mut predicate: impl FnMut(&Value) -> bool) -> Value {
+    loop {
+        let message = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("timed out waiting for an LSP response/notification");
+        if predicate(&message) {
+            return message;
+        }
+    }
+}
+
+fn notification(method: &str, params: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "method": method, "params": params })
+}
+
+fn did_open(stdin: &mut impl Write, path: &Path, language: &str, text: String) -> String {
+    let uri = file_uri(path);
+    send(
+        stdin,
+        notification(
+            "textDocument/didOpen",
+            json!({
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": language,
+                    "version": 1,
+                    "text": text
+                }
+            }),
+        ),
+    );
+    uri
+}
+
+fn did_change(stdin: &mut impl Write, uri: &str, version: i32, text: &str) {
+    send(
+        stdin,
+        notification(
+            "textDocument/didChange",
+            json!({
+                "textDocument": { "uri": uri, "version": version },
+                "contentChanges": [{ "text": text }]
+            }),
+        ),
+    );
+}
+
+fn benchmark_json() -> String {
+    let items = (0..40)
+        .map(|value| value.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{{\"items\":[{items}],\"valid\":true}}")
+}
+
+fn distribution(samples: &mut [u128]) -> (u128, u128) {
+    samples.sort_unstable();
+    let median = samples[samples.len() / 2];
+    let p95 = samples[(samples.len() * 95).div_ceil(100) - 1];
+    (median, p95)
+}
+
+fn one_shot_cli_latency(root: &Path, input: &str) -> u128 {
+    let binary = std::env::var("CARGO_BIN_EXE_pyglot-lab").expect("Cargo provides the lab CLI");
+    let grammar = root.join("crates/pyglot-lab/grammars/json.pyglot");
+    let lexer = root.join("crates/pyglot-lab/grammars/json.lex");
+    let started = Instant::now();
+    let mut child = Command::new(binary)
+        .args([
+            "parse",
+            grammar.to_str().unwrap(),
+            "--lexer",
+            lexer.to_str().unwrap(),
+            "--input",
+            "-",
+            "--format",
+            "json",
+        ])
+        .current_dir(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start one-shot Pyglot CLI");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    assert!(
+        child.wait().unwrap().success(),
+        "one-shot CLI rejected benchmark JSON"
+    );
+    started.elapsed().as_micros()
+}
+
+fn request(stdin: &mut impl Write, id: i64, method: &str, params: Value) {
+    send(
+        stdin,
+        json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
+    );
+}
+
+#[test]
+fn persistent_server_handles_multiple_languages_and_live_edits() {
+    let root = workspace_root();
+    let binary = std::env::var("CARGO_BIN_EXE_pyglot-lsp").expect("Cargo provides the LSP binary");
+    let startup_started = Instant::now();
+    let child = Command::new(binary)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--manifest",
+            "crates/pyglot-lab/languages.json",
+        ])
+        .current_dir(&root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("start local LSP server");
+    let mut child = ChildGuard(child);
+    let messages = output_receiver(child.stdout.take().unwrap());
+    let mut stdin = child.stdin.take().unwrap();
+
+    send(
+        &mut stdin,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "processId": null,
+                "rootUri": file_uri(&root),
+                "capabilities": { "general": { "positionEncodings": ["utf-16"] } }
+            }
+        }),
+    );
+    let initialized = receive_until(&messages, |message| message.get("id") == Some(&json!(1)));
+    let startup_micros = startup_started.elapsed().as_micros();
+    assert!(initialized["result"]["capabilities"]["semanticTokensProvider"]["full"] == true);
+    assert_eq!(
+        initialized["result"]["capabilities"]["positionEncoding"],
+        "utf-16"
+    );
+    send(&mut stdin, notification("initialized", json!({})));
+
+    let grammar_path = root.join("crates/pyglot-lab/grammars/json.pyglot");
+    let lexer_path = root.join("crates/pyglot-lab/grammars/json.lex");
+    let input_path = root.join("crates/pyglot-lab/fixtures/editor-example.json");
+    let grammar_uri = did_open(
+        &mut stdin,
+        &grammar_path,
+        "pyglot",
+        std::fs::read_to_string(&grammar_path).unwrap(),
+    );
+    let lexer_uri = did_open(
+        &mut stdin,
+        &lexer_path,
+        "pyglotlex",
+        std::fs::read_to_string(&lexer_path).unwrap(),
+    );
+    let input_uri = did_open(
+        &mut stdin,
+        &input_path,
+        "json",
+        std::fs::read_to_string(&input_path).unwrap(),
+    );
+
+    request(
+        &mut stdin,
+        2,
+        "textDocument/documentSymbol",
+        json!({ "textDocument": { "uri": input_uri } }),
+    );
+    let symbols = receive_until(&messages, |message| message.get("id") == Some(&json!(2)));
+    assert_eq!(symbols["result"][0]["name"], "Value");
+
+    request(
+        &mut stdin,
+        3,
+        "textDocument/semanticTokens/full",
+        json!({ "textDocument": { "uri": input_uri } }),
+    );
+    let tokens = receive_until(&messages, |message| message.get("id") == Some(&json!(3)));
+    let token_types = initialized["result"]["capabilities"]["semanticTokensProvider"]["legend"]
+        ["tokenTypes"]
+        .as_array()
+        .unwrap();
+    let token_modifiers = initialized["result"]["capabilities"]["semanticTokensProvider"]["legend"]
+        ["tokenModifiers"]
+        .as_array()
+        .unwrap();
+    let property_type = token_types
+        .iter()
+        .position(|value| value == "property")
+        .unwrap() as u64;
+    let string_type = token_types
+        .iter()
+        .position(|value| value == "string")
+        .unwrap() as u64;
+    let declaration_modifier = token_modifiers
+        .iter()
+        .position(|value| value == "declaration")
+        .unwrap();
+    let semantic_data = tokens["result"]["data"].as_array().unwrap();
+    let property_role = semantic_data.chunks_exact(5).any(|token| {
+        token[3].as_u64() == Some(property_type)
+            && token[4].as_u64().unwrap_or(0) & (1u64 << declaration_modifier) != 0
+    });
+    let string_value = semantic_data
+        .chunks_exact(5)
+        .any(|token| token[3].as_u64() == Some(string_type));
+    assert!(
+        property_role,
+        "same-terminal member name lacked a structural property role"
+    );
+    assert!(string_value, "string value lost its lexical role");
+
+    did_change(&mut stdin, &input_uri, 2, "[\r\n\"😀\"@\r\n]\r\n");
+    let lexical = receive_until(&messages, |message| {
+        message["method"] == "textDocument/publishDiagnostics"
+            && message["params"]["uri"] == input_uri
+            && !message["params"]["diagnostics"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+    });
+    let lexical_diagnostic = &lexical["params"]["diagnostics"][0];
+    assert_eq!(lexical_diagnostic["code"], "lexical_failure");
+    assert_eq!(lexical_diagnostic["range"]["start"]["line"], 1);
+    assert_eq!(lexical_diagnostic["range"]["end"]["line"], 1);
+    assert_eq!(lexical_diagnostic["range"]["start"]["character"], 4);
+    assert_eq!(lexical_diagnostic["range"]["end"]["character"], 5);
+
+    did_change(&mut stdin, &input_uri, 1, "{\"stale\":true}");
+    request(
+        &mut stdin,
+        4,
+        "textDocument/documentSymbol",
+        json!({ "textDocument": { "uri": input_uri } }),
+    );
+    let partial_symbols = receive_until(&messages, |message| message.get("id") == Some(&json!(4)));
+    assert!(partial_symbols["result"].as_array().unwrap().is_empty());
+    request(
+        &mut stdin,
+        5,
+        "textDocument/semanticTokens/full",
+        json!({ "textDocument": { "uri": input_uri } }),
+    );
+    let partial_tokens = receive_until(&messages, |message| message.get("id") == Some(&json!(5)));
+    assert!(partial_tokens["result"]["data"].as_array().unwrap().len() >= 10);
+
+    let has_token_type = |response: &Value, name: &str| {
+        let token_type = token_types.iter().position(|value| value == name).unwrap() as u64;
+        response["result"]["data"]
+            .as_array()
+            .unwrap()
+            .chunks_exact(5)
+            .any(|token| token[3].as_u64() == Some(token_type))
+    };
+    request(
+        &mut stdin,
+        6,
+        "textDocument/semanticTokens/full",
+        json!({ "textDocument": { "uri": grammar_uri } }),
+    );
+    let grammar_tokens = receive_until(&messages, |message| message.get("id") == Some(&json!(6)));
+    assert!(has_token_type(&grammar_tokens, "keyword"));
+    assert!(has_token_type(&grammar_tokens, "type"));
+    request(
+        &mut stdin,
+        7,
+        "textDocument/semanticTokens/full",
+        json!({ "textDocument": { "uri": lexer_uri } }),
+    );
+    let lexer_tokens = receive_until(&messages, |message| message.get("id") == Some(&json!(7)));
+    assert!(has_token_type(&lexer_tokens, "regexp"));
+    assert!(has_token_type(&lexer_tokens, "comment"));
+
+    let external_grammar_uri = did_open(
+        &mut stdin,
+        &root.join("target/editor-description.pyglot"),
+        "pyglot",
+        std::fs::read_to_string(&grammar_path).unwrap(),
+    );
+    request(
+        &mut stdin,
+        10,
+        "textDocument/semanticTokens/full",
+        json!({ "textDocument": { "uri": external_grammar_uri } }),
+    );
+    let external_grammar_tokens =
+        receive_until(&messages, |message| message.get("id") == Some(&json!(10)));
+    assert!(has_token_type(&external_grammar_tokens, "keyword"));
+    let external_lexer_uri = did_open(
+        &mut stdin,
+        &root.join("target/editor-description.lex"),
+        "pyglotlex",
+        std::fs::read_to_string(&lexer_path).unwrap(),
+    );
+    request(
+        &mut stdin,
+        11,
+        "textDocument/semanticTokens/full",
+        json!({ "textDocument": { "uri": external_lexer_uri } }),
+    );
+    let external_lexer_tokens =
+        receive_until(&messages, |message| message.get("id") == Some(&json!(11)));
+    assert!(has_token_type(&external_lexer_tokens, "regexp"));
+
+    let meta_grammar_path = root.join("crates/pyglot-lab/grammars/pyglot-grammar.pyglot");
+    let meta_grammar_original = std::fs::read_to_string(&meta_grammar_path).unwrap();
+    let meta_grammar_uri = did_open(
+        &mut stdin,
+        &meta_grammar_path,
+        "pyglot",
+        meta_grammar_original.clone(),
+    );
+    let reduced_meta_grammar = meta_grammar_original.replace(
+        "Expression = Sequence (PIPE Sequence)*",
+        "Expression = Sequence",
+    );
+    assert_ne!(reduced_meta_grammar, meta_grammar_original);
+    did_change(&mut stdin, &meta_grammar_uri, 2, &reduced_meta_grammar);
+    let dependent_description_error = receive_until(&messages, |message| {
+        message["method"] == "textDocument/publishDiagnostics"
+            && message["params"]["uri"] == grammar_uri
+            && !message["params"]["diagnostics"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+    });
+    let dependent_diagnostics = dependent_description_error["params"]["diagnostics"]
+        .as_array()
+        .unwrap();
+    assert!(dependent_diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic["code"] != "grammar_source"));
+    send(
+        &mut stdin,
+        notification(
+            "textDocument/didClose",
+            json!({ "textDocument": { "uri": meta_grammar_uri } }),
+        ),
+    );
+    receive_until(&messages, |message| {
+        message["method"] == "textDocument/publishDiagnostics"
+            && message["params"]["uri"] == grammar_uri
+            && message["params"]["diagnostics"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+    });
+
+    did_change(&mut stdin, &lexer_uri, 2, "X = \"x\" -> X\n@");
+    let lexer_error = receive_until(&messages, |message| {
+        message["method"] == "textDocument/publishDiagnostics"
+            && message["params"]["uri"] == lexer_uri
+            && !message["params"]["diagnostics"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+    });
+    let lexer_diagnostics = lexer_error["params"]["diagnostics"].as_array().unwrap();
+    assert!(lexer_diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic["code"] == "lexer_source"));
+    assert!(lexer_diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic["code"] == "lexical_failure"));
+    did_change(
+        &mut stdin,
+        &lexer_uri,
+        3,
+        &std::fs::read_to_string(&lexer_path).unwrap(),
+    );
+    receive_until(&messages, |message| {
+        message["method"] == "textDocument/publishDiagnostics"
+            && message["params"]["uri"] == lexer_uri
+            && message["params"]["diagnostics"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+    });
+
+    did_change(&mut stdin, &grammar_uri, 2, "axiom Value\nValue =\n@");
+    let grammar_error = receive_until(&messages, |message| {
+        message["method"] == "textDocument/publishDiagnostics"
+            && message["params"]["uri"] == grammar_uri
+            && !message["params"]["diagnostics"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+    });
+    let grammar_diagnostics = grammar_error["params"]["diagnostics"].as_array().unwrap();
+    assert!(grammar_diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic["code"] == "grammar_source"));
+    assert!(grammar_diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic["code"] == "lexical_failure"));
+    request(
+        &mut stdin,
+        8,
+        "textDocument/semanticTokens/full",
+        json!({ "textDocument": { "uri": input_uri } }),
+    );
+    let invalid_grammar_tokens =
+        receive_until(&messages, |message| message.get("id") == Some(&json!(8)));
+    assert!(
+        invalid_grammar_tokens["result"]["data"]
+            .as_array()
+            .unwrap()
+            .len()
+            >= 10
+    );
+    request(
+        &mut stdin,
+        9,
+        "textDocument/documentSymbol",
+        json!({ "textDocument": { "uri": input_uri } }),
+    );
+    let invalid_grammar_symbols =
+        receive_until(&messages, |message| message.get("id") == Some(&json!(9)));
+    assert!(invalid_grammar_symbols["result"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    did_change(
+        &mut stdin,
+        &grammar_uri,
+        3,
+        &std::fs::read_to_string(&grammar_path).unwrap(),
+    );
+    receive_until(&messages, |message| {
+        message["method"] == "textDocument/publishDiagnostics"
+            && message["params"]["uri"] == grammar_uri
+            && message["params"]["diagnostics"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+    });
+    did_change(&mut stdin, &input_uri, 3, "{\"name\":\"λ\"}\n");
+    receive_until(&messages, |message| {
+        message["method"] == "textDocument/publishDiagnostics"
+            && message["params"]["uri"] == input_uri
+            && message["params"]["diagnostics"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+    });
+
+    let benchmark_input = benchmark_json();
+    let mut lsp_samples = Vec::new();
+    for iteration in 0..20 {
+        let version = iteration + 4;
+        let started = Instant::now();
+        did_change(&mut stdin, &input_uri, version, &benchmark_input);
+        receive_until(&messages, |message| {
+            message["method"] == "textDocument/publishDiagnostics"
+                && message["params"]["uri"] == input_uri
+                && message["params"]["version"].as_i64() == Some(i64::from(version))
+                && message["params"]["diagnostics"]
+                    .as_array()
+                    .is_some_and(Vec::is_empty)
+        });
+        lsp_samples.push(started.elapsed().as_micros());
+    }
+    let mut cli_samples = (0..7)
+        .map(|_| one_shot_cli_latency(&root, &benchmark_input))
+        .collect::<Vec<_>>();
+    let (lsp_median, lsp_p95) = distribution(&mut lsp_samples);
+    let (cli_median, cli_p95) = distribution(&mut cli_samples);
+    println!(
+        "editor latency sample: input_bytes={} JSON items=40; LSP process startup+initialize={}us; one-shot CLI median/p95={}us/{}us (n=7); persistent LSP full-change→diagnostics median/p95={}us/{}us (n=20)",
+        benchmark_input.len(), startup_micros, cli_median, cli_p95, lsp_median, lsp_p95
+    );
+
+    let paren_grammar_path = root.join("crates/pyglot-lab/grammars/parentheses.pyglot");
+    let paren_lexer_path = root.join("crates/pyglot-lab/grammars/parentheses.lex");
+    let paren_input_path = root.join("crates/pyglot-lab/fixtures/editor-example.paren");
+    let _paren_grammar_uri = did_open(
+        &mut stdin,
+        &paren_grammar_path,
+        "pyglot",
+        std::fs::read_to_string(&paren_grammar_path).unwrap(),
+    );
+    let _paren_lexer_uri = did_open(
+        &mut stdin,
+        &paren_lexer_path,
+        "pyglotlex",
+        std::fs::read_to_string(&paren_lexer_path).unwrap(),
+    );
+    let paren_uri = did_open(
+        &mut stdin,
+        &paren_input_path,
+        "paren",
+        std::fs::read_to_string(&paren_input_path).unwrap(),
+    );
+    request(
+        &mut stdin,
+        4,
+        "textDocument/documentSymbol",
+        json!({ "textDocument": { "uri": paren_uri } }),
+    );
+    let paren_symbols = receive_until(&messages, |message| message.get("id") == Some(&json!(4)));
+    assert_eq!(paren_symbols["result"][0]["name"], "Document");
+
+    request(&mut stdin, 5, "shutdown", json!(null));
+    receive_until(&messages, |message| message.get("id") == Some(&json!(5)));
+    send(&mut stdin, notification("exit", json!(null)));
+    drop(stdin);
+    assert!(
+        child.wait().unwrap().success(),
+        "LSP server exited unsuccessfully"
+    );
+}
