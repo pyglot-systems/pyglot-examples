@@ -1,0 +1,12 @@
+axiom Expr
+terminal NUMBER
+terminal PLUS
+terminal MINUS
+terminal TIMES
+terminal DIVIDE
+terminal LEFT_PAREN
+terminal RIGHT_PAREN
+
+Expr = Term ((PLUS | MINUS) Term)*
+Term = Factor ((TIMES | DIVIDE) Factor)*
+Factor = MINUS Factor | NUMBER | LEFT_PAREN Expr RIGHT_PAREN

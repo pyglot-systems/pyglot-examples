@@ -1,0 +1,18 @@
+name: Rust checks
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  examples:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly-2026-08-04
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --all -- --check
+      - run: cargo test --locked --workspace
+      - run: cargo run --locked -p calculator -- "2 + 3 * 4"
+      - run: cargo run --locked -p convergence -- crates/convergence/fixtures/assignment.pyglot
