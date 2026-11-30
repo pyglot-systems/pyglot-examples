@@ -1,6 +1,6 @@
 # Pyglot Examples
 
-Standalone grammars, tutorials, and small applications that consume [Pyglot](https://github.com/pyglot-systems/pyglot) as an external Rust dependency. This repository is independently buildable and complements the canonical [Pyglot implementation](https://github.com/pyglot-systems/pyglot): reusable APIs, implementation tests, benchmarks, and small package-level examples live there; complete consumer demonstrations live here.
+Standalone grammars, tutorials, and small applications that consume [Pyglot](https://github.com/pyglot-systems/pyglot) as an external Rust dependency. This repository is independently buildable and complements the canonical [Pyglot implementation](https://github.com/pyglot-systems/pyglot): reusable APIs, implementation tests, benchmarks, and small package-level examples live there; complete consumer demonstrations live here. Christoph Schmidpeter is the project founder and maintainer.
 
 ## Examples
 
@@ -13,7 +13,7 @@ The JSON text-to-value implementation and stdin example are maintained in the co
 
 ## Build and test
 
-The workspace pins Pyglot to a reviewed Git revision of the canonical repository, and the lockfile records that revision together with resolved Rust dependencies. No local Pyglot checkout is required once the pinned commit is available at the public repository.
+Install Rust using [rustup](https://rustup.rs/), then clone this repository. The checked-in `rust-toolchain.toml` selects the required nightly toolchain and components automatically. The workspace pins Pyglot to a reviewed Git revision of the canonical repository, and the lockfile records that revision together with resolved Rust dependencies. No local Pyglot checkout is required once the pinned commit is available at the public repository.
 
 ```sh
 cargo test --locked --workspace
