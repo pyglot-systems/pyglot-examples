@@ -43,7 +43,7 @@ dependencies = [
 [[package]]
 name = "pyglot"
 version = "0.1.0"
-source = "git+https://github.com/pyglot-systems/pyglot?rev=6d3d39322c381f96ad1d4c11d1231fe4446a5289#6d3d39322c381f96ad1d4c11d1231fe4446a5289"
+source = "git+https://github.com/pyglot-systems/pyglot?rev=094acc24e09556b93ef7e39329d5b9b88a4f0788#094acc24e09556b93ef7e39329d5b9b88a4f0788"
 dependencies = [
  "regex-automata",
  "regex-syntax",
