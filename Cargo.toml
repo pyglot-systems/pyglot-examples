@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/calculator",
+    "crates/convergence",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/pyglot-systems/pyglot-examples"
+
+[workspace.dependencies]
+pyglot = { git = "https://github.com/pyglot-systems/pyglot", package = "pyglot", rev = "f5a30041b00af18b748017192926e52aaa1f800f" }

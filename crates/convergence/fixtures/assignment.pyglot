@@ -1,0 +1,6 @@
+axiom Binding;
+terminal NAME;
+terminal EQUAL;
+terminal NUMBER;
+
+Binding = NAME EQUAL NUMBER;
