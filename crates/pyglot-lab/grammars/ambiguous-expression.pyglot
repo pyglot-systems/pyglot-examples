@@ -1,0 +1,5 @@
+axiom Expr
+terminal NUMBER
+terminal PLUS
+
+Expr = Expr PLUS Expr | NUMBER
