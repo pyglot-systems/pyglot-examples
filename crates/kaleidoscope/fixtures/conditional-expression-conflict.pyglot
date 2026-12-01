@@ -1,0 +1,16 @@
+axiom Expr
+terminal NUMBER
+terminal IDENT
+terminal PLUS
+terminal MINUS
+terminal STAR
+terminal SLASH
+terminal LPAREN
+terminal RPAREN
+terminal IF
+terminal THEN
+terminal ELSE
+
+Expr = Term ((PLUS | MINUS) Term)*
+Term = Factor ((STAR | SLASH) Factor)*
+Factor = MINUS Factor | NUMBER | IDENT | LPAREN Expr RPAREN | IF Expr THEN Expr ELSE Expr
