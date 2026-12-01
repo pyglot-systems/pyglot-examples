@@ -5,7 +5,7 @@
 
 ## Objective and Pyglot approach
 
-The LLVM chapter extends the language with value-producing conditionals and a loop expression, then lowers them to blocks and branches. The active [`grammar.pyglot`](../../grammar.pyglot) keeps `Conditional` and `ForExpression` at the full-expression level, with `Comparison` above them and arithmetic beneath comparison. This avoids making full-expression constructs arithmetic factors: the `else` and loop-body expressions may contain arithmetic, while a conditional or loop used as an arithmetic operand must be parenthesized. The single `<` comparison is intentionally non-associative (`a < b < c` is rejected).
+The LLVM chapter extends the language with value-producing conditionals and a loop expression, then lowers them to blocks and branches. The active [`grammar.pyglot`](../../grammar.pyglot) keeps `Conditional`, `ForExpression`, `VarExpression`, and `Assignment` at the full-expression level, with `Comparison` above them and arithmetic beneath comparison. This avoids making full-expression constructs arithmetic factors: the `else`, loop-body, and variable-body expressions may contain arithmetic, while these full-expression forms used as arithmetic operands must be parenthesized. The single `<` comparison is intentionally non-associative (`a < b < c` is rejected).
 
 The Rust interpreter evaluates an `if` condition once and only evaluates its selected branch. Conditions use ordered-nonzero truth, matching LLVM's `fcmp one`: zero and NaN are false. The LLVM path creates then/else/merge blocks and joins their values with `phi`. `<` evaluates to numeric `1.0` or `0.0`; its IR uses ordered `fcmp olt` followed by `uitofp`, so NaN remains false.
 

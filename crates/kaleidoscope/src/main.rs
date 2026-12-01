@@ -32,6 +32,8 @@ enum Item {
     Expressions(Vec<Expr>),
     Prototype(Prototype),
     CallSuffix(Vec<Expr>),
+    VarBinding(VariableBinding),
+    VarBindings(Vec<VariableBinding>),
     Definition(FunctionDefinition),
     External(ExternalDeclaration),
     TopLevel(TopLevelItem),
@@ -64,6 +66,12 @@ struct ExternalDeclaration {
     range: SourceRange,
 }
 #[derive(Clone, Debug, PartialEq)]
+struct VariableBinding {
+    name: String,
+    initializer: Option<Expr>,
+    range: SourceRange,
+}
+#[derive(Clone, Debug, PartialEq)]
 enum TopLevelItem {
     Expression(Expr),
     Definition(FunctionDefinition),
@@ -81,6 +89,14 @@ enum ExprKind {
         start: Box<Expr>,
         condition: Box<Expr>,
         step: Option<Box<Expr>>,
+        body: Box<Expr>,
+    },
+    Assign {
+        variable: String,
+        value: Box<Expr>,
+    },
+    Var {
+        bindings: Vec<VariableBinding>,
         body: Box<Expr>,
     },
     Call(String, Vec<Expr>),
@@ -129,6 +145,10 @@ impl<'a> AstBuilder<'a> {
             "Expr" => passthrough(children),
             "Conditional" => conditional(children),
             "ForExpression" => for_expression(children, range),
+            "VarExpression" => var_expression(children, range),
+            "VarBindings" => variable_bindings(children),
+            "VarBinding" => variable_binding(children, range),
+            "Assignment" => assignment(children, range),
             "Comparison" => comparison(children),
             "Arithmetic" | "Term" => fold_binary(children),
             "Factor" => primary(children),
@@ -194,6 +214,7 @@ impl SourceParseObserver for AstBuilder<'_> {
                     "ELSE" => Item::Punct("else"),
                     "FOR" => Item::Punct("for"),
                     "IN" => Item::Punct("in"),
+                    "VAR" => Item::Punct("var"),
                     "ASSIGN" => Item::Punct("="),
                     "LT" => Item::Op('<'),
                     "PLUS" => Item::Op('+'),
@@ -547,6 +568,98 @@ fn for_expression(children: Vec<LocatedItem>, range: SourceRange) -> Result<Item
         },
         range,
     }))
+}
+fn assignment(children: Vec<LocatedItem>, range: SourceRange) -> Result<Item, String> {
+    match children.as_slice() {
+        [LocatedItem {
+            item: Item::Name(variable),
+            ..
+        }, LocatedItem {
+            item: Item::Punct("="),
+            ..
+        }, LocatedItem {
+            item: Item::Node(value),
+            ..
+        }] => Ok(Item::Node(Expr {
+            kind: ExprKind::Assign {
+                variable: variable.clone(),
+                value: Box::new(value.clone()),
+            },
+            range,
+        })),
+        _ => Err(format!("assignment has unexpected children: {children:?}")),
+    }
+}
+fn variable_binding(children: Vec<LocatedItem>, range: SourceRange) -> Result<Item, String> {
+    match children.as_slice() {
+        [LocatedItem {
+            item: Item::Name(name),
+            ..
+        }] => Ok(Item::VarBinding(VariableBinding {
+            name: name.clone(),
+            initializer: None,
+            range,
+        })),
+        [LocatedItem {
+            item: Item::Name(name),
+            ..
+        }, LocatedItem {
+            item: Item::Punct("="),
+            ..
+        }, LocatedItem {
+            item: Item::Node(initializer),
+            ..
+        }] => Ok(Item::VarBinding(VariableBinding {
+            name: name.clone(),
+            initializer: Some(initializer.clone()),
+            range,
+        })),
+        _ => Err(format!(
+            "variable binding has unexpected children: {children:?}"
+        )),
+    }
+}
+fn variable_bindings(children: Vec<LocatedItem>) -> Result<Item, String> {
+    if children.is_empty() || children.len() % 2 == 0 {
+        return Err(format!(
+            "variable binding list has unexpected children: {children:?}"
+        ));
+    }
+    let mut bindings = Vec::with_capacity(children.len().div_ceil(2));
+    for (index, child) in children.into_iter().enumerate() {
+        match (index % 2, child.item) {
+            (0, Item::VarBinding(binding)) => bindings.push(binding),
+            (1, Item::Punct(",")) => {}
+            _ => return Err("variable bindings must alternate bindings and commas".into()),
+        }
+    }
+    Ok(Item::VarBindings(bindings))
+}
+fn var_expression(children: Vec<LocatedItem>, range: SourceRange) -> Result<Item, String> {
+    match children.as_slice() {
+        [LocatedItem {
+            item: Item::Punct("var"),
+            ..
+        }, LocatedItem {
+            item: Item::VarBindings(bindings),
+            ..
+        }, LocatedItem {
+            item: Item::Punct("in"),
+            ..
+        }, LocatedItem {
+            item: Item::Node(body),
+            ..
+        }] => Ok(Item::Node(Expr {
+            kind: ExprKind::Var {
+                bindings: bindings.clone(),
+                body: Box::new(body.clone()),
+            },
+            range,
+        })),
+        _ => Err(format!(
+            "var expression has unexpected children: {children:?}"
+        )),
+    }
 }
 fn primary(children: Vec<LocatedItem>) -> Result<Item, String> {
     match children.as_slice() {
@@ -928,18 +1041,55 @@ fn eval_for(
         if !condition_is_true(test) {
             return Ok(0.0);
         }
-        if step_value.is_nan()
-            || next == current
-            || (next.is_nan() && current.is_nan())
-        {
+        if step_value.is_nan() || next == current || (next.is_nan() && current.is_nan()) {
             return Err(format!("for loop variable {variable:?} did not advance"));
         }
     })();
-    // Restore the surrounding scope even when the condition, step, or body fails.
+    // Restore only the induction binding; completed mutations to other names persist on errors.
     if let Some(previous) = previous_binding {
         environment.insert(variable.to_owned(), previous);
     } else {
         environment.remove(variable);
+    }
+    result
+}
+
+fn eval_var(
+    bindings: &[VariableBinding],
+    body: &Expr,
+    environment: &mut HashMap<String, f64>,
+    runtime: &Runtime,
+    call_depth: usize,
+) -> Result<f64, String> {
+    let mut previous_bindings = Vec::with_capacity(bindings.len());
+    let result = (|| {
+        for binding in bindings {
+            // Initializers see the surrounding scope and earlier declarations, not this new name.
+            let value = match &binding.initializer {
+                Some(initializer) => {
+                    eval_with_runtime(initializer, environment, runtime, call_depth).map_err(
+                        |error| {
+                            format!(
+                                "{error} in initializer for {:?} at bytes {}..{}",
+                                binding.name, binding.range.start, binding.range.end
+                            )
+                        },
+                    )?
+                }
+                None => 0.0,
+            };
+            let previous = environment.insert(binding.name.clone(), value);
+            previous_bindings.push((binding.name.clone(), previous));
+        }
+        eval_with_runtime(body, environment, runtime, call_depth)
+    })();
+    // Reverse restoration handles repeated names; writes to unrelated bindings are not rolled back.
+    for (name, previous) in previous_bindings.into_iter().rev() {
+        if let Some(previous) = previous {
+            environment.insert(name, previous);
+        } else {
+            environment.remove(&name);
+        }
     }
     result
 }
@@ -982,6 +1132,15 @@ fn eval_with_runtime(
             runtime,
             call_depth,
         ),
+        ExprKind::Assign { variable, value } => {
+            if !env.contains_key(variable) {
+                return Err(format!("unknown variable {variable:?}"));
+            }
+            let value = eval_with_runtime(value, env, runtime, call_depth)?;
+            env.insert(variable.clone(), value);
+            Ok(value)
+        }
+        ExprKind::Var { bindings, body } => eval_var(bindings, body, env, runtime, call_depth),
         ExprKind::Call(name, arguments) => runtime.invoke(name, arguments, env, call_depth),
         ExprKind::Binary(op, lhs, rhs) => {
             let a = eval_with_runtime(lhs, env, runtime, call_depth)?;
@@ -1032,6 +1191,10 @@ fn emit_ir(expr: &Expr) -> Result<String, String> {
                 ExprKind::For { .. } => {
                     Err("IR emission for for/in loops is not implemented".into())
                 }
+                ExprKind::Assign { .. } => {
+                    Err("IR emission for assignment is not implemented".into())
+                }
+                ExprKind::Var { .. } => Err("IR emission for var/in is not implemented".into()),
                 ExprKind::Conditional(condition, then_branch, else_branch) => {
                     self.conditional(condition, then_branch, else_branch)
                 }
@@ -1536,10 +1699,10 @@ mod tests {
     }
 
     #[test]
-    fn loop_keywords_do_not_capture_longer_identifiers() {
+    fn control_keywords_do_not_capture_longer_identifiers() {
         let spec = lexer_source::parse(LEXER).unwrap();
         let plan = GlobalScannerPlan::build_default(&spec).unwrap();
-        let mut scanner = GlobalScanner::new("for format in inside", &plan);
+        let mut scanner = GlobalScanner::new("for format in inside var variable", &plan);
         let mut tokens = Vec::new();
         while let Some(terminal) = scanner.peek() {
             tokens.push((
@@ -1555,6 +1718,8 @@ mod tests {
                 ("IDENT".into(), "format".into()),
                 ("IN".into(), "in".into()),
                 ("IDENT".into(), "inside".into()),
+                ("VAR".into(), "var".into()),
+                ("IDENT".into(), "variable".into()),
             ]
         );
     }
@@ -1606,13 +1771,70 @@ mod tests {
     }
 
     #[test]
+    fn var_and_assignment_syntax_build_typed_nodes_with_source_ranges() {
+        let source = "var x = 1, y = x + 2, z in y = z = x";
+        let expression = parse(source).unwrap();
+        assert_eq!(
+            &source[expression.range.start..expression.range.end],
+            source
+        );
+        let ExprKind::Var { bindings, body } = &expression.kind else {
+            panic!("expected a var expression")
+        };
+        assert_eq!(bindings.len(), 3);
+        assert_eq!(
+            &source[bindings[0].range.start..bindings[0].range.end],
+            "x = 1"
+        );
+        assert_eq!(
+            &source[bindings[1].range.start..bindings[1].range.end],
+            "y = x + 2"
+        );
+        assert_eq!(&source[bindings[2].range.start..bindings[2].range.end], "z");
+        assert!(matches!(
+            bindings[0].initializer.as_ref().map(|value| &value.kind),
+            Some(ExprKind::Number(value)) if *value == 1.0
+        ));
+        assert!(matches!(
+            bindings[1].initializer.as_ref().map(|value| &value.kind),
+            Some(ExprKind::Binary('+', _, _))
+        ));
+        assert!(bindings[2].initializer.is_none());
+        assert_eq!(&source[body.range.start..body.range.end], "y = z = x");
+        let ExprKind::Assign { variable, value } = &body.kind else {
+            panic!("expected an assignment")
+        };
+        assert_eq!(variable, "y");
+        assert!(matches!(
+            &value.kind,
+            ExprKind::Assign { variable, value }
+                if variable == "z" && matches!(&value.kind, ExprKind::Variable(name) if name == "x")
+        ));
+        assert!(parse("x + y = 1").unwrap_err().contains("syntax"));
+        assert!(parse("f() = 1").unwrap_err().contains("syntax"));
+    }
+
+    #[test]
+    fn malformed_var_binding_lists_are_syntax_errors() {
+        for source in ["var x = 1, in x", "var x = 1 in", "var in 1"] {
+            assert!(
+                parse(source).unwrap_err().contains("syntax"),
+                "source: {source}"
+            );
+        }
+    }
+
+    #[test]
     fn malformed_for_headers_are_syntax_errors() {
         for source in [
             "for i = 0 i < 2 in i",
             "for i = 0, i < 2, in i",
             "for i = 0, i < 2 in",
         ] {
-            assert!(parse(source).unwrap_err().contains("syntax"), "source: {source}");
+            assert!(
+                parse(source).unwrap_err().contains("syntax"),
+                "source: {source}"
+            );
         }
     }
 
@@ -1641,6 +1863,131 @@ mod tests {
     }
 
     #[test]
+    fn assignments_require_existing_bindings_and_return_the_new_value() {
+        let runtime = Runtime::default();
+        let mut environment = HashMap::from([("item".to_owned(), 3.0)]);
+        let assignment = parse("item = item + 1").unwrap();
+        assert_eq!(
+            eval_with_runtime(&assignment, &mut environment, &runtime, 0).unwrap(),
+            4.0
+        );
+        assert_eq!(environment.get("item"), Some(&4.0));
+
+        let unknown_target = parse("missing = 1").unwrap();
+        assert!(
+            eval_with_runtime(&unknown_target, &mut environment, &runtime, 0)
+                .unwrap_err()
+                .contains("unknown variable")
+        );
+        let failed_value = parse("item = missing").unwrap();
+        assert!(
+            eval_with_runtime(&failed_value, &mut environment, &runtime, 0)
+                .unwrap_err()
+                .contains("unknown variable")
+        );
+        assert_eq!(environment.get("item"), Some(&4.0));
+    }
+
+    #[test]
+    fn var_bindings_initialize_sequentially_default_zero_and_restore_scope() {
+        let runtime = Runtime::default();
+        let mut environment = HashMap::from([
+            ("x".to_owned(), 9.0),
+            ("y".to_owned(), 20.0),
+            ("i".to_owned(), 7.0),
+        ]);
+        let sequential = parse("var x = x + 1, y = x + 2, z in x + y + z").unwrap();
+        assert_eq!(
+            eval_with_runtime(&sequential, &mut environment, &runtime, 0).unwrap(),
+            22.0
+        );
+        assert_eq!(environment.get("x"), Some(&9.0));
+        assert_eq!(environment.get("y"), Some(&20.0));
+        let same_name_initializer = parse("var x = x + 1 in x").unwrap();
+        assert_eq!(
+            eval_with_runtime(&same_name_initializer, &mut environment, &runtime, 0).unwrap(),
+            10.0
+        );
+        assert_eq!(environment.get("x"), Some(&9.0));
+
+        let default_zero = parse("var x, y = x + 2 in x + y").unwrap();
+        assert_eq!(
+            eval_with_runtime(&default_zero, &mut environment, &runtime, 0).unwrap(),
+            2.0
+        );
+        let duplicate = parse("var x = 1, x = x + 1 in x").unwrap();
+        assert_eq!(
+            eval_with_runtime(&duplicate, &mut environment, &runtime, 0).unwrap(),
+            2.0
+        );
+        let nested = parse("var x = 1 in (var x = 2 in x) + x").unwrap();
+        assert_eq!(
+            eval_with_runtime(&nested, &mut environment, &runtime, 0).unwrap(),
+            3.0
+        );
+        let chained_assignment = parse("var x = 0, y = 0 in (x = y = 5) + x + y").unwrap();
+        assert_eq!(
+            eval_with_runtime(&chained_assignment, &mut environment, &runtime, 0).unwrap(),
+            15.0
+        );
+        let mutating_loop = parse("var i = 9 in for i = 0, i < 2 in i = i + 1").unwrap();
+        assert_eq!(
+            eval_with_runtime(&mutating_loop, &mut environment, &runtime, 0).unwrap(),
+            0.0
+        );
+        assert_eq!(environment.get("i"), Some(&7.0));
+
+        for source in [
+            "var x = 1, y = missing in 0",
+            "var x = 1 in missing",
+            "var x = 1 in x = missing",
+            "var x = 1 in var x = 2 in missing",
+        ] {
+            let failing = parse(source).unwrap();
+            assert!(eval_with_runtime(&failing, &mut environment, &runtime, 0)
+                .unwrap_err()
+                .contains("unknown variable"));
+            assert_eq!(environment.get("x"), Some(&9.0), "source: {source}");
+            assert_eq!(environment.get("y"), Some(&20.0), "source: {source}");
+            assert_eq!(environment.get("i"), Some(&7.0), "source: {source}");
+        }
+    }
+
+    #[test]
+    fn scope_errors_restore_local_names_without_rolling_back_outer_mutations() {
+        let runtime = Runtime::default();
+        let mut environment = HashMap::from([("outer".to_owned(), 1.0), ("i".to_owned(), 9.0)]);
+        for (source, expected_outer, scoped_names) in [
+            (
+                "var local = 0 in (outer = 2) + missing",
+                2.0,
+                Some(["local", "later"]),
+            ),
+            (
+                "var local = 0, later = (outer = 3) + missing in later",
+                3.0,
+                Some(["local", "later"]),
+            ),
+            ("for i = 0, i < 2 in (outer = 4) + missing", 4.0, None),
+        ] {
+            let failing = parse(source).unwrap();
+            assert!(eval_with_runtime(&failing, &mut environment, &runtime, 0)
+                .unwrap_err()
+                .contains("unknown variable"));
+            assert_eq!(environment.get("outer"), Some(&expected_outer), "{source}");
+            assert_eq!(environment.get("i"), Some(&9.0), "{source}");
+            if let Some(scoped_names) = scoped_names {
+                for name in scoped_names {
+                    assert!(
+                        !environment.contains_key(name),
+                        "{name} leaked from {source}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn for_loop_scopes_restore_shadowed_names_even_on_errors() {
         let runtime = Runtime::default();
         let expression = parse("for i = i + 1, i < 12 in i").unwrap();
@@ -1664,11 +2011,12 @@ mod tests {
             assert_eq!(environment.get("i"), Some(&9.0), "source: {source}");
         }
 
-        let nested_failure =
-            parse("for i = 0, i < 2 in for i = 0, i < 2 in missing").unwrap();
-        assert!(eval_with_runtime(&nested_failure, &mut environment, &runtime, 0)
-            .unwrap_err()
-            .contains("unknown variable"));
+        let nested_failure = parse("for i = 0, i < 2 in for i = 0, i < 2 in missing").unwrap();
+        assert!(
+            eval_with_runtime(&nested_failure, &mut environment, &runtime, 0)
+                .unwrap_err()
+                .contains("unknown variable")
+        );
         assert_eq!(environment.get("i"), Some(&9.0));
 
         let mut empty_environment = HashMap::new();
@@ -1735,6 +2083,18 @@ mod tests {
         assert!(emit_ir(&expression)
             .unwrap_err()
             .contains("IR emission for for/in loops is not implemented"));
+    }
+
+    #[test]
+    fn mutable_variable_nodes_are_outside_expression_ir_emission() {
+        let var_expression = parse("var x = 1 in x").unwrap();
+        assert!(emit_ir(&var_expression)
+            .unwrap_err()
+            .contains("IR emission for var/in is not implemented"));
+        let assignment = parse("x = 1").unwrap();
+        assert!(emit_ir(&assignment)
+            .unwrap_err()
+            .contains("IR emission for assignment is not implemented"));
     }
 
     #[test]

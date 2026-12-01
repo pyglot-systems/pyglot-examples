@@ -7,7 +7,7 @@
 
 The LLVM chapter adds target setup, optimization passes, JIT compilation, top-level expression execution, and a driver that retains compiled functions. This companion keeps LLVM optional and uses the same typed AST for a reference interpreter and an Inkwell JIT module. Pyglot's generated plans are rebuilt per `parse_item` call; no plan cache or persistent LLVM compilation environment is claimed. The separate interpreter REPL retains function definitions, one top-level item per line.
 
-The `jit` command first checks emitter support, so interpreter-only loops and calls are rejected before they can execute during preflight. For supported pure expressions it then evaluates the reference interpreter before native execution, keeping language-level division-by-zero errors from becoming platform-specific floating-point behavior. Conditional evaluation is lazy, so an unselected failing branch remains unexecuted in both interpreter and JIT.
+The `jit` command first checks emitter support, so interpreter-only loops, calls, `var/in`, and assignment are rejected before reference evaluation. For supported pure expressions it then evaluates the reference interpreter before native execution, keeping language-level division-by-zero errors from becoming platform-specific floating-point behavior. Conditional evaluation is lazy, so an unselected failing branch remains unexecuted in both interpreter and JIT.
 
 The current JIT boundary looks up the generated `@main`, creates an engine, and calls it only after IR verification:
 
@@ -44,13 +44,14 @@ Optional LLVM mode:
 ```sh
 cargo test --locked --features llvm llvm_jit_matches_the_interpreter_for_the_supported_subset
 cargo test --locked --features llvm jit_rejects_for_loops_before_reference_evaluation
+cargo test --locked --features llvm jit_rejects_mutable_variables_before_reference_evaluation
 cargo run --locked --features llvm -- jit 'if 1 then 5 else 1 / 0'
 # 5
 cargo run --locked --features llvm -- jit '1 < 2'
 # 1
 ```
 
-The differential test uses the same `Expr` AST for both implementations and compares bit patterns for arithmetic, `<`, and conditionals. The JIT command is a single expression; `for/in` lowering, function definitions/calls, LLVM external-symbol mapping, optimizer passes, and retained JIT modules are not implemented. Interpreter loops, definitions, and host extern bindings are separate features.
+The differential test uses the same `Expr` AST for both implementations and compares bit patterns for arithmetic, `<`, and conditionals. The JIT command is a single expression; `for/in` lowering, function definitions/calls, `var/in`/assignment storage, LLVM external-symbol mapping, optimizer passes, and retained JIT modules are not implemented. Interpreter loops, local mutation, definitions, and host extern bindings are separate features.
 
 ## Exercises
 

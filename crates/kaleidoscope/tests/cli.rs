@@ -74,6 +74,45 @@ fn repl_executes_for_loops_with_default_explicit_and_shadowed_indices() {
 }
 
 #[test]
+fn repl_supports_scoped_variables_and_mutable_function_parameters() {
+    let output = run_repl(
+        "def bump(n) n = n + 1\nbump(4)\nvar x = 0, y = 0 in (x = y = 5) + x + y\nvar x, y = x + 2 in x + y\nvar x = 1 in (var x = 2 in x) + x\nvar i = 9 in for i = 0, i < 2 in i = i + 1\n",
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "defined function \"bump\"\n5\n15\n2\n3\n0\n"
+    );
+}
+
+#[test]
+fn repl_rejects_unknown_assignment_target_before_rhs_side_effects() {
+    let output = run_repl("extern putchard(x)\nmissing = putchard(65)\n");
+    assert!(!output.status.success());
+    assert!(String::from_utf8(output.stderr)
+        .unwrap()
+        .contains("unknown variable \"missing\""));
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "declared external \"putchard\"\n"
+    );
+}
+
+#[test]
+fn repl_scoped_variables_do_not_persist_between_top_level_items() {
+    let output = run_repl("var local = 7 in local\nlocal\n");
+    assert!(!output.status.success());
+    assert!(String::from_utf8(output.stderr)
+        .unwrap()
+        .contains("unknown variable \"local\""));
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), "7\n");
+}
+
+#[test]
 fn repl_rejects_invalid_putchard_calls_without_output() {
     let output = run_repl(
         "extern putchard(x)\nputchard(65, 66)\nputchard(65.5)\nputchard(128)\nputchard(1e308 * 1e308 - 1e308 * 1e308)\nputchard(65)\n",
@@ -81,7 +120,12 @@ fn repl_rejects_invalid_putchard_calls_without_output() {
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.contains("expects 1 argument(s), got 2"));
-    assert_eq!(stderr.matches("putchard expects an ASCII integer code").count(), 3);
+    assert_eq!(
+        stderr
+            .matches("putchard expects an ASCII integer code")
+            .count(),
+        3
+    );
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
         "declared external \"putchard\"\nA0\n"
@@ -156,6 +200,16 @@ fn jit_rejects_for_loops_before_reference_evaluation() {
     assert!(String::from_utf8(output.stderr)
         .unwrap()
         .contains("IR emission for for/in loops is not implemented"));
+}
+
+#[cfg(feature = "llvm")]
+#[test]
+fn jit_rejects_mutable_variables_before_reference_evaluation() {
+    let output = run(&["jit", "var x = 0 in x = 1 / 0"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8(output.stderr)
+        .unwrap()
+        .contains("IR emission for var/in is not implemented"));
 }
 
 #[cfg(feature = "llvm")]
