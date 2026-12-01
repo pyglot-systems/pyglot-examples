@@ -1,0 +1,40 @@
+# Visual Parser Workbench source and evidence
+
+The native interactive consumer is [pyglot-visualizer](../crates/pyglot-visualizer/README.md). These files are the editable Typst design system and reproducible static views; the downloaded `pyglot-studio-concept.svg` was read as a visual reference only and was not copied or preferred as an authoring format.
+
+## Build the figures
+
+Requires Typst **0.15.1** (the installed/verified compiler) and network access on the first render for the exact pinned Typst Universe packages. Compilation uses a workspace-local ignored package cache:
+
+```sh
+./design/render.sh
+./design/check-generated.sh
+```
+
+The scripts render SVG from the tracked `.typ` sources and compare the captured JSON against a real `pyglot-lab` run. Re-render after changing grammar, lexer, fixture input, package/compiler versions, or event output. Generated SVG previews are tracked beside their sources so consumers can open them without compiling Typst.
+
+## Source files and claims
+
+- `visualizer-concept.typ`: illustrative UI composition. It is not a screenshot or generated parser state graph.
+- `observed-derivation.typ`: actual event order captured from the pinned Pyglot parser over the nested-parentheses fixture. Its numbered nodes are timeline positions, not parser states.
+- `representation-boundaries.typ`: actual public consumer lifecycle and the fields intentionally omitted from the source observer.
+- `cetz-layout-study.typ`: hand-authored procedural layout comparison; not generated output.
+- `visualizer-components.typ`: shared palette, page and panel components.
+- `data/parentheses-run.json`: version-1 JSON output captured from `pyglot-lab parse` using `crates/pyglot-lab/grammars/parentheses.pyglot`, `.lex`, and `parentheses-valid.txt`.
+
+The actual pilot graph is generated from `ParserPlan::inspect` at runtime in the egui app. The static observed-derivation figure is not mislabeled as that graph.
+
+## Diagramming evaluation (2026-11)
+
+- **Typst** is the source-first document/layout system: reusable style components, code/data labels, versioned imports, local render, and direct SVG/PNG/PDF output. It is not the interactive application runtime.
+- **Fletcher 0.6.0** is used for compact declarative labeled node/edge diagrams; it is a Typst Universe package, not an external geometry service.
+- **CeTZ 0.5.3** is exercised in a small procedurally positioned layout study. Its finer coordinate/anchor approach can suit a bespoke railroad or source-origin diagram; it is more verbose for ordinary directed graphs.
+- **D2** was evaluated as a standalone diagram scripting tool and can deliver simple text-to-diagram layout, but would create a second source/runtime pipeline here. **Graphviz** was not available (`dot` absent) and was not installed.
+- **Graph visualization:** [`egui_graphs 0.32.0`](https://docs.rs/egui_graphs/0.32.0/egui_graphs/) was adopted after checking its API and dependency graph. Its egui widget provides directed graphs, node/edge selection and labels, zoom/pan, hierarchical and force layouts, and dedicated routing for parallel edges and self-loops. It uses egui 0.36, so the visualizer pins eframe 0.36.2 rather than keeping 0.37 and paying for duplicate incompatible egui types. The chosen hierarchical layout is deterministic and cycle-tolerant (visited-node fallback), but not SCC-condensed; back-edges can span layers, and users may reposition nodes. The graph data itself remains a bounded view derived from Pyglot's owned inspection DTO.
+- [`petgraph`](https://docs.rs/petgraph/latest/petgraph/) is a graph data structure/algorithm library and is used transitively by the widget; by itself it does not provide an egui viewport, node hit testing, or edge routing. [`layout-rs`](https://docs.rs/layout-rs/latest/layout/) offers Graphviz-style static layout, but not a native interactive viewport and its published release is older. [`graphviz-rust`](https://docs.rs/graphviz-rust/latest/graphviz_rust/) interfaces with the external Graphviz renderer; `dot` was not available and was not installed. These options were not chosen for the interactive consumer.
+
+The official package pages list [CeTZ 0.5.3](https://typst.app/universe/package/cetz) and [Fletcher 0.6.0](https://typst.app/universe/package/fletcher); the [CeTZ getting-started guide](https://cetz-package.github.io/docs/getting-started) documents its canvas/drawing scope. The [D2 tour](https://d2lang.com/tour/intro/) describes its declarative text-to-diagram model. The inspected package pages assert the latest package versions at time of research; the source itself pins exact versions.
+
+## Visual boundaries
+
+The current consumer uses only real generated artifacts and real source spans. It does not show grammar-source span provenance, railroad lowering, runtime `rho`/origin restoration, a per-action debugger trace, a source-occurrence tree, or a compact/merged ELR comparison; those are not surfaced as supported by the pinned public API. The candidate `pi` displayed in the graph tab is the canonical pilot's static candidate lookahead and is not the runtime's active `rho`.
