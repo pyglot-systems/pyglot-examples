@@ -4,6 +4,7 @@ members = [
     "crates/calculator",
     "crates/convergence",
     "crates/pyglot-lab",
+    "crates/pyglot-visualizer",
     "crates/token-source",
 ]
 
@@ -14,4 +15,4 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/pyglot-systems/pyglot-examples"
 
 [workspace.dependencies]
-pyglot = { git = "https://github.com/pyglot-systems/pyglot", package = "pyglot", rev = "094acc24e09556b93ef7e39329d5b9b88a4f0788" }
+pyglot = { git = "https://github.com/pyglot-systems/pyglot", package = "pyglot", rev = "fb198d63e9972a296984c94fa9b955e66f69d4f1" }

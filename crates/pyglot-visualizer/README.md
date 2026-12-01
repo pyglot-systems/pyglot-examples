@@ -1,0 +1,23 @@
+# Pyglot Visual Parser Workbench
+
+Native Rust/egui workbench that generates plans using Pyglot and displays actual artifacts. From the examples workspace root:
+
+```sh
+cargo run --locked -p pyglot-visualizer
+```
+
+Edit the authored EBNF, lexical rules, or target input. The left editor pane is resizable and syntax-colored; selecting a scanner token or diagnostic span highlights the exact UTF-8 byte range in the editable input. The definition revision is analyzed in a background worker; edits coalesce briefly, stale results are discarded, and the previous result is cleared instead of being assigned to new source. Switch between:
+
+- **Canonical ELR pilot:** actual generated start state, transitions, candidate machine positions, base/closure and final status, and candidate-indexed static `pi` lookahead. The directed graph uses `egui_graphs`' hierarchical layout, interactive node selection, arrowed transitions, and routed parallel edges/self-loops. Drag empty space to pan, Ctrl+wheel to zoom, and drag nodes to reposition them. Filter by state/component/symbol/lookahead, page through bounded groups of 64 states, or enable a 1–4 hop undirected neighborhood around the selected state. Coordinates remain presentation-only.
+- **Tokens:** generated scanner token identities and half-open UTF-8 byte spans; click a token to highlight its input bytes.
+- **Observed derivation:** actual component-collapsed source observer events, with exact token spans where the scanner supplies them. Selecting a token event links to its input bytes.
+
+Examples include nested groups, Unicode-spanned tokens, invalid/incomplete input, and conflicting expression grammar. Definition/target input size, visible token count, event retention, and graph size per page are bounded to 64 states and 2,000 transitions; the UI reports how many transitions on that page are omitted by the cap. Filter matching is cached by the definition, text, and neighborhood query rather than recomputed on every repaint. Rendering limits affect only the view; inspection coordinates are local to the current plan and must not be persisted or compared across builds. The widget's deterministic directed hierarchical DFS layout handles cycles by marking visited nodes; cyclic back-edges remain visible but the layout is not SCC-condensed and may place an edge across layers. Users can drag nodes or open a focused neighborhood.
+
+## Semantic limits
+
+The pilot is a canonical ELR(1) control graph, **not** a source-occurrence graph. Candidate `pi` is static pilot lookahead; it is not the active caller-local runtime `rho`. The public inspection DTO does not expose proof provenance/source spans or runtime origins/restoration. The source-facing observer reports terminal reads, component name and child arity, and parse outcome; it is not a full source-occurrence tree or per-shift/reduction execution trace. A generation conflict is not itself proof of source ambiguity. The app marks these limits in each view.
+
+## Dependency ordering
+
+The visualizer uses the canonical pilot inspection API `ParserPlan::inspect`. The workspace manifest and lockfile specify the exact core dependency. External builds require that revision to be available from the dependency remote. Local validation may use a temporary path override; no machine-local path belongs in the committed manifest.
