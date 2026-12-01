@@ -25,9 +25,9 @@
   gutter: 8pt,
   align: top,
   panel("01 · Authored sources", [
-    #raw("tokens.lex\nDEF / EXTERN / IF / THEN / ELSE\nNUMBER · IDENT · punctuation", block: true)
+    #raw("tokens.lex\nDEF / EXTERN / IF / THEN / ELSE / FOR / IN\nNUMBER · IDENT · < · = · punctuation", block: true)
     #v(8pt)
-    #raw("grammar.pyglot\nTopLevel = Definition | External | Expr\nExpr = Conditional | Arithmetic", block: true)
+    #raw("grammar.pyglot\nTopLevel = Definition | External | Expr\nExpr = Conditional | For | Comparison", block: true)
   ]),
   align(center + horizon)[#text(size: 20pt, fill: rgb("57d6c3"))[→]],
   panel("02 · Generated plans", [
@@ -43,19 +43,19 @@
   ]),
   align(center + horizon)[#text(size: 20pt, fill: rgb("57d6c3"))[→]],
   panel("04 · Application AST", [
-    #raw("Definition · External · Call\nConditional: condition / arms\n\nSourceRange\nhalf-open UTF-8 bytes", block: true)
+    #raw("Definition · External · Call\nConditional · For · Comparison\n\nSourceRange\nhalf-open UTF-8 bytes", block: true)
     #v(8pt)
     #text(size: 10pt, fill: rgb("a9bbcc"))[Application-owned nodes retain source ranges.]
   ]),
   align(center + horizon)[#text(size: 20pt, fill: rgb("57d6c3"))[→]],
   panel("05 · Consumers", [
-    #raw("Rust REPL\ndefinitions · calls · recursion\n\nLLVM IR emitter\narithmetic · if / phi only\n\nOptional expression JIT", block: true)
+    #raw("Rust REPL\nfunctions · calls · for/in\n\nLLVM IR emitter\narithmetic · < · if / phi\n\nOptional expression JIT\n(no loops/functions)", block: true)
   ]),
 )
 
 #v(20pt)
 #panel("Executable slice", [
-  #raw("repl input: def add(x, y) x + y\nrepl input: add(2, 3 * 4)  →  14\nrun: if 0 then 1 else 2  →  2\nLLVM JIT: if 1 then 5 else 1 / 0  →  5", block: true)
+  #raw("repl: def add(x, y) x + y\nrepl: add(2, 3 * 4)  →  14\nrepl: extern putchard(x)\nrepl: for i = 0, i < 3 in putchard(48 + i)  →  0120\nrun: if 0 then 1 else 2  →  2\nLLVM JIT: 1 < 2  →  1", block: true)
   #v(6pt)
-  #text(size: 10pt, fill: rgb("a9bbcc"))[Only the final line requires LLVM 23.1.x; its unselected division-by-zero arm is not executed. Function IR is not yet supported; covered values have CLI tests.]
+  #text(size: 10pt, fill: rgb("a9bbcc"))[Only the final line requires LLVM 23.1.x. Loops and functions are interpreter-only; the shown output has CLI regression tests.]
 ])

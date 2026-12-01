@@ -1,7 +1,8 @@
 use std::{
+    cell::Cell,
     collections::HashMap,
     env,
-    io::{self, BufRead},
+    io::{self, BufRead, Write},
     process::ExitCode,
 };
 
@@ -75,6 +76,13 @@ enum ExprKind {
     Unary(Box<Expr>),
     Binary(char, Box<Expr>, Box<Expr>),
     Conditional(Box<Expr>, Box<Expr>, Box<Expr>),
+    For {
+        variable: String,
+        start: Box<Expr>,
+        condition: Box<Expr>,
+        step: Option<Box<Expr>>,
+        body: Box<Expr>,
+    },
     Call(String, Vec<Expr>),
     Group(Box<Expr>),
 }
@@ -120,6 +128,8 @@ impl<'a> AstBuilder<'a> {
             "CallSuffix" => call_suffix(children),
             "Expr" => passthrough(children),
             "Conditional" => conditional(children),
+            "ForExpression" => for_expression(children, range),
+            "Comparison" => comparison(children),
             "Arithmetic" | "Term" => fold_binary(children),
             "Factor" => primary(children),
             other => Err(format!("unknown authored component {other}")),
@@ -182,6 +192,10 @@ impl SourceParseObserver for AstBuilder<'_> {
                     "IF" => Item::Punct("if"),
                     "THEN" => Item::Punct("then"),
                     "ELSE" => Item::Punct("else"),
+                    "FOR" => Item::Punct("for"),
+                    "IN" => Item::Punct("in"),
+                    "ASSIGN" => Item::Punct("="),
+                    "LT" => Item::Op('<'),
                     "PLUS" => Item::Op('+'),
                     "MINUS" => Item::Op('-'),
                     "STAR" => Item::Op('*'),
@@ -434,6 +448,106 @@ fn conditional(children: Vec<LocatedItem>) -> Result<Item, String> {
         )),
     }
 }
+fn comparison(children: Vec<LocatedItem>) -> Result<Item, String> {
+    match children.as_slice() {
+        [LocatedItem {
+            item: Item::Node(expression),
+            ..
+        }] => Ok(Item::Node(expression.clone())),
+        [LocatedItem {
+            item: Item::Node(lhs),
+            ..
+        }, LocatedItem {
+            item: Item::Op('<'),
+            ..
+        }, LocatedItem {
+            item: Item::Node(rhs),
+            ..
+        }] => Ok(Item::Node(Expr {
+            kind: ExprKind::Binary('<', Box::new(lhs.clone()), Box::new(rhs.clone())),
+            range: SourceRange {
+                start: lhs.range.start,
+                end: rhs.range.end,
+            },
+        })),
+        _ => Err(format!("comparison has unexpected children: {children:?}")),
+    }
+}
+fn for_expression(children: Vec<LocatedItem>, range: SourceRange) -> Result<Item, String> {
+    let (variable, start, condition, step, body) = match children.as_slice() {
+        [LocatedItem {
+            item: Item::Punct("for"),
+            ..
+        }, LocatedItem {
+            item: Item::Name(variable),
+            ..
+        }, LocatedItem {
+            item: Item::Punct("="),
+            ..
+        }, LocatedItem {
+            item: Item::Node(start),
+            ..
+        }, LocatedItem {
+            item: Item::Punct(","),
+            ..
+        }, LocatedItem {
+            item: Item::Node(condition),
+            ..
+        }, LocatedItem {
+            item: Item::Punct("in"),
+            ..
+        }, LocatedItem {
+            item: Item::Node(body),
+            ..
+        }] => (variable, start, condition, None, body),
+        [LocatedItem {
+            item: Item::Punct("for"),
+            ..
+        }, LocatedItem {
+            item: Item::Name(variable),
+            ..
+        }, LocatedItem {
+            item: Item::Punct("="),
+            ..
+        }, LocatedItem {
+            item: Item::Node(start),
+            ..
+        }, LocatedItem {
+            item: Item::Punct(","),
+            ..
+        }, LocatedItem {
+            item: Item::Node(condition),
+            ..
+        }, LocatedItem {
+            item: Item::Punct(","),
+            ..
+        }, LocatedItem {
+            item: Item::Node(step),
+            ..
+        }, LocatedItem {
+            item: Item::Punct("in"),
+            ..
+        }, LocatedItem {
+            item: Item::Node(body),
+            ..
+        }] => (variable, start, condition, Some(step), body),
+        _ => {
+            return Err(format!(
+                "for expression has unexpected children: {children:?}"
+            ))
+        }
+    };
+    Ok(Item::Node(Expr {
+        kind: ExprKind::For {
+            variable: variable.clone(),
+            start: Box::new(start.clone()),
+            condition: Box::new(condition.clone()),
+            step: step.map(|step| Box::new(step.clone())),
+            body: Box::new(body.clone()),
+        },
+        range,
+    }))
+}
 fn primary(children: Vec<LocatedItem>) -> Result<Item, String> {
     match children.as_slice() {
         [LocatedItem {
@@ -532,11 +646,14 @@ struct HostFunction {
     call: NativeFunction,
 }
 const MAX_CALL_DEPTH: usize = 512;
+// A shared per-expression budget also caps work from nested loops and recursive calls.
+const MAX_TOTAL_LOOP_ITERATIONS: usize = 100_000;
 
 struct Runtime {
     functions: HashMap<String, FunctionDefinition>,
     externals: HashMap<String, Prototype>,
     native_functions: HashMap<String, HostFunction>,
+    loop_budget: Cell<usize>,
 }
 impl Default for Runtime {
     fn default() -> Self {
@@ -565,7 +682,15 @@ impl Default for Runtime {
                         call: native_sqrt,
                     },
                 ),
+                (
+                    "putchard".to_owned(),
+                    HostFunction {
+                        arity: 1,
+                        call: native_putchard,
+                    },
+                ),
             ]),
+            loop_budget: Cell::new(MAX_TOTAL_LOOP_ITERATIONS),
         }
     }
 }
@@ -577,6 +702,19 @@ fn native_cos(arguments: &[f64]) -> Result<f64, String> {
 }
 fn native_sqrt(arguments: &[f64]) -> Result<f64, String> {
     Ok(arguments[0].sqrt())
+}
+fn native_putchard(arguments: &[f64]) -> Result<f64, String> {
+    let value = arguments[0];
+    if !value.is_finite() || value.fract() != 0.0 || !(0.0..=127.0).contains(&value) {
+        return Err(format!(
+            "putchard expects an ASCII integer code in 0..=127, got {value}"
+        ));
+    }
+    let mut stdout = io::stdout().lock();
+    stdout
+        .write_all(&[value as u8])
+        .map_err(|error| error.to_string())?;
+    Ok(0.0)
 }
 impl Runtime {
     fn define(&mut self, definition: FunctionDefinition) -> Result<(), String> {
@@ -658,7 +796,21 @@ impl Runtime {
     }
 
     fn evaluate(&self, expression: &Expr) -> Result<f64, String> {
-        eval_with_runtime(expression, &mut HashMap::new(), self, 0)
+        self.loop_budget.set(MAX_TOTAL_LOOP_ITERATIONS);
+        let result = eval_with_runtime(expression, &mut HashMap::new(), self, 0);
+        self.loop_budget.set(MAX_TOTAL_LOOP_ITERATIONS);
+        result
+    }
+
+    fn consume_loop_iteration(&self) -> Result<(), String> {
+        let remaining = self.loop_budget.get();
+        if remaining == 0 {
+            return Err(format!(
+                "evaluation exceeded the total loop budget of {MAX_TOTAL_LOOP_ITERATIONS} iterations"
+            ));
+        }
+        self.loop_budget.set(remaining - 1);
+        Ok(())
     }
 
     fn execute_item(&mut self, item: &TopLevelItem) -> Result<Option<f64>, String> {
@@ -742,6 +894,56 @@ fn validate_prototype(prototype: &Prototype) -> Result<(), String> {
 fn eval(expr: &Expr, env: &mut HashMap<String, f64>) -> Result<f64, String> {
     eval_with_runtime(expr, env, &Runtime::default(), 0)
 }
+/// Kaleidoscope conditions use ordered nonzero truth: both zero and NaN are false.
+fn condition_is_true(value: f64) -> bool {
+    !value.is_nan() && value != 0.0
+}
+
+fn eval_for(
+    variable: &str,
+    start: &Expr,
+    condition: &Expr,
+    step: Option<&Expr>,
+    body: &Expr,
+    environment: &mut HashMap<String, f64>,
+    runtime: &Runtime,
+    call_depth: usize,
+) -> Result<f64, String> {
+    let initial = eval_with_runtime(start, environment, runtime, call_depth)?;
+    let previous_binding = environment.insert(variable.to_owned(), initial);
+    let result = (|| loop {
+        runtime.consume_loop_iteration()?;
+        eval_with_runtime(body, environment, runtime, call_depth)?;
+        let step_value = match step {
+            Some(step) => eval_with_runtime(step, environment, runtime, call_depth)?,
+            None => 1.0,
+        };
+        let current = environment
+            .get(variable)
+            .copied()
+            .ok_or_else(|| format!("for loop variable {variable:?} disappeared"))?;
+        let next = current + step_value;
+        environment.insert(variable.to_owned(), next);
+        let test = eval_with_runtime(condition, environment, runtime, call_depth)?;
+        if !condition_is_true(test) {
+            return Ok(0.0);
+        }
+        if step_value.is_nan()
+            || next == current
+            || (next.is_nan() && current.is_nan())
+        {
+            return Err(format!("for loop variable {variable:?} did not advance"));
+        }
+    })();
+    // Restore the surrounding scope even when the condition, step, or body fails.
+    if let Some(previous) = previous_binding {
+        environment.insert(variable.to_owned(), previous);
+    } else {
+        environment.remove(variable);
+    }
+    result
+}
+
 fn eval_with_runtime(
     expr: &Expr,
     env: &mut HashMap<String, f64>,
@@ -758,13 +960,28 @@ fn eval_with_runtime(
         ExprKind::Group(value) => eval_with_runtime(value, env, runtime, call_depth),
         ExprKind::Conditional(condition, then_branch, else_branch) => {
             let condition = eval_with_runtime(condition, env, runtime, call_depth)?;
-            // Mirror LLVM's ordered-not-equal predicate: NaN is false, zero is false.
-            if !condition.is_nan() && condition != 0.0 {
+            if condition_is_true(condition) {
                 eval_with_runtime(then_branch, env, runtime, call_depth)
             } else {
                 eval_with_runtime(else_branch, env, runtime, call_depth)
             }
         }
+        ExprKind::For {
+            variable,
+            start,
+            condition,
+            step,
+            body,
+        } => eval_for(
+            variable,
+            start,
+            condition,
+            step.as_deref(),
+            body,
+            env,
+            runtime,
+            call_depth,
+        ),
         ExprKind::Call(name, arguments) => runtime.invoke(name, arguments, env, call_depth),
         ExprKind::Binary(op, lhs, rhs) => {
             let a = eval_with_runtime(lhs, env, runtime, call_depth)?;
@@ -773,6 +990,7 @@ fn eval_with_runtime(
                 '+' => Ok(a + b),
                 '-' => Ok(a - b),
                 '*' => Ok(a * b),
+                '<' => Ok(if a < b { 1.0 } else { 0.0 }),
                 '/' if b != 0.0 => Ok(a / b),
                 '/' => Err("division by zero".into()),
                 _ => Err(format!("unknown operator {op}")),
@@ -811,6 +1029,9 @@ fn emit_ir(expr: &Expr) -> Result<String, String> {
                 ExprKind::Call(name, _) => Err(format!(
                     "IR emission for function calls is not implemented ({name:?})"
                 )),
+                ExprKind::For { .. } => {
+                    Err("IR emission for for/in loops is not implemented".into())
+                }
                 ExprKind::Conditional(condition, then_branch, else_branch) => {
                     self.conditional(condition, then_branch, else_branch)
                 }
@@ -825,6 +1046,16 @@ fn emit_ir(expr: &Expr) -> Result<String, String> {
                 ExprKind::Binary(operator, lhs, rhs) => {
                     let left = self.expression(lhs)?;
                     let right = self.expression(rhs)?;
+                    if *operator == '<' {
+                        let comparison = self.name();
+                        self.body.push_str(&format!(
+                            "  {comparison} = fcmp olt double {left}, {right}\n"
+                        ));
+                        let result = self.name();
+                        self.body
+                            .push_str(&format!("  {result} = uitofp i1 {comparison} to double\n"));
+                        return Ok(result);
+                    }
                     let instruction = match operator {
                         '+' => "fadd",
                         '-' => "fsub",
@@ -1070,8 +1301,9 @@ fn main() -> ExitCode {
             TopLevelItem::Expression(expression) => {
                 #[cfg(feature = "llvm")]
                 {
-                    // Reference evaluation enforces language-level runtime errors first.
-                    match eval(&expression, &mut HashMap::new())
+                    // Reject unsupported constructs before reference evaluation can run them.
+                    match emit_ir(&expression)
+                        .and_then(|_| eval(&expression, &mut HashMap::new()))
                         .and_then(|_| execute_ir(&expression))
                     {
                         Ok(value) => {
@@ -1304,12 +1536,214 @@ mod tests {
     }
 
     #[test]
+    fn loop_keywords_do_not_capture_longer_identifiers() {
+        let spec = lexer_source::parse(LEXER).unwrap();
+        let plan = GlobalScannerPlan::build_default(&spec).unwrap();
+        let mut scanner = GlobalScanner::new("for format in inside", &plan);
+        let mut tokens = Vec::new();
+        while let Some(terminal) = scanner.peek() {
+            tokens.push((
+                terminal.name().to_owned(),
+                scanner.current_lexeme().unwrap().to_owned(),
+            ));
+            scanner.bump();
+        }
+        assert_eq!(
+            tokens,
+            [
+                ("FOR".into(), "for".into()),
+                ("IDENT".into(), "format".into()),
+                ("IN".into(), "in".into()),
+                ("IDENT".into(), "inside".into()),
+            ]
+        );
+    }
+
+    #[test]
     fn conditional_ir_uses_a_branch_and_phi_merge() {
         let ir = emit_ir(&parse("if 1 then 2 else 3").unwrap()).unwrap();
         assert!(ir.contains("fcmp one double 1.0, 0.0"));
         assert!(ir.contains("br i1 %v0, label %if.then0, label %if.else1"));
         assert!(ir.contains("phi double [2.0, %if.then0], [3.0, %if.else1]"));
     }
+    #[test]
+    fn comparison_and_for_syntax_build_typed_nodes_with_source_ranges() {
+        let source = "for i = 1, i < 5, 2 in i * 2";
+        let expression = parse(source).unwrap();
+        assert_eq!(
+            &source[expression.range.start..expression.range.end],
+            source
+        );
+        let ExprKind::For {
+            variable,
+            start,
+            condition,
+            step,
+            body,
+        } = &expression.kind
+        else {
+            panic!("expected for expression")
+        };
+        assert_eq!(variable, "i");
+        assert!(matches!(&start.kind, ExprKind::Number(value) if *value == 1.0));
+        assert!(matches!(&condition.kind, ExprKind::Binary('<', _, _)));
+        assert!(matches!(
+            step.as_deref().map(|step| &step.kind),
+            Some(ExprKind::Number(value)) if *value == 2.0
+        ));
+        assert!(matches!(&body.kind, ExprKind::Binary('*', _, _)));
+
+        let default_step = parse("for j = 0, j < 1 in j").unwrap();
+        assert!(matches!(
+            default_step.kind,
+            ExprKind::For { step: None, .. }
+        ));
+        assert!(matches!(
+            parse("1 < 2").unwrap().kind,
+            ExprKind::Binary('<', _, _)
+        ));
+        assert!(parse("1 < 2 < 3").unwrap_err().contains("syntax"));
+    }
+
+    #[test]
+    fn malformed_for_headers_are_syntax_errors() {
+        for source in [
+            "for i = 0 i < 2 in i",
+            "for i = 0, i < 2, in i",
+            "for i = 0, i < 2 in",
+        ] {
+            assert!(parse(source).unwrap_err().contains("syntax"), "source: {source}");
+        }
+    }
+
+    #[test]
+    fn comparison_results_are_numeric_and_nan_is_false() {
+        assert_eq!(
+            eval(&parse("1 < 2").unwrap(), &mut HashMap::new()).unwrap(),
+            1.0
+        );
+        assert_eq!(
+            eval(&parse("2 < 1").unwrap(), &mut HashMap::new()).unwrap(),
+            0.0
+        );
+        assert_eq!(
+            eval(&parse("1 + 2 < 2 * 2").unwrap(), &mut HashMap::new()).unwrap(),
+            1.0
+        );
+        assert_eq!(
+            eval(
+                &parse("1e308 * 1e308 - 1e308 * 1e308 < 0").unwrap(),
+                &mut HashMap::new()
+            )
+            .unwrap(),
+            0.0
+        );
+    }
+
+    #[test]
+    fn for_loop_scopes_restore_shadowed_names_even_on_errors() {
+        let runtime = Runtime::default();
+        let expression = parse("for i = i + 1, i < 12 in i").unwrap();
+        let mut environment = HashMap::from([("i".to_owned(), 9.0)]);
+        assert_eq!(
+            eval_with_runtime(&expression, &mut environment, &runtime, 0).unwrap(),
+            0.0
+        );
+        assert_eq!(environment.get("i"), Some(&9.0));
+
+        for source in [
+            "for i = missing, i < 2 in 0",
+            "for i = 0, missing in 0",
+            "for i = 0, i < 2, missing in 0",
+            "for i = 0, i < 2 in missing",
+        ] {
+            let failing = parse(source).unwrap();
+            assert!(eval_with_runtime(&failing, &mut environment, &runtime, 0)
+                .unwrap_err()
+                .contains("unknown variable"));
+            assert_eq!(environment.get("i"), Some(&9.0), "source: {source}");
+        }
+
+        let nested_failure =
+            parse("for i = 0, i < 2 in for i = 0, i < 2 in missing").unwrap();
+        assert!(eval_with_runtime(&nested_failure, &mut environment, &runtime, 0)
+            .unwrap_err()
+            .contains("unknown variable"));
+        assert_eq!(environment.get("i"), Some(&9.0));
+
+        let mut empty_environment = HashMap::new();
+        let no_shadow = parse("for i = 0, i < 2 in i").unwrap();
+        eval_with_runtime(&no_shadow, &mut empty_environment, &runtime, 0).unwrap();
+        assert!(!empty_environment.contains_key("i"));
+    }
+
+    #[test]
+    fn for_loops_reject_nonprogress_and_bound_execution() {
+        let runtime = Runtime::default();
+        let stationary = parse("for i = 0, 1, 0 in 0").unwrap();
+        assert!(runtime
+            .evaluate(&stationary)
+            .unwrap_err()
+            .contains("did not advance"));
+
+        let nan_step = parse("for i = 0, 1, 1e308 * 1e308 - 1e308 * 1e308 in 0").unwrap();
+        assert!(runtime
+            .evaluate(&nan_step)
+            .unwrap_err()
+            .contains("did not advance"));
+
+        let unbounded = parse("for i = 0, 1, -1 in 0").unwrap();
+        assert!(runtime
+            .evaluate(&unbounded)
+            .unwrap_err()
+            .contains("total loop budget of 100000 iterations"));
+
+        let nested = parse("for i = 0, i < 500 in for j = 0, j < 500 in 0").unwrap();
+        assert!(runtime
+            .evaluate(&nested)
+            .unwrap_err()
+            .contains("total loop budget of 100000 iterations"));
+    }
+
+    #[test]
+    fn loop_budget_is_shared_across_function_calls() {
+        let mut runtime = Runtime::default();
+        let TopLevelItem::Definition(definition) =
+            parse_item("def spin(n) for j = 0, j < n in 0").unwrap()
+        else {
+            panic!("expected a function definition")
+        };
+        runtime.define(definition).unwrap();
+        let expression = parse("for i = 0, i < 200 in spin(600)").unwrap();
+        assert!(runtime
+            .evaluate(&expression)
+            .unwrap_err()
+            .contains("total loop budget of 100000 iterations"));
+    }
+
+    #[test]
+    fn loop_budget_resets_for_each_top_level_expression() {
+        let runtime = Runtime::default();
+        let expression = parse("for i = 0, i < 60000 in 0").unwrap();
+        assert_eq!(runtime.evaluate(&expression).unwrap(), 0.0);
+        assert_eq!(runtime.evaluate(&expression).unwrap(), 0.0);
+    }
+
+    #[test]
+    fn for_loops_and_function_calls_are_outside_expression_ir_emission() {
+        let expression = parse("for i = 0, i < 1 in i").unwrap();
+        assert!(emit_ir(&expression)
+            .unwrap_err()
+            .contains("IR emission for for/in loops is not implemented"));
+    }
+
+    #[test]
+    fn comparison_ir_lowers_boolean_to_double() {
+        let ir = emit_ir(&parse("1 < 2").unwrap()).unwrap();
+        assert!(ir.contains("fcmp olt double 1.0, 2.0"));
+        assert!(ir.contains("uitofp i1 %v0 to double"));
+    }
+
     #[test]
     fn function_syntax_builds_prototypes_definitions_and_calls() {
         let source = "def add(lhs, rhs) lhs + rhs";
@@ -1572,6 +2006,7 @@ mod tests {
     #[test]
     fn llvm_accepts_generated_ir() {
         verify_ir(&emit_ir(&parse("2 + 3 * 4").unwrap()).unwrap()).unwrap();
+        verify_ir(&emit_ir(&parse("1 < 2").unwrap()).unwrap()).unwrap();
     }
     #[cfg(feature = "llvm")]
     #[test]
@@ -1582,6 +2017,10 @@ mod tests {
             "-0",
             "10 - 3 - 2",
             "24 / 4 / 2",
+            "1 < 2",
+            "2 < 1",
+            "1e308 * 1e308 - 1e308 * 1e308 < 0",
+            "if 1 < 2 then 7 else 9",
             "if 1 then 11 else 1 / 0",
             "if 0 then 1 / 0 else 22",
             "if 0 then 99 else if 1 then 24 else 90",

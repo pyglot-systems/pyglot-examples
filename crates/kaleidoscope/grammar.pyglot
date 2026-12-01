@@ -7,6 +7,10 @@ terminal PLUS
 terminal MINUS
 terminal STAR
 terminal SLASH
+terminal LT
+terminal ASSIGN
+terminal FOR
+terminal IN
 terminal LPAREN
 terminal RPAREN
 terminal COMMA
@@ -21,8 +25,10 @@ Prototype = IDENT LPAREN Parameters? RPAREN
 Parameters = IDENT (COMMA IDENT)*
 Arguments = Expr (COMMA Expr)*
 CallSuffix = LPAREN Arguments? RPAREN
-Expr = Conditional | Arithmetic
+Expr = Conditional | ForExpression | Comparison
 Conditional = IF Expr THEN Expr ELSE Expr
+ForExpression = FOR IDENT ASSIGN Expr COMMA Expr (COMMA Expr)? IN Expr
+Comparison = Arithmetic (LT Arithmetic)?
 Arithmetic = Term ((PLUS | MINUS) Term)*
 Term = Factor ((STAR | SLASH) Factor)*
 Factor = MINUS Factor | NUMBER | IDENT CallSuffix? | LPAREN Expr RPAREN
