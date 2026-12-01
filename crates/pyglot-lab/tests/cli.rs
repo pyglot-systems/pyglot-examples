@@ -26,6 +26,8 @@ const LEXER: &str = "grammars/parentheses.lex";
 const INPUT: &str = "fixtures/parentheses-valid.txt";
 const JSON_GRAMMAR: &str = "grammars/json.pyglot";
 const JSON_LEXER: &str = "grammars/json.lex";
+const LUA54_GRAMMAR: &str = "grammars/lua54-subset.pyglot";
+const LUA54_LEXER: &str = "grammars/lua54-subset.lex";
 
 #[test]
 fn help_and_check_report_ready_grammar() {
@@ -235,4 +237,167 @@ fn authored_generated_json_frontend_matches_the_handwritten_reference_corpus() {
         assert_eq!(response["ok"], false, "{source:?}: {response}");
         assert!(response["kind"].is_string(), "{source:?}: {response}");
     }
+}
+
+#[test]
+fn lua54_subset_corpus_separates_acceptance_from_scanner_limits() {
+    let arguments = [
+        "parse",
+        LUA54_GRAMMAR,
+        "--lexer",
+        LUA54_LEXER,
+        "--input",
+        "fixtures/lua54-valid.lua",
+    ];
+    let valid = run(&arguments, None);
+    assert!(
+        valid.status.success(),
+        "{}",
+        String::from_utf8_lossy(&valid.stderr)
+    );
+    assert!(String::from_utf8_lossy(&valid.stdout).ends_with("accepted\n"));
+
+    let keyword_prefix = run(
+        &["scan", LUA54_LEXER, "--input", "-", "--format", "json"],
+        Some("ifx"),
+    );
+    assert!(keyword_prefix.status.success());
+    let keyword_tokens: serde_json::Value = serde_json::from_slice(&keyword_prefix.stdout).unwrap();
+    assert_eq!(keyword_tokens["tokens"][0]["terminal"], "NAME");
+
+    let unicode = run(
+        &["scan", LUA54_LEXER, "--input", "-", "--format", "json"],
+        Some("\"λ\""),
+    );
+    assert!(unicode.status.success());
+    let unicode_tokens: serde_json::Value = serde_json::from_slice(&unicode.stdout).unwrap();
+    assert_eq!(unicode_tokens["tokens"][0]["span"]["start"], 0);
+    assert_eq!(unicode_tokens["tokens"][0]["span"]["end"], 4);
+
+    let escaped_line_endings = format!(
+        "local cr = \"left\\{cr}right\"\nlocal crlf = \"left\\{cr}{lf}right\"\nlocal whitespace = \"left\\z {vt}{ff}{cr}{lf}right\"\nreturn cr;",
+        cr = '\r',
+        lf = '\n',
+        vt = '\u{000b}',
+        ff = '\u{000c}',
+    );
+    let escape_boundaries = run(
+        &[
+            "parse",
+            LUA54_GRAMMAR,
+            "--lexer",
+            LUA54_LEXER,
+            "--input",
+            "-",
+        ],
+        Some(&escaped_line_endings),
+    );
+    assert!(
+        escape_boundaries.status.success(),
+        "{}",
+        String::from_utf8_lossy(&escape_boundaries.stderr)
+    );
+
+    let generated = run(
+        &[
+            "parse",
+            LUA54_GRAMMAR,
+            "--lexer",
+            LUA54_LEXER,
+            "--input",
+            "fixtures/lua54-generated-workload.lua",
+        ],
+        None,
+    );
+    assert!(
+        generated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
+    assert!(String::from_utf8_lossy(&generated.stdout).ends_with("accepted\n"));
+    let workload = std::fs::read_to_string("fixtures/lua54-generated-workload.lua").unwrap();
+    assert_eq!(workload.matches("  if item_").count(), 32);
+    assert_eq!(workload.len(), 4748);
+
+    for (fixture, expected_kind, eof_span) in [
+        ("fixtures/lua54-invalid.lua", "early_eof", Some(69)),
+        (
+            "fixtures/lua54-invalid-return-followed.lua",
+            "unexpected_token",
+            None,
+        ),
+        ("fixtures/lua54-invalid-escape.lua", "lexical_failure", None),
+    ] {
+        let output = run(
+            &[
+                "parse",
+                LUA54_GRAMMAR,
+                "--lexer",
+                LUA54_LEXER,
+                "--input",
+                fixture,
+                "--format",
+                "json",
+            ],
+            None,
+        );
+        assert!(!output.status.success(), "accepted {fixture}");
+        let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(response["kind"], expected_kind, "{fixture}: {response}");
+        if let Some(span) = eof_span {
+            assert_eq!(response["span"]["start"], span);
+            assert_eq!(response["span"]["end"], span);
+        }
+    }
+
+    let unsupported = run(
+        &[
+            "parse",
+            LUA54_GRAMMAR,
+            "--lexer",
+            LUA54_LEXER,
+            "--input",
+            "fixtures/lua54-unsupported-long-bracket.lua",
+            "--format",
+            "json",
+        ],
+        None,
+    );
+    assert!(!unsupported.status.success());
+    let response: serde_json::Value = serde_json::from_slice(&unsupported.stdout).unwrap();
+    assert_eq!(response["kind"], "lexical_failure");
+    assert_eq!(response["span"]["start"], 97);
+    assert_eq!(response["span"]["end"], 98);
+
+    let long_comment = run(
+        &[
+            "parse",
+            LUA54_GRAMMAR,
+            "--lexer",
+            LUA54_LEXER,
+            "--input",
+            "fixtures/lua54-unsupported-long-comment.lua",
+            "--format",
+            "json",
+        ],
+        None,
+    );
+    assert!(!long_comment.status.success());
+    let response: serde_json::Value = serde_json::from_slice(&long_comment.stdout).unwrap();
+    assert_eq!(response["kind"], "unexpected_token");
+    assert_eq!(response["span"]["start"], 82);
+    assert_eq!(response["span"]["end"], 89);
+
+    let repeat_return = run(
+        &[
+            "check",
+            "grammars/lua54-return-as-repeating-statement.pyglot",
+        ],
+        None,
+    );
+    assert!(!repeat_return.status.success());
+    let conflict = String::from_utf8_lossy(&repeat_return.stderr);
+    assert!(conflict.contains("grammar_conflict"), "{conflict}");
+    assert!(conflict.contains("ShiftReduce"), "{conflict}");
+    assert!(conflict.contains("lookahead: \"NAME\""), "{conflict}");
 }
