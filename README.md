@@ -38,6 +38,7 @@ The gallery currently includes:
 | [Visual Parser Workbench](crates/pyglot-visualizer/README.md) | Native interactive view of generated canonical ELR pilot, scanner spans, component reductions, and diagnostics | `cargo run --locked -p pyglot-visualizer` |
 | [Custom token source](crates/token-source/README.md) | Parser-only integration when another tool owns tokenization | `cargo run --locked -p token-source` |
 | [Neovim JSON](editors/neovim/README.md) | Generated scanner + ELR parser over authored JSON specs; full-buffer diagnostics | `cargo build --locked -p pyglot-lab && nvim --headless -u NONE -l tests/neovim-json.lua` |
+| [Kaleidoscope compiler](crates/kaleidoscope/README.md) | Generated frontend, interpreter, LLVM IR and optional JIT; [tutorial](crates/kaleidoscope/tutorial/README.md) | `cd crates/kaleidoscope && cargo run --locked -- run '2 + 3 * 4'` |
 | [Calculator](crates/calculator/README.md) | Generated scanning, precedence, event-based evaluation, and failures | `cargo run --locked -p calculator -- "2 + 3 * 4"` |
 | [Grammar checker](crates/convergence/README.md) | External EBNF validation and conflict diagnostics | `cargo run --locked -p convergence -- crates/convergence/fixtures/assignment.pyglot` |
 
@@ -118,7 +119,9 @@ optional return at the end of each block, matching Lua's final-statement rule;
 
 ## Build and test
 
-The workspace pins Pyglot to a Git revision of the canonical repository; `Cargo.lock` records that revision and the Rust dependencies. The visualizer uses `ParserPlan::inspect` from core commit `94ee3365e76ad3d20d10d95c1166ed498e19cfbe`. This campaign does not publish that commit: a clean external build of the visualizer requires the core revision to be available from the public repository first. Other examples remain on the existing public core contract.
+See the [functionality checks](docs/smoke-tests.md) for commands and expected results.
+
+The workspace pins Pyglot to a Git revision of the canonical repository; `Cargo.lock` records that revision and the Rust dependencies. The visualizer uses `ParserPlan::inspect` from the pinned public core revision.
 
 ```sh
 cargo fmt --all -- --check

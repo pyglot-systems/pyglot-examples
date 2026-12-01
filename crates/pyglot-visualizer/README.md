@@ -18,6 +18,6 @@ Examples include nested groups, Unicode-spanned tokens, invalid/incomplete input
 
 The pilot is a canonical ELR(1) control graph, **not** a source-occurrence graph. Candidate `pi` is static pilot lookahead; it is not the active caller-local runtime `rho`. The public inspection DTO does not expose proof provenance/source spans or runtime origins/restoration. The source-facing observer reports terminal reads, component name and child arity, and parse outcome; it is not a full source-occurrence tree or per-shift/reduction execution trace. A generation conflict is not itself proof of source ambiguity. The app marks these limits in each view.
 
-## Dependency ordering
+## Dependency
 
-`ParserPlan::inspect` is introduced by core revision `94ee3365e76ad3d20d10d95c1166ed498e19cfbe` (local commit `feat(parser): add canonical pilot inspection view`). The examples workspace pins that core revision. This campaign does not publish or push the core commit; an external build from the public remote requires the core revision to be integrated first. During local campaign validation a temporary `../pyglot/core` path override is used, then replaced by the exact Git revision. No machine-local path belongs in the committed examples manifest.
+The workspace pins Pyglot to `fdac296439945db564f053d7dddf646f041004c0`, including `ParserPlan::inspect`. No local path override is required.

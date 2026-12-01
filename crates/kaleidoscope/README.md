@@ -1,6 +1,6 @@
 # Kaleidoscope: Pyglot frontend, Rust interpreter, optional LLVM
 
-An independently written, deliberately small companion to the [official LLVM Kaleidoscope tutorial](https://llvm.org/docs/tutorial/MyFirstLanguageFrontend/index.html). It uses the public `pyglot` Git dependency at revision `7d8a5ca8fcb6f8827d1393dc15917a39498a8fb6`; its own manifest and lockfile make this a separately buildable consumer. Build the lexer specification, scanner plan, grammar and parser plan in `parse`, then observe parser events to assemble an application-owned AST for top-level definitions, externs, and expressions, including prototype and call nodes. The interpreter and IR emitter consume that AST independently.
+An independently written, deliberately small companion to the [official LLVM Kaleidoscope tutorial](https://llvm.org/docs/tutorial/MyFirstLanguageFrontend/index.html). It uses the public `pyglot` Git dependency at revision `fdac296439945db564f053d7dddf646f041004c0`; its own manifest and lockfile make this a separately buildable consumer. Build the lexer specification, scanner plan, grammar and parser plan in `parse`, then observe parser events to assemble an application-owned AST for top-level definitions, externs, and expressions, including prototype and call nodes. The interpreter and IR emitter consume that AST independently.
 
 ## Run
 
@@ -44,7 +44,7 @@ The complete nine-chapter companion is indexed in [`tutorial/README.md`](tutoria
 
 The LLVM feature remains optional. Function declarations/definitions/calls, `for/in`, `var/in`, and assignment execute in the interpreter only; function, loop, and mutable-variable IR/JIT lowering, user-defined operators/dynamic precedence, global variable persistence, object files, and debug metadata are not yet implemented. In particular, operator precedence is fixed by the generated grammar; current plans are rebuilt for each `parse_item` call and are not cached per operator environment. The AST retains target-source UTF-8 byte ranges but the emitter does not consume them for LLVM debug metadata, so this is not a complete source-to-IR map.
 
-**Proposed repository integration:** add a “Kaleidoscope compiler” entry under the educational compiler examples in the parent examples README, linking here. This package is standalone; no shared workspace manifest or README was changed during this isolated campaign.
+This standalone package is linked from the parent examples gallery.
 
 ### Independent grammar-conflict check (optional)
 
