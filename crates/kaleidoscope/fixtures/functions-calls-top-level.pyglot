@@ -1,0 +1,23 @@
+axiom TopLevel
+terminal DEF
+terminal EXTERN
+terminal IDENT
+terminal NUMBER
+terminal PLUS
+terminal MINUS
+terminal STAR
+terminal SLASH
+terminal LPAREN
+terminal RPAREN
+terminal COMMA
+
+TopLevel = Definition | External | Expr
+Definition = DEF Prototype Expr
+External = EXTERN Prototype
+Prototype = IDENT LPAREN Parameters? RPAREN
+Parameters = IDENT (COMMA IDENT)*
+Arguments = Expr (COMMA Expr)*
+CallSuffix = LPAREN Arguments? RPAREN
+Expr = Term ((PLUS | MINUS) Term)*
+Term = Factor ((STAR | SLASH) Factor)*
+Factor = MINUS Factor | NUMBER | IDENT CallSuffix? | LPAREN Expr RPAREN

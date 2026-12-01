@@ -1,0 +1,61 @@
+# Chapter 2 — Parser and AST
+
+**LLVM source:** [Implementing a Parser and AST](https://llvm.org/docs/tutorial/MyFirstLanguageFrontend/LangImpl02.html)  
+**Status here:** partial and executable; definitions/prototypes/externs/calls parse into typed AST nodes and run in the interpreter REPL, while LLVM function/call lowering remains future work.
+
+## Objective and Pyglot approach
+
+The LLVM chapter separates syntax from AST representation and introduces primary expressions, binary precedence, function prototypes/definitions, calls, and top-level expressions. Instead of handwritten recursive descent plus precedence climbing, this companion authors EBNF in [`grammar.pyglot`](../../grammar.pyglot), builds a generated `ParserPlan`, and folds `SourceParseEvent` component reductions into a caller-owned Rust AST.
+
+The active grammar starts with `TopLevel = Definition | External | Expr` and one top-level item per parse. `Expr = Conditional | Arithmetic` then separates the low-precedence conditional from arithmetic/term levels, recursive unary minus, and parenthesized expressions. Repetition over arithmetic operators is folded left-to-right into AST nodes, giving the familiar multiplication-before-addition and left associativity. Parentheses are required when a whole conditional is used as an arithmetic operand. This avoids the ambiguous factor-level grammar retained in [`conditional-expression-conflict.pyglot`](../../fixtures/conditional-expression-conflict.pyglot). `Prototype`, `Parameters`, `Arguments`, and `CallSuffix` reductions build names, definition/external nodes, and call arguments; the interpreter uses these nodes in its REPL.
+
+The AST nodes carry target-source byte ranges. The public observer reports component names and child arities, not a lossless authored EBNF occurrence tree; the builder relies only on shapes established by this grammar.
+
+## Incremental path
+
+1. Trace `2 + 3 * 4` through `Arithmetic`, `Term`, and `Factor`; compare it with `(2 + 3) * 4`.
+2. Inspect `AstBuilder::reduce`, `fold_binary`, and `primary` in [`src/main.rs`](../../src/main.rs). Each component reduction replaces its consumed stack suffix with one semantic item.
+3. Compare `if 1 then 2 else 3 + 4` with `(if 1 then 2 else 3) + 4`. The first gives `2`; the parenthesized form gives `6`.
+4. Add grammar alternatives only alongside AST-shape and malformed-input tests. Do not equate a parser-generation conflict with a complete parse or an ambiguity proof.
+
+The left fold's essential Rust construction is:
+
+```rust
+let range = SourceRange { start: lhs.range.start, end: rhs.range.end };
+lhs = Expr {
+    kind: ExprKind::Binary(op, Box::new(lhs), Box::new(rhs)),
+    range,
+};
+```
+
+The implementation captures the left range before moving `lhs`; see `fold_binary` for the full loop and error checks.
+
+The function/call experiments provide a useful grammar lesson. `Module = Declaration* Expr` with an unterminated function-body expression is ambiguous: `def f() 1 - 2 - 3` can split the body and following expression at either minus. The active grammar uses the conflict-free one-top-level-item boundary and the combined function/call/conditional formulation. The AST builder and interpreter now implement that subset; the REPL accepts one complete item per line, ignores blank/comment-only lines, and continues after errors while returning a failing process status. Matching extern prototypes may precede definitions, and a Kaleidoscope definition takes precedence over a host binding at call time. The details and independent canonical-LR witnesses are in the [conflict analysis](../../README.md#independent-grammar-conflict-check-optional).
+
+## Run and evidence
+
+```sh
+cargo test --locked generated_parse_and_interpret_arithmetic
+cargo test --locked conditionals_bind_weakly_and_parentheses_enable_arithmetic_use
+cargo test --locked function_syntax_builds_prototypes_definitions_and_calls
+cargo test --locked interpreter_persists_definitions_and_evaluates_recursive_calls
+cargo test --locked function_calls_report_unknown_names_arity_and_invalid_prototypes
+cargo test --locked external_declarations_require_a_binding_and_can_bind_host_functions
+cargo test --locked matching_definition_is_preferred_over_declared_host_external
+cargo test --locked repl_ignores_blank_and_comment_only_lines
+cargo test --locked repl_reports_syntax_errors_and_continues_the_session
+cargo test --locked repl_reports_bad_calls_and_continues_the_session
+cargo test --locked malformed_call_and_prototype_boundaries_are_syntax_errors
+cargo test --locked ast_retains_nested_source_ranges_after_a_multibyte_comment
+cargo run --locked -- ast '2 + 3 * 4'
+printf 'def add(x, y) x + y\nadd(2, 3 * 4)\n' | cargo run --locked -- repl
+printf 'extern sin(x)\nsin(0)\n' | cargo run --locked -- repl
+```
+
+Expected semantic value for `2 + 3 * 4` is `14`; the AST root is addition with multiplication on the right. The definition example prints `defined function "add"` then `14`; the external example prints `declared external "sin"` then `0`. Tests also verify empty/nonempty parameter and argument lists, source ranges, recursion, host binding checks, and the low-precedence conditional distinction.
+
+## Exercises
+
+- Extend the LLVM backend from expression-only `@main` to emit prototypes, function bodies, parameter lookup, and calls; preserve interpreter/LLVM parity tests.
+- Keep the one-item parse boundary in the REPL, or design explicit separators and a distinct module AST before accepting multi-item source files.
+- Add source-attributed syntax-error tests for malformed parameter lists, missing call delimiters, and body/argument arity boundaries.

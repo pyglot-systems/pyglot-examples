@@ -1,0 +1,10 @@
+axiom Module
+terminal DEF
+terminal IDENT
+terminal NUMBER
+terminal MINUS
+
+Module = Definition Expr
+Definition = DEF IDENT Expr
+Expr = Expr MINUS Term | Term
+Term = MINUS Term | NUMBER | IDENT
