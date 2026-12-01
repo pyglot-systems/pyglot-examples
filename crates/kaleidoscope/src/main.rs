@@ -471,11 +471,32 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pyglot::parser::{ParserBuildError, ParserConflictKind};
+    use pyglot::{
+        parser::{ParserBuildError, ParserConflictKind},
+        pilot::types::TokenSource,
+    };
     #[test]
     fn recorded_function_call_grammar_candidate_has_generator_conflicts() {
         let spec = lexer_source::parse(include_str!("../fixtures/functions-calls.lex")).unwrap();
-        GlobalScannerPlan::build_default(&spec).unwrap();
+        let scanner_plan = GlobalScannerPlan::build_default(&spec).unwrap();
+        let mut scanner = GlobalScanner::new("def define extern external", &scanner_plan);
+        let mut tokens = Vec::new();
+        while let Some(terminal) = scanner.peek() {
+            tokens.push((
+                terminal.name().to_owned(),
+                scanner.current_lexeme().unwrap().to_owned(),
+            ));
+            scanner.bump();
+        }
+        assert_eq!(
+            tokens,
+            [
+                ("DEF".to_owned(), "def".to_owned()),
+                ("IDENT".to_owned(), "define".to_owned()),
+                ("EXTERN".to_owned(), "extern".to_owned()),
+                ("IDENT".to_owned(), "external".to_owned()),
+            ]
+        );
         let error = match ParserPlan::build(include_str!("../fixtures/functions-calls.pyglot")) {
             Ok(_) => panic!("experimental function/call grammar unexpectedly generated"),
             Err(error) => error,
