@@ -6,13 +6,13 @@ This independently written Rust companion follows all nine implementation chapte
 
 | Chapter | Official LLVM chapter | Companion status |
 |---|---|---|
-| 1 | [Introduction and the Lexer](https://llvm.org/docs/tutorial/MyFirstLanguageFrontend/LangImpl01.html) | Partial: numeric/name/operator scanning, comments, and `def`/`extern`/`if`/`for`/`in` keywords; no standalone token-dump CLI yet. |
-| 2 | [Implementing a Parser and AST](https://llvm.org/docs/tutorial/MyFirstLanguageFrontend/LangImpl02.html) | Partial: generated grammar, typed AST for comparisons and `for/in`, prototypes/definitions/externs/calls, recursive interpreter, and persistent line-oriented REPL; function IR/JIT lowering is absent. |
-| 3 | [Code generation to LLVM IR](https://llvm.org/docs/tutorial/MyFirstLanguageFrontend/LangImpl03.html) | Partial: textual IR for arithmetic, `<` comparisons, and conditional branches, optionally verified by LLVM; loops and function IR are absent. |
-| 4 | [Adding JIT and Optimizer Support](https://llvm.org/docs/tutorial/MyFirstLanguageFrontend/LangImpl04.html) | Partial: optional one-shot expression JIT for arithmetic, comparisons, and conditionals; loops/calls, optimization passes, and persistent JIT modules are absent. Interpreter REPL state exists, but JIT state does not. |
+| 1 | [Introduction and the Lexer](https://llvm.org/docs/tutorial/MyFirstLanguageFrontend/LangImpl01.html) | Partial: numeric/name/operator scanning, comments, and `def`/`extern`/`if`/`for`/`in`/`var` keywords; no standalone token-dump CLI yet. |
+| 2 | [Implementing a Parser and AST](https://llvm.org/docs/tutorial/MyFirstLanguageFrontend/LangImpl02.html) | Partial: generated grammar and typed AST for comparisons, `for/in`, `var/in`, and assignment; prototypes/definitions/externs/calls, recursive interpreter, and persistent line-oriented REPL; LLVM function/control-flow/mutation lowering is absent. |
+| 3 | [Code generation to LLVM IR](https://llvm.org/docs/tutorial/MyFirstLanguageFrontend/LangImpl03.html) | Partial: textual IR for arithmetic, `<` comparisons, and conditional branches, optionally verified by LLVM; loop, function, and mutable-variable IR are absent. |
+| 4 | [Adding JIT and Optimizer Support](https://llvm.org/docs/tutorial/MyFirstLanguageFrontend/LangImpl04.html) | Partial: optional one-shot expression JIT for arithmetic, comparisons, and conditionals; loops, calls, mutation, optimization passes, and persistent JIT modules are absent. Interpreter REPL state exists, but JIT state does not. |
 | 5 | [Extending the Language: Control Flow](https://llvm.org/docs/tutorial/MyFirstLanguageFrontend/LangImpl05.html) | Partial: lazy `if/then/else` and post-test `for/in` in the interpreter; `<` and conditional branch/`phi` lowering exist, but loop IR/JIT lowering is not implemented. |
 | 6 | [Extending the Language: User-defined Operators](https://llvm.org/docs/tutorial/MyFirstLanguageFrontend/LangImpl06.html) | Research/exercise only: the current grammar is static; dynamic precedence architecture is under investigation. |
-| 7 | [Extending the Language: Mutable Variables](https://llvm.org/docs/tutorial/MyFirstLanguageFrontend/LangImpl07.html) | Partial prerequisite: identifiers resolve in environments and `for/in` scopes/restores its induction binding; `var/in`, assignment, mutable slots, and mutable arguments are absent. |
+| 7 | [Extending the Language: Mutable Variables](https://llvm.org/docs/tutorial/MyFirstLanguageFrontend/LangImpl07.html) | Partial: interpreter `var/in`, identifier assignment, and mutable local parameters with shadow restoration; mutable storage and LLVM assignment lowering remain absent. |
 | 8 | [Compiling to Object Code](https://llvm.org/docs/tutorial/MyFirstLanguageFrontend/LangImpl08.html) | Not implemented: textual IR/JIT are not AOT object-file generation. |
 | 9 | [Adding Debug Information](https://llvm.org/docs/tutorial/MyFirstLanguageFrontend/LangImpl09.html) | Partial prerequisite only: AST nodes preserve UTF-8 byte ranges; LLVM source/debug metadata and DWARF are absent. |
 
@@ -32,6 +32,8 @@ cargo run --locked -- run 'if 0 then 1 else 2'
 # 2
 cargo run --locked -- run '1 < 2'
 # 1
+cargo run --locked -- run 'var x = 1 in x = x + 2'
+# 3
 printf 'extern putchard(x)\nfor i = 0, i < 3 in putchard(48 + i)\n' | cargo run --locked -- repl
 # declared external "putchard"
 # 0120
@@ -62,6 +64,6 @@ Read the linked official chapter for its LLVM-specific context, then follow the 
 
 ## Visual companion
 
-The source-first [pipeline illustration](figures/pyglot-kaleidoscope-pipeline.png) is authored in [`pyglot-kaleidoscope-pipeline.typ`](figures/pyglot-kaleidoscope-pipeline.typ) and exported as a compact PNG preview with Typst 0.15.1. From `crates/kaleidoscope/`, rebuild that preview with `typst compile --ppi 60 tutorial/figures/pyglot-kaleidoscope-pipeline.typ tutorial/figures/pyglot-kaleidoscope-pipeline.png`; re-render to `/tmp/pipeline.svg` for a scalable local SVG. The figure is a conceptual boundary map, not a screenshot, machine graph, generated parse trace, or claim that the observer exposes backend execution. This follows the visualizer research's source-first Typst and static-preview approach while clearly distinguishing explanatory art from generated/observed artifacts.
+The source-first [pipeline illustration](figures/pyglot-kaleidoscope-pipeline.png) is authored in [`pyglot-kaleidoscope-pipeline.typ`](figures/pyglot-kaleidoscope-pipeline.typ) and exported as a compact PNG preview with Typst 0.15.1. From `crates/kaleidoscope/`, rebuild that preview with `typst compile --ppi 56 tutorial/figures/pyglot-kaleidoscope-pipeline.typ tutorial/figures/pyglot-kaleidoscope-pipeline.png`; re-render to `/tmp/pipeline.svg` for a scalable local SVG. The figure is a conceptual boundary map, not a screenshot, machine graph, generated parse trace, or claim that the observer exposes backend execution. This follows the visualizer research's source-first Typst and static-preview approach while clearly distinguishing explanatory art from generated/observed artifacts.
 
 ![Conceptual source-to-consumer boundary map for the current Kaleidoscope slice.](figures/pyglot-kaleidoscope-pipeline.png)

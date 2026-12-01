@@ -1,13 +1,13 @@
 # Chapter 2 — Parser and AST
 
 **LLVM source:** [Implementing a Parser and AST](https://llvm.org/docs/tutorial/MyFirstLanguageFrontend/LangImpl02.html)  
-**Status here:** partial and executable; definitions/prototypes/externs/calls, `<` comparisons, conditionals, and `for/in` parse into typed AST nodes and run in the interpreter REPL, while LLVM function/call/loop lowering remains future work.
+**Status here:** partial and executable; definitions/prototypes/externs/calls, `<` comparisons, conditionals, `for/in`, `var/in`, and identifier assignment parse into typed AST nodes and run in the interpreter REPL, while LLVM function/call/loop/mutation lowering remains future work.
 
 ## Objective and Pyglot approach
 
 The LLVM chapter separates syntax from AST representation and introduces primary expressions, binary precedence, function prototypes/definitions, calls, and top-level expressions. Instead of handwritten recursive descent plus precedence climbing, this companion authors EBNF in [`grammar.pyglot`](../../grammar.pyglot), builds a generated `ParserPlan`, and folds `SourceParseEvent` component reductions into a caller-owned Rust AST.
 
-The active grammar starts with `TopLevel = Definition | External | Expr` and one top-level item per parse. `Expr = Conditional | ForExpression | Comparison` keeps conditionals and loops below `Comparison = Arithmetic (LT Arithmetic)?`; arithmetic/term levels, recursive unary minus, and parenthesized expressions remain below comparison. Repetition over arithmetic operators is folded left-to-right into AST nodes, giving multiplication-before-addition and left associativity; `<` is single-use/non-associative. Parentheses are required when a whole conditional or loop is used as an arithmetic operand. This avoids the ambiguous factor-level conditional grammar retained in [`conditional-expression-conflict.pyglot`](../../fixtures/conditional-expression-conflict.pyglot). `Prototype`, `Parameters`, `Arguments`, and `CallSuffix` reductions build names, definition/external nodes, and call arguments; `ForExpression` builds the loop node with an optional step. The interpreter uses these nodes in its REPL.
+The active grammar starts with `TopLevel = Definition | External | Expr` and one top-level item per parse. `Expr = Conditional | ForExpression | VarExpression | Assignment | Comparison` keeps these full-expression forms below `Comparison = Arithmetic (LT Arithmetic)?`; arithmetic/term levels, recursive unary minus, and parenthesized expressions remain below comparison. Repetition over arithmetic operators is folded left-to-right into AST nodes, giving multiplication-before-addition and left associativity; `<` is single-use/non-associative. `Assignment = IDENT ASSIGN Expr` is right-associative and permits only identifier lvalues. `VarBindings` separates declaration lists from expressions, and each `VarBinding` has an optional initializer. Parentheses are required when a whole conditional, loop, variable expression, or assignment is used as an arithmetic operand. This avoids the ambiguous factor-level conditional grammar retained in [`conditional-expression-conflict.pyglot`](../../fixtures/conditional-expression-conflict.pyglot). `Prototype`, `Parameters`, `Arguments`, and `CallSuffix` reductions build names, definition/external nodes, and call arguments; `ForExpression`, `VarExpression`, and `Assignment` build typed nodes with byte ranges. The interpreter uses these nodes in its REPL.
 
 The AST nodes carry target-source byte ranges. The public observer reports component names and child arities, not a lossless authored EBNF occurrence tree; the builder relies only on shapes established by this grammar.
 
@@ -30,7 +30,7 @@ lhs = Expr {
 
 The implementation captures the left range before moving `lhs`; see `fold_binary` for the full loop and error checks.
 
-The function/call experiments provide a useful grammar lesson. `Module = Declaration* Expr` with an unterminated function-body expression is ambiguous: `def f() 1 - 2 - 3` can split the body and following expression at either minus. The active grammar uses the conflict-free one-top-level-item boundary and builds on the combined function/call/conditional formulation with comparison and `for/in` productions. The AST builder and interpreter implement that subset; the REPL accepts one complete item per line, ignores blank/comment-only lines, and continues after errors while returning a failing process status. Matching extern prototypes may precede definitions, and a Kaleidoscope definition takes precedence over a host binding at call time. The details and independent canonical-LR witnesses are in the [conflict analysis](../../README.md#independent-grammar-conflict-check-optional).
+The function/call experiments provide a useful grammar lesson. `Module = Declaration* Expr` with an unterminated function-body expression is ambiguous: `def f() 1 - 2 - 3` can split the body and following expression at either minus. The active grammar uses the conflict-free one-top-level-item boundary and builds on the combined function/call/conditional formulation with comparison, `for/in`, `var/in`, and assignment productions. The AST builder and interpreter implement that subset; the REPL accepts one complete item per line, ignores blank/comment-only lines, and continues after errors while returning a failing process status. Matching extern prototypes may precede definitions, and a Kaleidoscope definition takes precedence over a host binding at call time. The details and independent canonical-LR witnesses are in the [conflict analysis](../../README.md#independent-grammar-conflict-check-optional).
 
 ## Run and evidence
 
@@ -41,6 +41,11 @@ cargo test --locked function_syntax_builds_prototypes_definitions_and_calls
 cargo test --locked comparison_and_for_syntax_build_typed_nodes_with_source_ranges
 cargo test --locked for_loop_scopes_restore_shadowed_names_even_on_errors
 cargo test --locked repl_executes_for_loops_with_default_explicit_and_shadowed_indices
+cargo test --locked var_and_assignment_syntax_build_typed_nodes_with_source_ranges
+cargo test --locked malformed_var_binding_lists_are_syntax_errors
+cargo test --locked var_bindings_initialize_sequentially_default_zero_and_restore_scope
+cargo test --locked repl_supports_scoped_variables_and_mutable_function_parameters
+cargo test --locked repl_scoped_variables_do_not_persist_between_top_level_items
 cargo test --locked interpreter_persists_definitions_and_evaluates_recursive_calls
 cargo test --locked function_calls_report_unknown_names_arity_and_invalid_prototypes
 cargo test --locked external_declarations_require_a_binding_and_can_bind_host_functions
@@ -55,7 +60,7 @@ printf 'def add(x, y) x + y\nadd(2, 3 * 4)\n' | cargo run --locked -- repl
 printf 'extern sin(x)\nsin(0)\n' | cargo run --locked -- repl
 ```
 
-Expected semantic value for `2 + 3 * 4` is `14`; the AST root is addition with multiplication on the right. The definition example prints `defined function "add"` then `14`; the external example prints `declared external "sin"` then `0`. A loop using `putchard` emits `012` and then prints its `0.0` result. Tests also verify empty/nonempty parameter and argument lists, comparison/loop source ranges, nested-scope restoration, recursion, host binding checks, and the low-precedence conditional distinction.
+Expected semantic value for `2 + 3 * 4` is `14`; the AST root is addition with multiplication on the right. The definition example prints `defined function "add"` then `14`; the external example prints `declared external "sin"` then `0`. A loop using `putchard` emits `012` and then prints its `0.0` result; `var x = 1 in x = x + 2` returns `3`. Tests also verify empty/nonempty parameter and argument lists, comparison/loop/variable source ranges, nested-scope restoration, mutable local parameters, recursion, host binding checks, and the low-precedence conditional distinction.
 
 ## Exercises
 
