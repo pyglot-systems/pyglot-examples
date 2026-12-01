@@ -1,0 +1,10 @@
+# Minimal Lua-shaped witness: a call may continue a prefix or start a new stat.
+axiom Chunk
+terminal NAME
+terminal LPAREN
+terminal RPAREN
+Chunk = CallStatement*
+CallStatement = FunctionCall
+FunctionCall = PrefixExpr Arguments
+PrefixExpr = NAME | LPAREN NAME RPAREN | FunctionCall
+Arguments = LPAREN NAME? RPAREN

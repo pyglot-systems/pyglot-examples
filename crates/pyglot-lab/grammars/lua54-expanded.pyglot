@@ -1,0 +1,111 @@
+# Second-stage Lua 5.4 syntax workload, kept separate from the bounded checkpoint.
+# Includes calls, fields, tables, functions, multiple assignment and control flow.
+axiom Chunk
+terminal NAME
+terminal NUMBER
+terminal STRING
+terminal LOCAL
+terminal FUNCTION
+terminal IF
+terminal THEN
+terminal ELSEIF
+terminal ELSE
+terminal WHILE
+terminal REPEAT
+terminal UNTIL
+terminal FOR
+terminal IN
+terminal DO
+terminal END
+terminal BREAK
+terminal GOTO
+terminal RETURN
+terminal NIL
+terminal TRUE
+terminal FALSE
+terminal AND
+terminal OR
+terminal NOT
+terminal LENGTH
+terminal PLUS
+terminal MINUS
+terminal STAR
+terminal SLASH
+terminal IDIV
+terminal MOD
+terminal POW
+terminal CONCAT
+terminal BAND
+terminal BOR
+terminal BITWISE
+terminal SHL
+terminal SHR
+terminal EQ
+terminal NE
+terminal LT
+terminal LE
+terminal GT
+terminal GE
+terminal ASSIGN
+terminal LPAREN
+terminal RPAREN
+terminal LBRACKET
+terminal RBRACKET
+terminal LBRACE
+terminal RBRACE
+terminal COMMA
+terminal DOT
+terminal COLON
+terminal SEMI
+terminal ELLIPSIS
+terminal DBLCOLON
+
+Chunk = Block
+Block = Statement* ReturnStatement?
+Statement = SEMI | LocalFunction | LocalDecl | FunctionStatement | PrefixStatement | IfStatement | WhileStatement | RepeatStatement | ForStatement | DoStatement | BREAK | GOTO NAME | Label
+LocalFunction = LOCAL FUNCTION NAME FunctionBody
+LocalDecl = LOCAL NameList (ASSIGN ExprList)?
+FunctionStatement = FUNCTION FunctionName FunctionBody
+FunctionName = NAME (DOT NAME)* (COLON NAME)?
+FunctionBody = LPAREN Parameters? RPAREN Block END
+Parameters = ELLIPSIS | NAME ParameterTail?
+ParameterTail = COMMA (NAME ParameterTail? | ELLIPSIS)
+NameList = NAME (COMMA NAME)*
+PrefixStatement = NAME PrefixStatementTail | LPAREN Expr RPAREN CallSuffix
+PrefixStatementTail = VariableSuffix PrefixStatementTail | ASSIGN ExprList | COMMA AssignmentTail | CallSuffix
+AssignmentTail = NAME VariableSuffix* (COMMA NAME VariableSuffix*)* ASSIGN ExprList
+VariableSuffix = DOT NAME | LBRACKET Expr RBRACKET
+CallSuffix = Arguments | COLON NAME Arguments
+IfStatement = IF Expr THEN Block (ELSEIF Expr THEN Block)* (ELSE Block)? END
+WhileStatement = WHILE Expr DO Block END
+RepeatStatement = REPEAT Block UNTIL Expr
+ForStatement = FOR NAME ForTail
+ForTail = ASSIGN Expr COMMA Expr (COMMA Expr)? DO Block END | ForNameTail IN ExprList DO Block END
+ForNameTail = (COMMA NAME)*
+DoStatement = DO Block END
+Label = DBLCOLON NAME DBLCOLON
+ReturnStatement = RETURN ExprList? SEMI?
+ExprList = Expr (COMMA Expr)*
+Expr = OrExpr
+OrExpr = AndExpr (OR AndExpr)*
+AndExpr = CompareExpr (AND CompareExpr)*
+CompareExpr = BorExpr ((EQ | NE | LT | LE | GT | GE) BorExpr)*
+BorExpr = BxorExpr (BOR BxorExpr)*
+BxorExpr = BandExpr (BITWISE BandExpr)*
+BandExpr = ShiftExpr (BAND ShiftExpr)*
+ShiftExpr = ConcatExpr ((SHL | SHR) ConcatExpr)*
+ConcatExpr = AddExpr (CONCAT ConcatExpr)?
+AddExpr = MulExpr ((PLUS | MINUS) MulExpr)*
+MulExpr = UnaryExpr ((STAR | SLASH | IDIV | MOD) UnaryExpr)*
+UnaryExpr = (NOT | MINUS | LENGTH | BITWISE) UnaryExpr | PowExpr
+PowExpr = SimpleExpr (POW UnaryExpr)?
+SimpleExpr = NIL | TRUE | FALSE | NUMBER | STRING | ELLIPSIS | FunctionExpression | TableConstructor | PrefixExpr
+FunctionExpression = FUNCTION FunctionBody
+PrefixBase = NAME | LPAREN Expr RPAREN
+PrefixExpr = PrefixBase VariableSuffix*
+Arguments = LPAREN ExprList? RPAREN | TableConstructor | STRING
+TableConstructor = LBRACE FieldList? RBRACE
+FieldList = Field FieldTail?
+FieldTail = FieldSeparator (Field FieldTail?)?
+FieldSeparator = COMMA | SEMI
+Field = LBRACKET Expr RBRACKET ASSIGN Expr | NAME ASSIGN Expr | Expr
