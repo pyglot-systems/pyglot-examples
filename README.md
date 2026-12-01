@@ -42,6 +42,79 @@ The gallery currently includes:
 
 The lab supports human-readable output and an experimental version-1 JSON output used by the Neovim adapter. Its corpus covers accepted nested input, incomplete input, UTF-8 lexical failure, and an authored JSON grammar differentially checked against the core JSON parser's acceptance on shared samples. This differential is bounded evidence, not proof of full standards conformance or grammar equivalence.
 
+## Real-language experiment: Lua 5.4 syntax subset
+
+The grammar lab includes an independently authored, intentionally bounded Lua 5.4
+recognition workload. It exercises nested `do`/`if`/`while` blocks, single-name
+assignment/declarations, semicolons, final optional-expression `return`,
+precedence/associativity productions, selected Lua short-string escapes
+(including escaped CR/LF/CRLF and `\z` whitespace), line comments, decimal and
+hexadecimal numerals, ASCII identifiers, keyword-vs-name boundaries, and UTF-8
+bytes inside strings.
+It is not a Lua implementation: it provides no execution or AST/value semantics.
+The subset omits functions/calls, tables, multiple assignment/returns, `elseif`,
+loops other than `while`, labels/goto, and other Lua syntax. Long-bracket strings
+and comments require matching delimiter levels and are deliberately unsupported
+by the current stateless regular-expression scanner. Escape numeric/codepoint
+ranges and numeral value semantics are not validated.
+
+From the examples workspace root:
+
+```sh
+cargo run --locked -p pyglot-lab -- check crates/pyglot-lab/grammars/lua54-subset.pyglot
+cargo run --locked -p pyglot-lab -- parse crates/pyglot-lab/grammars/lua54-subset.pyglot \
+  --lexer crates/pyglot-lab/grammars/lua54-subset.lex \
+  --input crates/pyglot-lab/fixtures/lua54-valid.lua
+python3 crates/pyglot-lab/fixtures/generate_lua54_workload.py
+cargo test --locked -p pyglot-lab lua54_subset_corpus_separates_acceptance_from_scanner_limits
+luac5.4 -p crates/pyglot-lab/fixtures/lua54-valid.lua
+luac5.4 -p crates/pyglot-lab/fixtures/lua54-generated-workload.lua
+```
+
+The reproducible fixture matrix (sizes include source text and final newline):
+
+| Fixture | Bytes | Expected lab result | Independent `luac5.4 -p` |
+| --- | ---: | --- | --- |
+| `lua54-valid.lua` | 521 | accept | accept |
+| `lua54-generated-workload.lua` | 4,748 | accept | accept |
+| `lua54-invalid.lua` | 69 | syntax rejection at EOF | reject |
+| `lua54-invalid-return-followed.lua` | 30 | syntax rejection | reject |
+| `lua54-invalid-escape.lua` | 37 | lexical rejection | reject |
+| `lua54-unsupported-long-bracket.lua` | 109 | lexical failure at `[` | accept |
+| `lua54-unsupported-long-comment.lua` | 161 | syntax rejection at comment body | accept |
+
+The generated 4,748-byte workload is reproducible with the checked-in Python
+script and contains 32 varied nested-block/expression cases; it is a syntax
+workload, not a benchmark claim. The CLI integration test asserts accepted and
+rejected outcomes, JSON failure kinds/spans, keyword-prefix arbitration, UTF-8
+byte spans, and the long-bracket boundaries. Independent `luac5.4 -p` results in
+the matrix were checked during this campaign; the test suite does not require or
+invoke an external Lua installation.
+
+The valid workload includes `return;`, hexadecimal fractional numerals, escaped
+physical newlines, and a return in a nested block followed by another outer-block
+statement. The malformed cases are rejected by both parsers. The long-bracket
+string witness is valid Lua but generated scanning fails at `[` (bytes 97..98).
+The long-bracket comment is also valid Lua; the simple `--` line-comment rule
+skips only its opener line, so the lab reports a syntax rejection at comment-body
+bytes 82..89. These are separate scanner-state limitations, not full-language
+syntax claims.
+
+A minimized grammar that models `return` as a repeatable ordinary statement
+reproduces the construction conflict seen during development:
+
+```sh
+cargo run --locked -p pyglot-lab -- check crates/pyglot-lab/grammars/lua54-return-as-repeating-statement.pyglot
+```
+
+Expected: one `ShiftReduce` conflict on `NAME`. This is a grammar-construction
+witness, not proof of language ambiguity. The runnable subset instead puts an
+optional return at the end of each block, matching Lua's final-statement rule;
+`return;` remains supported there. See [the grammar](crates/pyglot-lab/grammars/lua54-subset.pyglot),
+[lexer](crates/pyglot-lab/grammars/lua54-subset.lex), and
+[fixtures](crates/pyglot-lab/fixtures/) alongside the official
+[Lua 5.4 reference manual](https://www.lua.org/manual/5.4/).
+
 ## Build and test
 
 The workspace pins Pyglot to a Git revision of the canonical repository; `Cargo.lock` records that revision and the Rust dependencies. A clean external build therefore needs no local Pyglot checkout after the pinned commit is available from the public repository.

@@ -1,0 +1,59 @@
+# Recognition-oriented Lua 5.4 syntax subset for generated scanner + ELR.
+# Intentionally excludes function bodies, tables, labels/goto, and long brackets.
+axiom Chunk
+terminal NAME
+terminal NUMBER
+terminal STRING
+terminal LOCAL
+terminal IF
+terminal THEN
+terminal ELSE
+terminal WHILE
+terminal DO
+terminal END
+terminal RETURN
+terminal NIL
+terminal TRUE
+terminal FALSE
+terminal AND
+terminal OR
+terminal NOT
+terminal LENGTH
+terminal PLUS
+terminal MINUS
+terminal STAR
+terminal SLASH
+terminal IDIV
+terminal MOD
+terminal POW
+terminal CONCAT
+terminal EQ
+terminal NE
+terminal LT
+terminal LE
+terminal GT
+terminal GE
+terminal ASSIGN
+terminal LPAREN
+terminal RPAREN
+terminal SEMI
+
+Chunk = Block
+Block = Statement* ReturnStatement?
+Statement = SEMI | LocalDecl | Assignment | IfStatement | WhileStatement | DoStatement
+LocalDecl = LOCAL NAME (ASSIGN Expr)?
+Assignment = NAME ASSIGN Expr
+IfStatement = IF Expr THEN Block (ELSE Block)? END
+WhileStatement = WHILE Expr DO Block END
+DoStatement = DO Block END
+ReturnStatement = RETURN Expr? SEMI?
+Expr = OrExpr
+OrExpr = AndExpr (OR AndExpr)*
+AndExpr = CompareExpr (AND CompareExpr)*
+CompareExpr = ConcatExpr ((EQ | NE | LT | LE | GT | GE) ConcatExpr)*
+ConcatExpr = AddExpr (CONCAT ConcatExpr)?
+AddExpr = MulExpr ((PLUS | MINUS) MulExpr)*
+MulExpr = UnaryExpr ((STAR | SLASH | IDIV | MOD) UnaryExpr)*
+UnaryExpr = (NOT | MINUS | LENGTH) UnaryExpr | PowExpr
+PowExpr = PrefixExpr (POW UnaryExpr)?
+PrefixExpr = NAME | NUMBER | STRING | NIL | TRUE | FALSE | LPAREN Expr RPAREN

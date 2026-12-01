@@ -1,0 +1,11 @@
+# Minimized Lua-shaped witness: RETURN's optional name can be confused with
+# the NAME-starting assignment allowed by the same repeated Block.
+axiom Chunk
+terminal NAME
+terminal RETURN
+terminal ASSIGN
+
+Chunk = Block
+Block = Statement*
+Statement = RETURN NAME? | Assignment
+Assignment = NAME ASSIGN NAME
