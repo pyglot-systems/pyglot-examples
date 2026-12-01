@@ -1,2 +1,3 @@
 /target/
+/crates/kaleidoscope/target/
 /nvim.log
