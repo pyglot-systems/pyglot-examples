@@ -29,6 +29,8 @@ The `llvm` feature selects Inkwell 0.11 / `llvm-sys` 231 through its `llvm23-1` 
 
 ## Progressive study
 
+**Proposed repository integration:** add a “Kaleidoscope compiler” entry under the educational compiler examples in the parent examples README, linking to this package README. The package is intentionally standalone; no shared workspace manifest or README was changed during this isolated campaign.
+
 1. **Lexing** — read [`tokens.lex`](tokens.lex): number/identifier patterns and comment/whitespace skipping. This first language slice has no keywords, so it needs no keyword-vs-identifier dominance policy. Change a rule and rerun tests.
 2. **Grammar and precedence** — read [`grammar.pyglot`](grammar.pyglot): generated ELR parser, recursive unary expressions, and EBNF repetition for left-associative operator chains. Compare `2 + 3 * 4` and `(2 + 3) * 4`.
 3. **AST and interpretation** — inspect `src/main.rs`: terminal observations use UTF-8 byte spans to recover the exact lexeme; bottom-up authored component reductions build caller-owned AST nodes. The AST currently discards source ranges after lexeme recovery. The observer surface gives component names and child arities but collapses EBNF occurrence/group identity; this example only uses the event shapes its generated grammar establishes.
