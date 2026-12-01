@@ -9,6 +9,12 @@ use pyglot::{
 const GRAMMAR: &str = include_str!("../grammar.pyglot");
 const LEXER: &str = include_str!("../tokens.lex");
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SourceRange {
+    start: usize,
+    end: usize,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum Item {
     Number(f64),
@@ -18,16 +24,27 @@ enum Item {
     Punct(&'static str),
 }
 #[derive(Clone, Debug, PartialEq)]
-enum Expr {
+struct LocatedItem {
+    item: Item,
+    range: SourceRange,
+}
+#[derive(Clone, Debug, PartialEq)]
+struct Expr {
+    kind: ExprKind,
+    range: SourceRange,
+}
+#[derive(Clone, Debug, PartialEq)]
+enum ExprKind {
     Number(f64),
     Variable(String),
     Unary(Box<Expr>),
     Binary(char, Box<Expr>, Box<Expr>),
+    Group(Box<Expr>),
 }
 
 struct AstBuilder<'a> {
     source: &'a str,
-    stack: Vec<Item>,
+    stack: Vec<LocatedItem>,
     error: Option<String>,
 }
 impl<'a> AstBuilder<'a> {
@@ -47,18 +64,28 @@ impl<'a> AstBuilder<'a> {
         if self.error.is_some() {
             return;
         }
-        if self.stack.len() < arity {
+        if arity == 0 || self.stack.len() < arity {
             self.fail(format!("{component}: reduction underflow"));
             return;
         }
         let children = self.stack.split_off(self.stack.len() - arity);
+        let range = SourceRange {
+            start: children.first().unwrap().range.start,
+            end: children.last().unwrap().range.end,
+        };
         let result = match component {
             "Expr" | "Term" => fold_binary(children),
             "Factor" => primary(children),
             other => Err(format!("unknown authored component {other}")),
         };
         match result {
-            Ok(value) => self.stack.push(value),
+            Ok(item) => {
+                let range = match &item {
+                    Item::Node(expr) => expr.range,
+                    _ => range,
+                };
+                self.stack.push(LocatedItem { item, range });
+            }
             Err(error) => self.fail(error),
         }
     }
@@ -67,7 +94,10 @@ impl<'a> AstBuilder<'a> {
             return Err(error);
         }
         match self.stack.as_slice() {
-            [Item::Node(expr)] => Ok(expr.clone()),
+            [LocatedItem {
+                item: Item::Node(expr),
+                ..
+            }] => Ok(expr.clone()),
             _ => Err(format!(
                 "expected one expression AST, got {} semantic item(s)",
                 self.stack.len()
@@ -109,7 +139,13 @@ impl SourceParseObserver for AstBuilder<'_> {
                         return;
                     }
                 };
-                self.stack.push(item);
+                self.stack.push(LocatedItem {
+                    item,
+                    range: SourceRange {
+                        start: span.start,
+                        end: span.end,
+                    },
+                });
             }
             SourceParseEvent::ComponentReduced { component, arity } => {
                 self.reduce(component, arity)
@@ -119,29 +155,92 @@ impl SourceParseObserver for AstBuilder<'_> {
     }
 }
 
-fn fold_binary(children: Vec<Item>) -> Result<Item, String> {
+fn fold_binary(children: Vec<LocatedItem>) -> Result<Item, String> {
     let mut it = children.into_iter();
     let mut lhs = match it.next() {
-        Some(Item::Node(x)) => x,
+        Some(LocatedItem {
+            item: Item::Node(expr),
+            ..
+        }) => expr,
         _ => return Err("binary expression must start with an expression".into()),
     };
     loop {
         match (it.next(), it.next()) {
             (None, None) => break,
-            (Some(Item::Op(op)), Some(Item::Node(rhs))) => {
-                lhs = Expr::Binary(op, Box::new(lhs), Box::new(rhs))
+            (
+                Some(LocatedItem {
+                    item: Item::Op(op), ..
+                }),
+                Some(LocatedItem {
+                    item: Item::Node(rhs),
+                    ..
+                }),
+            ) => {
+                let range = SourceRange {
+                    start: lhs.range.start,
+                    end: rhs.range.end,
+                };
+                lhs = Expr {
+                    kind: ExprKind::Binary(op, Box::new(lhs), Box::new(rhs)),
+                    range,
+                };
             }
             _ => return Err("binary production must alternate operator and expression".into()),
         }
     }
     Ok(Item::Node(lhs))
 }
-fn primary(children: Vec<Item>) -> Result<Item, String> {
+fn primary(children: Vec<LocatedItem>) -> Result<Item, String> {
     match children.as_slice() {
-        [Item::Number(n)] => Ok(Item::Node(Expr::Number(*n))),
-        [Item::Name(name)] => Ok(Item::Node(Expr::Variable(name.clone()))),
-        [Item::Op('-'), Item::Node(value)] => Ok(Item::Node(Expr::Unary(Box::new(value.clone())))),
-        [Item::Punct("("), Item::Node(value), Item::Punct(")")] => Ok(Item::Node(value.clone())),
+        [LocatedItem {
+            item: Item::Number(n),
+            range,
+        }] => Ok(Item::Node(Expr {
+            kind: ExprKind::Number(*n),
+            range: *range,
+        })),
+        [LocatedItem {
+            item: Item::Name(name),
+            range,
+        }] => Ok(Item::Node(Expr {
+            kind: ExprKind::Variable(name.clone()),
+            range: *range,
+        })),
+        [LocatedItem {
+            item: Item::Op('-'),
+            range: minus,
+        }, LocatedItem {
+            item: Item::Node(value),
+            ..
+        }] => {
+            let range = SourceRange {
+                start: minus.start,
+                end: value.range.end,
+            };
+            Ok(Item::Node(Expr {
+                kind: ExprKind::Unary(Box::new(value.clone())),
+                range,
+            }))
+        }
+        [LocatedItem {
+            item: Item::Punct("("),
+            range: open,
+        }, LocatedItem {
+            item: Item::Node(value),
+            ..
+        }, LocatedItem {
+            item: Item::Punct(")"),
+            range: close,
+        }] => {
+            let range = SourceRange {
+                start: open.start,
+                end: close.end,
+            };
+            Ok(Item::Node(Expr {
+                kind: ExprKind::Group(Box::new(value.clone())),
+                range,
+            }))
+        }
         _ => Err(format!(
             "unsupported primary reduction of {} children: {children:?}",
             children.len()
@@ -162,14 +261,15 @@ fn parse(source: &str) -> Result<Expr, String> {
 }
 
 fn eval(expr: &Expr, env: &mut HashMap<String, f64>) -> Result<f64, String> {
-    match expr {
-        Expr::Number(n) => Ok(*n),
-        Expr::Variable(name) => env
+    match &expr.kind {
+        ExprKind::Number(n) => Ok(*n),
+        ExprKind::Variable(name) => env
             .get(name)
             .copied()
             .ok_or_else(|| format!("unknown variable {name:?}")),
-        Expr::Unary(value) => Ok(-eval(value, env)?),
-        Expr::Binary(op, lhs, rhs) => {
+        ExprKind::Unary(value) => Ok(-eval(value, env)?),
+        ExprKind::Group(value) => eval(value, env),
+        ExprKind::Binary(op, lhs, rhs) => {
             let a = eval(lhs, env)?;
             let b = eval(rhs, env)?;
             match op {
@@ -191,8 +291,8 @@ fn emit_ir(expr: &Expr) -> Result<String, String> {
     }
     impl Emitter {
         fn expression(&mut self, expr: &Expr) -> Result<String, String> {
-            match expr {
-                Expr::Number(value) => {
+            match &expr.kind {
+                ExprKind::Number(value) => {
                     let rendered = value.to_string();
                     Ok(
                         if rendered.contains('.')
@@ -205,15 +305,18 @@ fn emit_ir(expr: &Expr) -> Result<String, String> {
                         },
                     )
                 }
-                Expr::Variable(name) => Err(format!("IR emission needs a bound variable {name:?}")),
-                Expr::Unary(value) => {
+                ExprKind::Variable(name) => {
+                    Err(format!("IR emission needs a bound variable {name:?}"))
+                }
+                ExprKind::Group(value) => self.expression(value),
+                ExprKind::Unary(value) => {
                     let operand = self.expression(value)?;
                     let name = self.name();
                     self.body
                         .push_str(&format!("  {name} = fsub double 0.0, {operand}\n"));
                     Ok(name)
                 }
-                Expr::Binary(operator, lhs, rhs) => {
+                ExprKind::Binary(operator, lhs, rhs) => {
                     let left = self.expression(lhs)?;
                     let right = self.expression(rhs)?;
                     let instruction = match operator {
@@ -260,13 +363,42 @@ fn verify_ir(ir: &str) -> Result<(), String> {
     module.verify().map_err(|e| e.to_string())
 }
 
+#[cfg(feature = "llvm")]
+fn execute_ir(expr: &Expr) -> Result<f64, String> {
+    use inkwell::{
+        context::Context,
+        memory_buffer::MemoryBuffer,
+        targets::{InitializationConfig, Target},
+        OptimizationLevel,
+    };
+    let ir = emit_ir(expr)?;
+    Target::initialize_native(&InitializationConfig::default()).map_err(|e| e.to_string())?;
+    let context = Context::create();
+    let buffer = MemoryBuffer::create_from_memory_range_copy(ir.as_bytes(), "kaleidoscope.ll");
+    let module = context
+        .create_module_from_ir(buffer)
+        .map_err(|e| e.to_string())?;
+    module.verify().map_err(|e| e.to_string())?;
+    let function = module
+        .get_function("main")
+        .ok_or_else(|| "IR module has no @main function".to_owned())?;
+    let engine = module
+        .create_jit_execution_engine(OptimizationLevel::None)
+        .map_err(|e| e.to_string())?;
+    // SAFETY: `emit_ir` accepts only this grammar's AST and creates a no-argument
+    // double-returning @main using numeric constants and floating-point operations;
+    // this verified module contains no user-supplied IR, pointers, or external calls.
+    let value = unsafe { engine.run_function(function, &[]) };
+    Ok(value.as_float(&context.f64_type()))
+}
+
 fn main() -> ExitCode {
     let mut args = env::args().skip(1);
     let mode = args.next().unwrap_or_else(|| "run".into());
     let source = match args.next() {
         Some(s) => s,
         None => {
-            eprintln!("usage: kaleidoscope [run|ast|ir] '<expression>'");
+            eprintln!("usage: kaleidoscope [run|ast|ir|jit] '<expression>'");
             return ExitCode::FAILURE;
         }
     };
@@ -307,8 +439,30 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        "jit" => {
+            #[cfg(feature = "llvm")]
+            {
+                // Expressions in this subset are pure, so reference evaluation
+                // enforces language runtime errors before native execution.
+                match eval(&expr, &mut HashMap::new()).and_then(|_| execute_ir(&expr)) {
+                    Ok(value) => {
+                        println!("{value}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(error) => {
+                        eprintln!("semantic/JIT: {error}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+            #[cfg(not(feature = "llvm"))]
+            {
+                eprintln!("JIT execution requires the optional 'llvm' feature");
+                ExitCode::FAILURE
+            }
+        }
         _ => {
-            eprintln!("unknown mode {mode:?}; use run, ast, or ir");
+            eprintln!("unknown mode {mode:?}; use run, ast, ir, or jit");
             ExitCode::FAILURE
         }
     }
@@ -317,6 +471,46 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pyglot::parser::{ParserBuildError, ParserConflictKind};
+    #[test]
+    fn recorded_function_call_grammar_candidate_has_generator_conflicts() {
+        let spec = lexer_source::parse(include_str!("../fixtures/functions-calls.lex")).unwrap();
+        GlobalScannerPlan::build_default(&spec).unwrap();
+        let error = match ParserPlan::build(include_str!("../fixtures/functions-calls.pyglot")) {
+            Ok(_) => panic!("experimental function/call grammar unexpectedly generated"),
+            Err(error) => error,
+        };
+        let ParserBuildError::Conflict { diagnostics } = error else {
+            panic!("expected a parser-generation conflict")
+        };
+        assert!(
+            diagnostics
+                .iter()
+                .filter(|d| d.kind == ParserConflictKind::ShiftReduce)
+                .count()
+                > 1
+        );
+    }
+
+    #[test]
+    fn recorded_if_extension_attempt_remains_a_conflict_not_an_ambiguity_claim() {
+        let error = match ParserPlan::build(include_str!(
+            "../fixtures/conditional-expression-conflict.pyglot"
+        )) {
+            Ok(_) => panic!("experimental conditional grammar unexpectedly generated"),
+            Err(error) => error,
+        };
+        let ParserBuildError::Conflict { diagnostics } = error else {
+            panic!("expected a parser-generation conflict")
+        };
+        assert!(
+            diagnostics
+                .iter()
+                .filter(|d| d.kind == ParserConflictKind::ShiftReduce)
+                .count()
+                > 1
+        );
+    }
     #[test]
     fn generated_parse_and_interpret_arithmetic() {
         let x = parse("2 + 3 * 4").unwrap();
@@ -326,6 +520,26 @@ mod tests {
     fn grouping_and_unary_preserve_precedence() {
         let x = parse("-(2 + 3) * 4").unwrap();
         assert_eq!(eval(&x, &mut HashMap::new()).unwrap(), -20.0);
+    }
+    #[test]
+    fn ast_retains_nested_source_ranges_after_a_multibyte_comment() {
+        let source = "# 🌈\n 2 + 3 * (4 - 1)";
+        let expression = parse(source).unwrap();
+        assert_eq!(
+            &source[expression.range.start..expression.range.end],
+            "2 + 3 * (4 - 1)"
+        );
+        let ExprKind::Binary('+', _, product) = &expression.kind else {
+            panic!("expected addition root")
+        };
+        let ExprKind::Binary('*', _, group) = &product.kind else {
+            panic!("expected multiplication")
+        };
+        let ExprKind::Group(inner) = &group.kind else {
+            panic!("expected explicit grouping node")
+        };
+        assert_eq!(&source[group.range.start..group.range.end], "(4 - 1)");
+        assert_eq!(&source[inner.range.start..inner.range.end], "4 - 1");
     }
     #[test]
     fn repeated_subtraction_and_division_are_left_associative() {
@@ -348,6 +562,13 @@ mod tests {
         );
     }
     #[test]
+    fn names_resolve_through_the_caller_owned_environment() {
+        let expression = parse("item * 2").unwrap();
+        let mut environment = HashMap::from([("item".to_owned(), 3.5)]);
+        assert_eq!(eval(&expression, &mut environment).unwrap(), 7.0);
+    }
+
+    #[test]
     fn unknown_names_and_division_zero_are_semantic_errors() {
         assert!(eval(&parse("missing").unwrap(), &mut HashMap::new())
             .unwrap_err()
@@ -367,5 +588,15 @@ mod tests {
     #[test]
     fn llvm_accepts_generated_ir() {
         verify_ir(&emit_ir(&parse("2 + 3 * 4").unwrap()).unwrap()).unwrap();
+    }
+    #[cfg(feature = "llvm")]
+    #[test]
+    fn llvm_jit_matches_the_interpreter_for_the_supported_subset() {
+        for source in ["2 + 3 * 4", "-(2 + 3) * 4", "10 - 3 - 2", "24 / 4 / 2"] {
+            let expression = parse(source).unwrap();
+            let interpreted = eval(&expression, &mut HashMap::new()).unwrap();
+            let compiled = execute_ir(&expression).unwrap();
+            assert_eq!(compiled, interpreted, "source: {source}");
+        }
     }
 }

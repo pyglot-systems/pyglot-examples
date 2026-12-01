@@ -1,0 +1,23 @@
+axiom Module
+terminal DEF
+terminal EXTERN
+terminal IDENT
+terminal NUMBER
+terminal PLUS
+terminal MINUS
+terminal STAR
+terminal SLASH
+terminal LPAREN
+terminal RPAREN
+terminal COMMA
+
+Module = Declaration* Expr
+Declaration = Definition | External
+Definition = DEF Prototype Expr
+External = EXTERN Prototype
+Prototype = IDENT LPAREN Parameters? RPAREN
+Parameters = IDENT (COMMA IDENT)*
+Arguments = Expr (COMMA Expr)*
+Expr = Term ((PLUS | MINUS) Term)*
+Term = Factor ((STAR | SLASH) Factor)*
+Factor = MINUS Factor | NUMBER | IDENT (LPAREN Arguments? RPAREN)? | LPAREN Expr RPAREN
