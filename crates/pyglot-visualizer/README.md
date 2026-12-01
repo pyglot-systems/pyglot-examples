@@ -18,6 +18,6 @@ Examples include nested groups, Unicode-spanned tokens, invalid/incomplete input
 
 The pilot is a canonical ELR(1) control graph, **not** a source-occurrence graph. Candidate `pi` is static pilot lookahead; it is not the active caller-local runtime `rho`. The public inspection DTO does not expose proof provenance/source spans or runtime origins/restoration. The source-facing observer reports terminal reads, component name and child arity, and parse outcome; it is not a full source-occurrence tree or per-shift/reduction execution trace. A generation conflict is not itself proof of source ambiguity. The app marks these limits in each view.
 
-## Dependency ordering
+## Dependency
 
-The visualizer uses the canonical pilot inspection API `ParserPlan::inspect`. The workspace manifest and lockfile specify the exact core dependency. External builds require that revision to be available from the dependency remote. Local validation may use a temporary path override; no machine-local path belongs in the committed manifest.
+The workspace manifest and lockfile pin Pyglot, including `ParserPlan::inspect`. No local path override is required.

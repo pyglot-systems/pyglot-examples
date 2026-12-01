@@ -44,7 +44,7 @@ The complete nine-chapter companion is indexed in [`tutorial/README.md`](tutoria
 
 The LLVM feature remains optional. Function declarations/definitions/calls, `for/in`, `var/in`, and assignment execute in the interpreter only; function, loop, and mutable-variable IR/JIT lowering, user-defined operators/dynamic precedence, global variable persistence, object files, and debug metadata are not yet implemented. In particular, operator precedence is fixed by the generated grammar; current plans are rebuilt for each `parse_item` call and are not cached per operator environment. The AST retains target-source UTF-8 byte ranges but the emitter does not consume them for LLVM debug metadata, so this is not a complete source-to-IR map.
 
-**Proposed repository integration:** add a “Kaleidoscope compiler” entry under the educational compiler examples in the parent examples README, linking here. This package is standalone; no shared workspace manifest or README was changed during this isolated campaign.
+This standalone package is linked from the parent examples gallery.
 
 ### Independent grammar-conflict check (optional)
 

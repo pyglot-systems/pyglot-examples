@@ -1,5 +1,6 @@
 [package]
 name = "pyglot-lab"
+default-run = "pyglot-lab"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
