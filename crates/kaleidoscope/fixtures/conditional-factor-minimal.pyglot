@@ -1,0 +1,9 @@
+axiom Expr
+terminal IF
+terminal THEN
+terminal ELSE
+terminal NUMBER
+terminal PLUS
+
+Expr = Expr PLUS Term | Term
+Term = IF Expr THEN Expr ELSE Expr | NUMBER

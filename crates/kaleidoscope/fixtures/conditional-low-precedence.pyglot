@@ -1,0 +1,18 @@
+axiom Expr
+terminal IF
+terminal THEN
+terminal ELSE
+terminal NUMBER
+terminal IDENT
+terminal PLUS
+terminal MINUS
+terminal STAR
+terminal SLASH
+terminal LPAREN
+terminal RPAREN
+
+Expr = Conditional | Arithmetic
+Conditional = IF Expr THEN Expr ELSE Expr
+Arithmetic = Term ((PLUS | MINUS) Term)*
+Term = Factor ((STAR | SLASH) Factor)*
+Factor = MINUS Factor | NUMBER | IDENT | LPAREN Expr RPAREN

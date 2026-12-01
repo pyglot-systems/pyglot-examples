@@ -1,4 +1,7 @@
-use std::process::Command;
+use std::{
+    io::Write,
+    process::{Command, Stdio},
+};
 
 fn run(args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_kaleidoscope"))
@@ -7,11 +10,82 @@ fn run(args: &[&str]) -> std::process::Output {
         .expect("run kaleidoscope CLI")
 }
 
+fn run_repl(input: &str) -> std::process::Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_kaleidoscope"))
+        .arg("repl")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start Kaleidoscope REPL");
+    child
+        .stdin
+        .take()
+        .expect("piped stdin")
+        .write_all(input.as_bytes())
+        .expect("write REPL input");
+    child
+        .wait_with_output()
+        .expect("wait for Kaleidoscope REPL")
+}
+
 #[test]
 fn documented_run_command_prints_the_interpreted_result() {
     let output = run(&["run", "2 + 3 * 4"]);
     assert!(output.status.success());
     assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "14");
+}
+
+#[test]
+fn control_flow_expression_runs_through_the_generated_frontend() {
+    let output = run(&["run", "if 0 then 1 else 2"]);
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "2");
+}
+
+#[test]
+fn repl_retains_definitions_and_executes_declared_host_externals() {
+    let output = run_repl("def add(lhs, rhs) lhs + rhs\nadd(2, 3 * 4)\nextern sin(x)\nsin(0)\n");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "defined function \"add\"\n14\ndeclared external \"sin\"\n0\n"
+    );
+}
+
+#[test]
+fn repl_ignores_blank_and_comment_only_lines() {
+    let output = run_repl("# comment\n  # indented comment\n\n2 + 3 # trailing comment\n");
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), "5\n");
+    assert!(String::from_utf8(output.stderr).unwrap().is_empty());
+}
+
+#[test]
+fn repl_reports_syntax_errors_and_continues_the_session() {
+    let output = run_repl("2 +\n3 + 4\n");
+    assert!(!output.status.success());
+    assert!(String::from_utf8(output.stderr)
+        .unwrap()
+        .contains("syntax"));
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), "7\n");
+}
+
+#[test]
+fn repl_reports_bad_calls_and_continues_the_session() {
+    let output = run_repl("def add(x, y) x + y\nadd(1)\nadd(2, 3)\n");
+    assert!(!output.status.success());
+    assert!(String::from_utf8(output.stderr)
+        .unwrap()
+        .contains("expects 2 argument(s), got 1"));
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "defined function \"add\"\n5\n"
+    );
 }
 
 #[test]
@@ -43,6 +117,18 @@ fn jit_command_executes_emitted_ir() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "14");
+}
+
+#[cfg(feature = "llvm")]
+#[test]
+fn jit_executes_only_the_selected_conditional_branch() {
+    let output = run(&["jit", "if 1 then 5 else 1 / 0"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "5");
 }
 
 #[cfg(feature = "llvm")]
