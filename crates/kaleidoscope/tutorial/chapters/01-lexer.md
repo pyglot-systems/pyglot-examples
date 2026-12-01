@@ -7,7 +7,7 @@
 
 The LLVM chapter introduces token categories, identifiers and numeric values, reserved words, punctuation, comments, whitespace, and end of input. Its implementation teaches a hand-written scanner. Here, `tokens.lex` is authored input to Pyglot's lexical-description frontend; the example builds a `GlobalScannerPlan` and uses `GlobalScanner`. This changes the lesson from implementing a scanner loop to specifying and testing lexical policy.
 
-The active [`tokens.lex`](../../tokens.lex) recognizes decimal/exponent numbers, identifiers, arithmetic symbols, commas, parentheses, comments, whitespace, and `def`/`extern`/`if`/`then`/`else`. Explicit dominance rules reserve each keyword without capturing longer names. A separate [`functions-calls.lex` fixture](../../fixtures/functions-calls.lex) retains an isolated scanner-policy experiment for the definition keywords.
+The active [`tokens.lex`](../../tokens.lex) recognizes decimal/exponent numbers, identifiers, arithmetic and comparison symbols (`<`), assignment (`=`), commas, parentheses, comments, whitespace, and `def`/`extern`/`if`/`then`/`else`/`for`/`in`. Explicit dominance rules reserve each keyword without capturing longer names. A separate [`functions-calls.lex` fixture](../../fixtures/functions-calls.lex) retains an isolated scanner-policy experiment for the definition keywords.
 
 ## Incremental path
 
@@ -36,6 +36,7 @@ From `crates/kaleidoscope/`:
 ```sh
 cargo test --locked active_definition_keywords_do_not_capture_longer_identifiers
 cargo test --locked conditional_keywords_do_not_capture_longer_identifiers
+cargo test --locked loop_keywords_do_not_capture_longer_identifiers
 cargo run --locked -- run 'if 0 then 1 else 2'
 # 2
 ```
@@ -52,4 +53,4 @@ The active one-top-level parser and interpreter support definitions; that test's
 
 - Add a scanner test for `2.5e-3`, a comment containing non-ASCII text, and a final newline.
 - Build a reusable `tokens` CLI mode that prints terminal identity, escaped lexeme, and byte range without constructing an AST.
-- Add keyword-vs-identifier tests when introducing future reserved words; `def`, `extern`, `if`, `then`, and `else` already have active dominance coverage.
+- Add keyword-vs-identifier tests when introducing future reserved words; `def`, `extern`, `if`, `then`, `else`, `for`, and `in` already have active dominance coverage.

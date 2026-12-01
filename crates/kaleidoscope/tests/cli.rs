@@ -58,6 +58,37 @@ fn repl_retains_definitions_and_executes_declared_host_externals() {
 }
 
 #[test]
+fn repl_executes_for_loops_with_default_explicit_and_shadowed_indices() {
+    let output = run_repl(
+        "extern putchard(x)\nfor i = 0, i < 0 in putchard(49)\nfor i = 0, i < 3 in putchard(48 + i)\nfor i = 0, i < 5, 2 in putchard(48 + i)\nfor i = 3, 0 < i, -1 in putchard(48 + i)\nfor i = 0, i < 2 in for i = 0, i < 2 in putchard(48 + i)\ndef emit(n) for i = 0, i < n in putchard(48 + i)\nemit(3)\n",
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "declared external \"putchard\"\n10\n0120\n0240\n3210\n01010\ndefined function \"emit\"\n0120\n"
+    );
+}
+
+#[test]
+fn repl_rejects_invalid_putchard_calls_without_output() {
+    let output = run_repl(
+        "extern putchard(x)\nputchard(65, 66)\nputchard(65.5)\nputchard(128)\nputchard(1e308 * 1e308 - 1e308 * 1e308)\nputchard(65)\n",
+    );
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("expects 1 argument(s), got 2"));
+    assert_eq!(stderr.matches("putchard expects an ASCII integer code").count(), 3);
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "declared external \"putchard\"\nA0\n"
+    );
+}
+
+#[test]
 fn repl_ignores_blank_and_comment_only_lines() {
     let output = run_repl("# comment\n  # indented comment\n\n2 + 3 # trailing comment\n");
     assert!(output.status.success());
@@ -69,9 +100,7 @@ fn repl_ignores_blank_and_comment_only_lines() {
 fn repl_reports_syntax_errors_and_continues_the_session() {
     let output = run_repl("2 +\n3 + 4\n");
     assert!(!output.status.success());
-    assert!(String::from_utf8(output.stderr)
-        .unwrap()
-        .contains("syntax"));
+    assert!(String::from_utf8(output.stderr).unwrap().contains("syntax"));
     assert_eq!(String::from_utf8(output.stdout).unwrap(), "7\n");
 }
 
@@ -117,6 +146,16 @@ fn jit_command_executes_emitted_ir() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "14");
+}
+
+#[cfg(feature = "llvm")]
+#[test]
+fn jit_rejects_for_loops_before_reference_evaluation() {
+    let output = run(&["jit", "for i = 0, 1, -1 in 0"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8(output.stderr)
+        .unwrap()
+        .contains("IR emission for for/in loops is not implemented"));
 }
 
 #[cfg(feature = "llvm")]
