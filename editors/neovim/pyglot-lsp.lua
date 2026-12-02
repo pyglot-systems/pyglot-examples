@@ -46,12 +46,23 @@ end
 
 function M.attach(buffer, options)
   options = options or {}
+  local root = options.definition_root or options.root or vim.fn.getcwd()
   local clients = vim.lsp.get_clients({ name = "pyglot-lsp", bufnr = buffer })
-  if #clients > 0 then
-    return clients[1].id
+  for _, client in ipairs(clients) do
+    if client.config.root_dir == root then
+      return client.id
+    end
+    vim.lsp.buf_detach_client(buffer, client.id)
   end
-  local root = options.root or vim.fn.getcwd()
   local client_options = vim.tbl_extend("force", {}, options)
+  client_options.root = root
+  local command = client_options.server or (root .. "/target/debug/pyglot-lsp")
+  if vim.fn.executable(command) ~= 1 then
+    local message = "Pyglot LSP executable not found: " .. command
+      .. "; build it with: cargo build --locked -p pyglot-lab --features lsp --bin pyglot-lsp"
+    vim.notify(message, vim.log.levels.ERROR)
+    return nil, message
+  end
   if not client_options.filetypes then
     client_options.filetypes = { "pyglot", "pyglotlex" }
     local buffer_filetype = vim.bo[buffer].filetype
@@ -62,6 +73,51 @@ function M.attach(buffer, options)
   local id = vim.lsp.start(server_config(root, client_options), { bufnr = buffer })
   assert(id, "Neovim did not start pyglot-lsp")
   return id
+end
+
+-- Register manifest filetypes and attach ordinary buffers without creating workbench panes.
+-- `definition_root` is the project supplying languages.json and authored definitions; the
+-- edited file may live elsewhere and still shares the definition-root LSP process.
+function M.setup(options)
+  options = options or {}
+  local root = options.definition_root or options.root or vim.fn.getcwd()
+  local manifest_path = options.manifest or (root .. "/crates/pyglot-lab/languages.json")
+  local ok, contents = pcall(vim.fn.readfile, manifest_path)
+  if not ok or not contents or #contents == 0 then
+    local message = "Pyglot language manifest not readable: " .. manifest_path
+    vim.notify(message, vim.log.levels.ERROR)
+    return false, message
+  end
+  local decoded, manifest = pcall(vim.json.decode, table.concat(contents, "\n"))
+  if not decoded or type(manifest) ~= "table" or type(manifest.languages) ~= "table" then
+    local message = "Invalid Pyglot language manifest: " .. manifest_path
+    vim.notify(message, vim.log.levels.ERROR)
+    return false, message
+  end
+
+  setup_filetypes()
+  local filetypes = manifest_filetypes(manifest)
+  for _, language in ipairs(manifest.languages) do
+    local filetype = language.filetype or language.id
+    if language.extensions then
+      for _, extension in ipairs(language.extensions) do
+        vim.filetype.add({ extension = { [extension] = filetype } })
+      end
+    end
+  end
+
+  local group = vim.api.nvim_create_augroup("PyglotLspOrdinaryBuffers", { clear = true })
+  vim.api.nvim_create_autocmd("FileType", {
+    group = group,
+    pattern = filetypes,
+    callback = function(event)
+      local client_options = vim.tbl_extend("force", {}, options)
+      client_options.definition_root = root
+      client_options.manifest = options.manifest or manifest_path
+      M.attach(event.buf, client_options)
+    end,
+  })
+  return true
 end
 
 local function render(state, symbols, token_data, token_types, token_modifiers)

@@ -1,5 +1,10 @@
 local M = {}
-local native = require("pyglot_lab")
+local native_loaded, native = pcall(require, "pyglot_lab")
+if not native_loaded then
+  error("Pyglot native module 'pyglot_lab' is unavailable; build with "
+    .. "cargo build --locked -p pyglot-lab --features native-nvim --lib, then add its lua/ directory to package.cpath. "
+    .. tostring(native))
+end
 local diagnostic_namespace = vim.api.nvim_create_namespace("pyglot-native")
 local lexical_namespace = vim.api.nvim_create_namespace("pyglot-native-lexical")
 local structural_namespace = vim.api.nvim_create_namespace("pyglot-native-structural")

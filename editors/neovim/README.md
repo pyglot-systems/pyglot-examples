@@ -49,7 +49,16 @@ Then in Neovim:
 :lua dofile(vim.fn.getcwd() .. '/editors/neovim/pyglot-lsp.lua').open_workbench('json')
 ```
 
-Choose `parentheses` instead of `json` to open the second authored language. The Lua module starts or reuses one `pyglot-lsp` client for the workspace root; it does not install or change personal Neovim configuration.
+Choose `parentheses` instead of `json` to open the second authored language. The workbench is optional; ordinary files can use the LSP adapter without creating panes. For plugin managers, add `editors/neovim` as the plugin/runtime root and configure once:
+
+```lua
+require('pyglot-lsp').setup({
+  definition_root = '/path/to/pyglot-examples', -- languages.json and authored definitions
+  -- server = '/path/to/pyglot-examples/target/debug/pyglot-lsp', -- optional override
+})
+```
+
+`definition_root` is separate from the edited file's directory: it supplies the manifest and grammar/lexer definitions and is used as the server workspace root. Filetypes/extensions from the manifest plus `.pyglot` and `.lex` are registered, and matching `FileType` buffers attach automatically. Multiple buffers share a server for the same definition root; Neovim detaches wiped buffers and a reopened buffer attaches again. To use definitions from another project, call `setup` with that project's root. Setup only changes the current Neovim runtime state; it does not edit personal configuration. If the executable is absent, the adapter reports its path and the build command rather than silently failing.
 
 ## Native `nvim-oxi` backend
 
@@ -69,24 +78,24 @@ Then in Neovim:
 :lua dofile(vim.fn.getcwd() .. '/editors/neovim/pyglot-native.lua').open_workbench('json')
 ```
 
-The native module uses `nvim-oxi =0.6.0` with its `neovim-0-11` API feature and was built/loaded against Neovim 0.12.6. Shared-library naming and Lua module search paths are platform-specific; the commands above are for Linux.
+The native module uses `nvim-oxi =0.6.0` with its `neovim-0-11` API feature and was built/loaded against Neovim 0.12.6. Shared-library naming and Lua module search paths are platform-specific; the commands above are for Linux. If `pyglot_lab` cannot be loaded, the adapter raises an error naming the required Cargo feature and `package.cpath` setup; the built-in LSP backend does not require this native module.
 
 ## Validation
 
 ```sh
-cargo test --locked -p pyglot-lab --lib
-cargo test --locked -p pyglot-lab --features lsp --test lsp_protocol -- --nocapture
-cargo build --locked -p pyglot-lab --features native-nvim --lib
-mkdir -p target/pyglot-native-test/lua
-cp target/debug/libpyglot_lab.so target/pyglot-native-test/lua/pyglot_lab.so
-mkdir -p target/pyglot-nvim-state target/pyglot-nvim-runtime
+CARGO_TARGET_DIR=target/pyglot-nvim-build cargo build --locked -p pyglot-lab --features lsp --bin pyglot-lsp
+CARGO_TARGET_DIR=target/pyglot-nvim-build cargo test --locked -p pyglot-lab --features lsp --test lsp_protocol -- --nocapture
+PYGLOT_LSP_BIN="$PWD/target/pyglot-nvim-build/debug/pyglot-lsp" nvim --headless -u NONE -i NONE -l tests/neovim-lsp.lua
+PYGLOT_LSP_BIN="$PWD/target/pyglot-nvim-build/debug/pyglot-lsp" nvim --headless -u NONE -i NONE -l tests/neovim-lsp-ordinary.lua
+CARGO_TARGET_DIR=target/pyglot-nvim-build cargo build --locked -p pyglot-lab --features native-nvim --lib
+mkdir -p target/pyglot-native-test/lua target/pyglot-nvim-state target/pyglot-nvim-runtime
+cp target/pyglot-nvim-build/debug/libpyglot_lab.so target/pyglot-native-test/lua/pyglot_lab.so
 chmod 700 target/pyglot-nvim-runtime
 XDG_STATE_HOME="$PWD/target/pyglot-nvim-state" XDG_RUNTIME_DIR="$PWD/target/pyglot-nvim-runtime" nvim --headless -u NONE -i NONE -l tests/neovim-native.lua
 XDG_STATE_HOME="$PWD/target/pyglot-nvim-state" XDG_RUNTIME_DIR="$PWD/target/pyglot-nvim-runtime" nvim --headless -u NONE -i NONE -l tests/neovim-lsp-race.lua
-XDG_STATE_HOME="$PWD/target/pyglot-nvim-state" XDG_RUNTIME_DIR="$PWD/target/pyglot-nvim-runtime" nvim --headless -u NONE -i NONE -l tests/neovim-lsp.lua
 ```
 
-The native headless smoke test checks generated meta-language highlights on `.pyglot`/`.lex`, JSON property extmarks, UTF-8 byte and EOF mapping, partial input, lexical-only highlighting during invalid grammar edits, stale-plan rejection, exact-source restoration, the parentheses workbench, and a two-workbench regression in which editing a meta-language definition invalidates and restores a peer workbench's cached description report. It prints a bounded warm-update latency sample. The LSP protocol test checks generated semantic tokens on the grammar, lexer, and arbitrary `.pyglot`/`.lex` targets, plus JSON structural roles, UTF-16/CRLF positions, merged compiler/meta diagnostics with repair-and-clear, dependent-document reanalysis, partial tokens versus withheld partial symbols, stale versions, a second language, and shutdown; `-- --nocapture` prints one-shot CLI and persistent-process timing samples. `tests/neovim-lsp-race.lua` exercises stale asynchronous panel results with a stub client. `tests/neovim-lsp.lua` verifies Neovim's semantic-token extmarks on input and both authored-description buffers. When running either Neovim smoke headlessly, set `XDG_STATE_HOME` and `XDG_RUNTIME_DIR` in the shell before Neovim starts so logs stay out of personal state. All three Neovim smokes and the LSP protocol test passed in the validation environment (Neovim 0.12.6). Timings are local smoke measurements without thresholds: the LSP protocol sample excludes Neovim UI rendering, so neither it nor the native headless sample establishes a general performance claim.
+The native headless smoke test checks generated meta-language highlights on `.pyglot`/`.lex`, JSON property extmarks, UTF-8 byte and EOF mapping, partial input, lexical-only highlighting during invalid grammar edits, stale-plan rejection, exact-source restoration, the parentheses workbench, and a two-workbench regression in which editing a meta-language definition invalidates and restores a peer workbench's cached description report. It prints a bounded warm-update latency sample. The LSP protocol test checks generated semantic tokens on the grammar, lexer, and arbitrary `.pyglot`/`.lex` targets, plus JSON structural roles, UTF-16/CRLF positions, merged compiler/meta diagnostics with repair-and-clear, dependent-document reanalysis, partial tokens versus withheld partial symbols, stale versions, a second language, and shutdown; `-- --nocapture` prints one-shot CLI and persistent-process timing samples. `tests/neovim-lsp-race.lua` exercises stale asynchronous panel results with a stub client. `tests/neovim-lsp.lua` verifies Neovim's semantic-token extmarks on input and both authored-description buffers. When running Neovim smokes headlessly, set `XDG_STATE_HOME` and `XDG_RUNTIME_DIR` in the shell before Neovim starts so logs stay out of personal state; `PYGLOT_LSP_BIN` may point at a separate build output. Validation for this change used Neovim 0.12.6, cargo 1.99.0-nightly, and the locked public Pyglot dependency: the Rust LSP protocol test, workbench LSP smoke, ordinary-buffer LSP smoke, and LSP race smoke passed. The native missing-module path was also checked with an unconfigured clean Neovim; the native positive smoke was not rerun for this change. Timings are local smoke measurements without thresholds: the LSP protocol sample excludes Neovim UI rendering, so neither it nor the native headless sample establishes a general performance claim.
 
 ## Scope and limits
 
