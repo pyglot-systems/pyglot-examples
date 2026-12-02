@@ -1,0 +1,9 @@
+axiom Declaration
+terminal IDENT
+terminal NEW
+terminal EQUALS
+terminal LPAREN
+terminal RPAREN
+terminal SEMICOLON
+
+Declaration = IDENT IDENT EQUALS NEW IDENT LPAREN RPAREN SEMICOLON

@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/calculator",
     "crates/convergence",
+    "crates/csharp-modernize",
     "crates/pyglot-lab",
     "crates/pyglot-visualizer",
     "crates/token-source",
