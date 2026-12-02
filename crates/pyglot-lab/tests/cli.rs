@@ -183,8 +183,15 @@ fn structured_mode_covers_check_scan_and_parse() {
 
 #[test]
 fn manifest_corpus_runs_with_versioned_aggregate_output() {
-    let output = run(&["corpus", "fixtures/parentheses-corpus.json", "--format", "json"], None);
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+    let output = run(
+        &["corpus", "parentheses-corpus.json", "--format", "json"],
+        None,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["protocol"], 1);
     assert_eq!(report["mode"], "corpus");
@@ -192,7 +199,120 @@ fn manifest_corpus_runs_with_versioned_aggregate_output() {
     assert_eq!(report["failed"], 0);
     assert_eq!(report["cases"][2]["failure_kind"], "lexical_failure");
     assert_eq!(report["cases"][2]["span"]["start"], 1);
-    assert!(String::from_utf8_lossy(&run(&["corpus", "fixtures/parentheses-corpus.json"], None).stdout).contains("3 passed, 0 failed"));
+    assert!(
+        String::from_utf8_lossy(&run(&["corpus", "parentheses-corpus.json"], None).stdout)
+            .contains("3 passed, 0 failed")
+    );
+}
+
+#[test]
+fn corpus_expectation_mismatch_has_nonzero_status_and_stable_json() {
+    let output = run(
+        &[
+            "corpus",
+            "parentheses-mismatch-corpus.json",
+            "--format",
+            "json",
+        ],
+        None,
+    );
+    assert!(!output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["protocol"], 1);
+    assert_eq!(report["mode"], "corpus");
+    assert_eq!(report["passed"], 0);
+    assert_eq!(report["failed"], 1);
+    assert_eq!(report["cases"][0]["matched"], false);
+}
+
+#[test]
+fn corpus_rejects_external_absolute_parent_and_symlink_paths() {
+    use std::{fs, path::PathBuf};
+    let root = std::env::temp_dir().join(format!("pyglot-corpus-path-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let outside = root.with_extension("sentinel");
+    fs::write(&outside, "sentinel must not be consumed").unwrap();
+    let manifest = root.join("manifest.json");
+    for (field, value) in [
+        ("grammar", outside.to_string_lossy().to_string()),
+        ("grammar", "../sentinel".into()),
+    ] {
+        let source = format!(r#"{{"grammar":{value:?},"lexer":"missing","cases":[]}}"#);
+        fs::write(&manifest, source).unwrap();
+        let out = run(
+            &["corpus", manifest.to_str().unwrap(), "--format", "json"],
+            None,
+        );
+        assert!(!out.status.success());
+        let response: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            response["kind"], "corpus_format",
+            "field={field}: {response}"
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let link = root.join("escape");
+        symlink(&outside, &link).unwrap();
+        fs::write(
+            &manifest,
+            r#"{"grammar":"escape","lexer":"missing","cases":[]}"#,
+        )
+        .unwrap();
+        let out = run(
+            &["corpus", manifest.to_str().unwrap(), "--format", "json"],
+            None,
+        );
+        assert!(!out.status.success());
+        let response: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(response["kind"], "corpus_path");
+    }
+    let _ = fs::remove_file(outside);
+    let _ = fs::remove_dir_all(PathBuf::from(root));
+}
+
+#[test]
+fn corpus_schema_and_expectations_are_validated_before_execution() {
+    use std::fs;
+    let root = std::env::current_dir()
+        .unwrap()
+        .join(format!("corpus-validation-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("grammars")).unwrap();
+    fs::create_dir_all(root.join("fixtures")).unwrap();
+    for (from, to) in [
+        ("grammars/parentheses.pyglot", "grammars/parentheses.pyglot"),
+        ("grammars/parentheses.lex", "grammars/parentheses.lex"),
+        ("fixtures/parentheses-valid.txt", "fixtures/valid.txt"),
+        ("fixtures/parentheses-invalid.txt", "fixtures/unicode.txt"),
+    ] {
+        fs::copy(from, root.join(to)).unwrap();
+    }
+    let invalid_cases = [
+        serde_json::json!([{"name":" ","input":"fixtures/valid.txt","accepted":true}]),
+        serde_json::json!([{"name":"same","input":"fixtures/valid.txt","accepted":true},{"name":"same","input":"fixtures/valid.txt","accepted":true}]),
+        serde_json::json!([{"name":"contradiction","input":"fixtures/valid.txt","accepted":true,"failure_kind":"early_eof"}]),
+        serde_json::json!([{"name":"missing-kind","input":"fixtures/valid.txt","accepted":false}]),
+        serde_json::json!([{"name":"bad-kind","input":"fixtures/valid.txt","accepted":false,"failure_kind":"not-a-kind"}]),
+        serde_json::json!([{"name":"reversed","input":"fixtures/valid.txt","accepted":false,"failure_kind":"early_eof","span":{"start":4,"end":3}}]),
+        serde_json::json!([{"name":"outside","input":"fixtures/valid.txt","accepted":false,"failure_kind":"early_eof","span":{"start":0,"end":99}}]),
+        serde_json::json!([{"name":"utf8-interior","input":"fixtures/unicode.txt","accepted":false,"failure_kind":"lexical_failure","span":{"start":2,"end":2}}]),
+        serde_json::json!([{"name":"unknown","input":"fixtures/valid.txt","accepted":true,"surprise":true}]),
+    ];
+    for cases in invalid_cases {
+        let manifest = root.join("manifest.json");
+        fs::write(&manifest, serde_json::json!({"grammar":"grammars/parentheses.pyglot","lexer":"grammars/parentheses.lex","cases":cases}).to_string()).unwrap();
+        let output = run(
+            &["corpus", manifest.to_str().unwrap(), "--format", "json"],
+            None,
+        );
+        assert!(!output.status.success());
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["kind"], "corpus_format", "{report}");
+    }
+    let _ = fs::remove_dir_all(root);
 }
 
 #[test]

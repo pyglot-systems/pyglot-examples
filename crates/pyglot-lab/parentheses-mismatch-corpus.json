@@ -1,0 +1,7 @@
+{
+  "grammar": "grammars/parentheses.pyglot",
+  "lexer": "grammars/parentheses.lex",
+  "cases": [
+    {"name":"deliberate-mismatch", "input":"fixtures/parentheses-valid.txt", "accepted":false, "failure_kind":"early_eof"}
+  ]
+}
