@@ -38,6 +38,9 @@ local function manifest_filetypes(manifest)
   for _, language in ipairs(manifest.languages or {}) do
     seen[language.filetype or language.id] = true
   end
+  if manifest.csharp then
+    seen[manifest.csharp.filetype or "cs"] = true
+  end
   local filetypes = {}
   for filetype in pairs(seen) do table.insert(filetypes, filetype) end
   table.sort(filetypes)
@@ -78,6 +81,15 @@ end
 -- Register manifest filetypes and attach ordinary buffers without creating workbench panes.
 -- `definition_root` is the project supplying languages.json and authored definitions; the
 -- edited file may live elsewhere and still shares the definition-root LSP process.
+local function enable_semantic_tokens(client, buffer)
+  local semantic_tokens = vim.lsp.semantic_tokens
+  if semantic_tokens and semantic_tokens.enable then
+    pcall(semantic_tokens.enable, true, { bufnr = buffer, client_id = client.id })
+  elseif semantic_tokens and semantic_tokens.start then
+    pcall(semantic_tokens.start, buffer, client.id)
+  end
+end
+
 function M.setup(options)
   options = options or {}
   local root = options.definition_root or options.root or vim.fn.getcwd()
@@ -105,6 +117,12 @@ function M.setup(options)
       end
     end
   end
+  if manifest.csharp and manifest.csharp.extensions then
+    local filetype = manifest.csharp.filetype or "cs"
+    for _, extension in ipairs(manifest.csharp.extensions) do
+      vim.filetype.add({ extension = { [extension] = filetype } })
+    end
+  end
 
   local group = vim.api.nvim_create_augroup("PyglotLspOrdinaryBuffers", { clear = true })
   local function attach_buffer(buffer)
@@ -118,6 +136,13 @@ function M.setup(options)
     local client_options = vim.tbl_extend("force", {}, options)
     client_options.definition_root = root
     client_options.manifest = options.manifest or manifest_path
+    local user_on_attach = options.on_attach
+    client_options.on_attach = function(client, attached_buffer)
+      enable_semantic_tokens(client, attached_buffer)
+      if user_on_attach then
+        user_on_attach(client, attached_buffer)
+      end
+    end
     M.attach(buffer, client_options)
   end
 
@@ -351,13 +376,7 @@ function M.open_workbench(language, options)
     end
     state.client_id = client.id
     state.position_encoding = client.offset_encoding or "utf-16"
-    local semantic_tokens = vim.lsp.semantic_tokens
-    if semantic_tokens and semantic_tokens.enable then
-      pcall(semantic_tokens.enable, true, { bufnr = buffer, client_id = client.id })
-    elseif semantic_tokens and semantic_tokens.start then
-      -- Neovim versions before the enable API expose the deprecated start wrapper.
-      pcall(semantic_tokens.start, buffer, client.id)
-    end
+    enable_semantic_tokens(client, buffer)
     M.inspect(state)
   end
   state.client_id = M.attach(grammar_buf, client_options)
@@ -386,6 +405,59 @@ function M.open_workbench(language, options)
   M.inspect(state)
   return state
 end
+
+function M.inspect_csharp(buffer)
+  buffer = buffer or vim.api.nvim_get_current_buf()
+  local client = vim.lsp.get_clients({ name = "pyglot-lsp", bufnr = buffer })[1]
+  if not client or not client.initialized then
+    vim.notify("No initialized Pyglot LSP client for this buffer", vim.log.levels.WARN)
+    return false
+  end
+  client:request("pyglot/csharpStatus", {
+    textDocument = { uri = vim.uri_from_bufnr(buffer) },
+  }, function(error, result)
+    if error or not result then
+      vim.notify("C# frontend status unavailable", vim.log.levels.WARN)
+      return
+    end
+    vim.notify(string.format(
+      "C# frontend: lex=%s, parse=%s; C# validity not checked; semantic analysis not performed",
+      result.lexStatus,
+      result.parseStatus
+    ), vim.log.levels.INFO)
+  end, buffer)
+  return true
+end
+
+function M.navigate_syntax(buffer)
+  buffer = buffer or vim.api.nvim_get_current_buf()
+  local client = vim.lsp.get_clients({ name = "pyglot-lsp", bufnr = buffer })[1]
+  if not client or not client.initialized then
+    vim.notify("No initialized Pyglot LSP client for this buffer", vim.log.levels.WARN)
+    return false
+  end
+  local params = vim.lsp.util.make_position_params(0, client.offset_encoding or "utf-16")
+  client:request("pyglot/syntaxNavigation", params, function(error, result)
+    if error then
+      vim.notify("C# syntax navigation unavailable", vim.log.levels.WARN)
+    elseif not result then
+      vim.notify("No accepted C# syntax node at the cursor", vim.log.levels.INFO)
+    else
+      vim.lsp.util.show_document({ uri = result.uri, range = result.range },
+        client.offset_encoding or "utf-16", { focus = true })
+      vim.notify("Syntax-only component: " .. result.component, vim.log.levels.INFO)
+    end
+  end, buffer)
+  return true
+end
+
+vim.api.nvim_create_user_command("PyglotCSharpStatus", function()
+  M.inspect_csharp()
+end, { desc = "Show C# subset status without claiming compiler validity" })
+
+vim.api.nvim_create_user_command("PyglotNavigateSyntax", function()
+  M.navigate_syntax()
+end, { desc = "Navigate to the smallest accepted C# syntax component" })
 
 vim.api.nvim_create_user_command("PyglotWorkbenchLsp", function(command)
   M.open_workbench(command.args ~= "" and command.args or "json")

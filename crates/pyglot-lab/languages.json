@@ -1,5 +1,11 @@
 {
   "description_languages": {"grammar": "pyglot-grammar", "lexer": "pyglot-lexer"},
+  "csharp": {
+    "extensions": ["cs"],
+    "filetype": "cs",
+    "example": "crates/csharp-modernize/fixtures/sample.cs",
+    "language_version": null
+  },
   "languages": [
     {
       "id": "json",

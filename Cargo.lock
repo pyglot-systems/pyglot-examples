@@ -2100,6 +2100,7 @@ dependencies = [
 name = "pyglot-lab"
 version = "0.1.0"
 dependencies = [
+ "csharp-modernize",
  "lsp-server",
  "lsp-types",
  "nvim-oxi",
