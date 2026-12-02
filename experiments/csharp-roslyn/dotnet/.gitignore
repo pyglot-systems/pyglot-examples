@@ -1,0 +1,5 @@
+bin/
+obj/
+.cache/
+.nuget/
+.dotnet-home/
