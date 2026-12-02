@@ -1,0 +1,33 @@
+{
+  "grammar": "csharp1-core.pyglot",
+  "lexer": "csharp1.lex",
+  "cases": [
+    {"name": "namespace-class-method-precedence", "input": "fixtures/valid-simple.cs", "accepted": true},
+    {"name": "local-assignment-and-control-flow", "input": "fixtures/valid-control.cs", "accepted": true},
+    {"name": "csharp12-foreach-syntax", "input": "fixtures/valid-foreach.cs", "accepted": true},
+    {"name": "simple-invocation-statement", "input": "fixtures/valid-call.cs", "accepted": true},
+    {"name": "unicode-class-and-field-identifiers", "input": "fixtures/valid-unicode.cs", "accepted": true},
+    {"name": "reserved-keyword-prefix-and-verbatim-identifier", "input": "fixtures/valid-token-seams.cs", "accepted": true},
+    {"name": "verbatim-string-character-and-numeric-literals", "input": "fixtures/valid-literals.cs", "accepted": true},
+    {"name": "interface-struct-enum-and-array-types", "input": "fixtures/valid-declarations.cs", "accepted": true},
+    {"name": "factored-typed-member-conflict-witness", "input": "fixtures/witness-typed-member-prefix.cs", "accepted": true},
+    {"name": "NEL-line-comment-terminator", "input": "fixtures/line-terminator-nel.cs", "accepted": true},
+    {"name": "LS-line-comment-terminator", "input": "fixtures/line-terminator-ls.cs", "accepted": true},
+    {"name": "PS-line-comment-terminator", "input": "fixtures/line-terminator-ps.cs", "accepted": true},
+    {"name": "valid-enum-trailing-comma-not-in-core-subset", "input": "fixtures/valid-enum-trailing-comma.cs", "accepted": false, "failure_kind": "unexpected_token", "span": {"start": 28, "end": 29}},
+    {"name": "missing-return-semicolon", "input": "fixtures/invalid-missing-semicolon.cs", "accepted": false, "failure_kind": "unexpected_token", "span": {"start": 56, "end": 57}},
+    {"name": "csharp9-record-rejected", "input": "fixtures/invalid-record.cs", "accepted": false, "failure_kind": "unexpected_token", "span": {"start": 0, "end": 6}},
+    {"name": "csharp2-generics-rejected", "input": "fixtures/unsupported-generics.cs", "accepted": false, "failure_kind": "unexpected_token", "span": {"start": 9, "end": 10}},
+    {"name": "return-without-value-is-semantic-not-syntax", "input": "fixtures/return-without-expression.cs", "accepted": true},
+    {"name": "var-as-ordinary-identifier", "input": "fixtures/var-identifier.cs", "accepted": true},
+    {"name": "var-as-declared-type-name", "input": "fixtures/var-declared-type.cs", "accepted": true},
+    {"name": "var-inferred-local-is-contextual", "input": "fixtures/var-inferred-local.cs", "accepted": true},
+    {"name": "auto-property-outside-current-core-subset", "input": "oracle/fixtures/csharp3-auto-property.cs", "accepted": false, "failure_kind": "unexpected_token", "span": {"start": 35, "end": 36}},
+    {"name": "expression-bodied-property-outside-current-core-subset", "input": "fixtures/expression-bodied-property.cs", "accepted": false, "failure_kind": "unexpected_token", "span": {"start": 21, "end": 22}},
+    {"name": "parenthesized-goto-invalid-syntax", "input": "fixtures/invalid-goto-argument.cs", "accepted": false, "failure_kind": "unexpected_token", "span": {"start": 37, "end": 41}},
+    {"name": "incomplete-class-invalid-syntax", "input": "fixtures/incomplete-class.cs", "accepted": false, "failure_kind": "early_eof", "span": {"start": 52, "end": 52}},
+    {"name": "empty-character-literal-invalid-lexical-form", "input": "fixtures/invalid-character-empty.cs", "accepted": false, "failure_kind": "lexical_failure", "span": {"start": 23, "end": 24}},
+    {"name": "multi-character-literal-invalid-lexical-form", "input": "fixtures/invalid-character-multiple.cs", "accepted": false, "failure_kind": "lexical_failure", "span": {"start": 23, "end": 24}},
+    {"name": "unrecognized-utf8-scalar", "input": "fixtures/invalid-unrecognized-scalar.cs", "accepted": false, "failure_kind": "lexical_failure", "span": {"start": 81, "end": 85}}
+  ]
+}

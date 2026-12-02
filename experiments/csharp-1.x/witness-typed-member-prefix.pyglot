@@ -1,0 +1,20 @@
+# Minimal shared-prefix witness from separate field/method productions.
+axiom ClassDeclaration
+terminal CLASS
+terminal IDENTIFIER
+terminal INT
+terminal INTEGER
+terminal VOID
+terminal RETURN
+terminal LPAREN
+terminal RPAREN
+terminal LBRACE
+terminal RBRACE
+terminal SEMICOLON
+ClassDeclaration = CLASS IDENTIFIER LBRACE Member* RBRACE
+Member = FieldDeclaration | MethodDeclaration
+FieldDeclaration = Type IDENTIFIER SEMICOLON
+MethodDeclaration = ReturnType IDENTIFIER LPAREN RPAREN Block
+Type = INT
+ReturnType = VOID | Type
+Block = LBRACE RETURN INTEGER SEMICOLON RBRACE
