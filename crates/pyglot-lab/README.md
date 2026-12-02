@@ -23,11 +23,11 @@ Try the cases in `fixtures/`: the nested balanced-parentheses sample is valid; t
 
 ## Reproducible corpus runner
 
-A corpus is a JSON manifest with grammar and lexer paths relative to the manifest, plus ordered cases. Each case names an input file (also relative to the manifest), its expected `accepted` boolean, and optional `failure_kind` and half-open UTF-8 byte `span` for negative expectations. Extra observed tree/structure assertions are intentionally not offered: the public source parse observer reports terminal/reduction events, not a constructed syntax tree.
+A corpus is a JSON manifest with grammar and lexer paths relative to the manifest, plus ordered cases. Every referenced file must remain inside the manifest directory: absolute paths, `..` traversal, and symlinks resolving outside are rejected before referenced files are read. Each case has a nonempty unique name and an input path relative to the manifest; accepted cases cannot include failure expectations, while rejected cases require a supported `failure_kind` (`unexpected_token`, `early_eof`, `lexical_failure`, `parse_conflict`, or `internal`). The optional `span` is a half-open UTF-8 byte range; endpoints must be ordered, in range, and on UTF-8 boundaries. Extra observed tree/structure assertions are intentionally not offered: the public source parse observer reports terminal/reduction events, not a constructed syntax tree.
 
 ```sh
-cargo run --locked -p pyglot-lab -- corpus crates/pyglot-lab/fixtures/parentheses-corpus.json
-cargo run --locked -p pyglot-lab -- corpus crates/pyglot-lab/fixtures/parentheses-corpus.json --format json
+cargo run --locked -p pyglot-lab -- corpus crates/pyglot-lab/parentheses-corpus.json
+cargo run --locked -p pyglot-lab -- corpus crates/pyglot-lab/parentheses-corpus.json --format json
 ```
 
 The command generates parser and scanner plans once per manifest, then evaluates each case independently. Text output gives an aggregate and per-case result; process status is success only if all expectations match. JSON output uses protocol version 1 and includes ordered case outcomes and actual failure kind/span where available. This format is experimental, like the single-input JSON protocol.

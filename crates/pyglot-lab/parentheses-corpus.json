@@ -1,0 +1,9 @@
+{
+  "grammar": "grammars/parentheses.pyglot",
+  "lexer": "grammars/parentheses.lex",
+  "cases": [
+    {"name":"nested-valid", "input":"fixtures/parentheses-valid.txt", "accepted":true},
+    {"name":"incomplete", "input":"fixtures/parentheses-incomplete.txt", "accepted":false, "failure_kind":"early_eof", "span":{"start":4,"end":4}},
+    {"name":"unrecognized-unicode", "input":"fixtures/parentheses-invalid.txt", "accepted":false, "failure_kind":"lexical_failure", "span":{"start":1,"end":3}}
+  ]
+}
