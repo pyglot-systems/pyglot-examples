@@ -182,6 +182,20 @@ fn structured_mode_covers_check_scan_and_parse() {
 }
 
 #[test]
+fn manifest_corpus_runs_with_versioned_aggregate_output() {
+    let output = run(&["corpus", "fixtures/parentheses-corpus.json", "--format", "json"], None);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["protocol"], 1);
+    assert_eq!(report["mode"], "corpus");
+    assert_eq!(report["passed"], 3);
+    assert_eq!(report["failed"], 0);
+    assert_eq!(report["cases"][2]["failure_kind"], "lexical_failure");
+    assert_eq!(report["cases"][2]["span"]["start"], 1);
+    assert!(String::from_utf8_lossy(&run(&["corpus", "fixtures/parentheses-corpus.json"], None).stdout).contains("3 passed, 0 failed"));
+}
+
+#[test]
 fn authored_generated_json_frontend_matches_the_handwritten_reference_corpus() {
     let valid = [
         "null",
