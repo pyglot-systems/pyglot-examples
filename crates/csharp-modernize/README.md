@@ -92,7 +92,21 @@ such as `\u0061` as out of subset, not as invalid C#; it also prevents an invali
 start escape such as `\u0031` from becoming an identifier. Ordinary string and
 character tokens accept only C# simple/hex/Unicode escape forms; an unknown escape
 stops lexing. Integer versus real numeric suffix forms are kept separate so
-repeated or mismatched suffixes cannot be accepted as one literal. A source may
+repeated or mismatched suffixes cannot be accepted as one literal.
+
+Literal strictness follows C#: a character literal holds exactly one UTF-16
+code unit, so a supplementary scalar (two UTF-16 code units) and a `\U` escape
+that decodes to a supplementary or surrogate code point are rejected, while
+`'a'`, `'\u0061'`, and the usual single-unit escapes are retained. Ordinary
+string and character literals reject every C# line terminator (CR, LF, NEL,
+LINE SEPARATOR, PARAGRAPH SEPARATOR); line comments and whitespace keep their
+own terminator behavior. One known subset laxity remains: a lone-surrogate
+`\u` escape in a character literal is still lexed; that is a subset limit, not
+a C# validity claim. Object initializers assign with `=` only; a colon
+alternative is not C# syntax and is rejected. Parenless object creation (for
+example `new C { P = 1 }` without an argument list) is valid C# that the narrow
+subset intentionally does not cover; the capability corpus records it as
+valid-but-uncovered, not as invalid C#. A source may
 be valid C# yet be outside this grammar. Roslyn may be an independent test oracle,
 but it does not produce runtime nodes or semantic claims.
 

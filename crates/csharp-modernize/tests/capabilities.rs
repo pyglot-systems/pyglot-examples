@@ -19,7 +19,7 @@ fn shared_capability_corpus_separates_syntax_compilation_and_frontend_results() 
     assert_eq!(corpus["csharp_syntax_baseline"], "C# 12.0");
 
     let cases = corpus["cases"].as_array().expect("cases array");
-    assert_eq!(cases.len(), 9);
+    assert_eq!(cases.len(), 23);
     let fixture_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/capabilities");
     let frontend = CSharpFrontend::new().expect("shared scanner and grammar compile");
     let mut ids = HashSet::new();
@@ -40,8 +40,16 @@ fn shared_capability_corpus_separates_syntax_compilation_and_frontend_results() 
             .expect("compiler status");
         assert!(matches!(compiler_status, "not_run" | "invalid"));
         let report = frontend.parse(&source);
-        assert_eq!(report.lex.status, LexStatus::Complete, "{id}");
         assert_eq!(report.status, expected, "{id}: {:#?}", report.diagnostics);
+        match expected {
+            // Parse is attempted only after a complete lexical pass.
+            ParseStatus::NotAttempted => assert_eq!(
+                report.lex.status,
+                LexStatus::Partial,
+                "{id}: a pre-parse rejection requires a stopped lexical pass"
+            ),
+            _ => assert_eq!(report.lex.status, LexStatus::Complete, "{id}"),
+        }
         assert_eq!(
             case["frontend"]["semantic_analysis"], "not_performed",
             "the syntax frontend must not claim semantic analysis for {id}"
@@ -124,9 +132,73 @@ fn shared_capability_corpus_separates_syntax_compilation_and_frontend_results() 
                 assert_eq!(case["compiler"]["status"], "not_run");
                 assert_eq!(expected, ParseStatus::AcceptedSubset);
             }
+            "string-terminator-cr-invalid"
+            | "string-terminator-lf-invalid"
+            | "string-terminator-nel-invalid"
+            | "string-terminator-ls-invalid"
+            | "string-terminator-ps-invalid"
+            | "char-terminator-cr-invalid"
+            | "char-terminator-lf-invalid"
+            | "char-terminator-nel-invalid"
+            | "char-terminator-ls-invalid"
+            | "char-terminator-ps-invalid"
+            | "char-supplementary-scalar-invalid"
+            | "char-escape-supplementary-invalid" => {
+                assert_eq!(case["csharp_syntax"], "invalid");
+                assert_eq!(expected, ParseStatus::NotAttempted);
+            }
+            "object-initializer-colon-invalid" => {
+                assert_eq!(case["csharp_syntax"], "invalid");
+                assert_eq!(expected, ParseStatus::NotAccepted);
+            }
+            "object-initializer-parenless-valid-uncovered" => {
+                assert_eq!(case["csharp_syntax"], "valid");
+                assert_eq!(expected, ParseStatus::NotAccepted);
+                assert!(case["note"].as_str().unwrap().contains("coverage advances"));
+            }
             other => panic!("unrecognized capability case {other:?}"),
         }
     }
 
-    assert_eq!(ids.len(), 9);
+    assert_eq!(ids.len(), 23);
+}
+
+#[test]
+fn capability_oracle_provenance_files_exist_and_match() {
+    let corpus: Value = serde_json::from_str(include_str!("../fixtures/capabilities/corpus.json"))
+        .expect("capability manifest is valid JSON");
+    let fixture_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/capabilities");
+
+    for case in corpus["cases"].as_array().unwrap() {
+        let id = case["id"].as_str().unwrap();
+        let Some(oracle) = case["compiler"]["oracle"].as_object() else {
+            continue;
+        };
+        let oracle_fixture = oracle["oracle_fixture"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{id}: oracle block omits oracle_fixture"));
+        let path = Path::new(oracle_fixture);
+        assert!(
+            !path.is_absolute(),
+            "{id}: oracle_fixture must be manifest-relative"
+        );
+        assert!(
+            path.components()
+                .all(|component| matches!(component, std::path::Component::Normal(_))),
+            "{id}: oracle_fixture must be a plain relative path"
+        );
+        // The referenced provenance file must exist and hold exactly the source
+        // the case's oracle ran, which is byte-identical to the case fixture.
+        // This checks provenance without rerunning the oracle as a hidden
+        // test dependency.
+        let content = fs::read_to_string(fixture_root.join(path))
+            .unwrap_or_else(|error| panic!("{id}: read oracle_fixture {oracle_fixture}: {error}"));
+        let case_fixture = case["fixture"].as_str().unwrap();
+        let case_content = fs::read_to_string(fixture_root.join(case_fixture))
+            .unwrap_or_else(|error| panic!("{id}: read fixture {case_fixture}: {error}"));
+        assert_eq!(
+            content, case_content,
+            "{id}: oracle provenance diverges from the case fixture"
+        );
+    }
 }

@@ -159,7 +159,10 @@ ObjectCreationExpression = NEW TypeName ArgumentList ObjectInitializer?
 TargetTypedNewExpression = NEW LPAREN ArgumentSequence? RPAREN ObjectInitializer?
 ObjectInitializer = LBRACE InitializerSequence? RBRACE
 InitializerSequence = Initializer (COMMA Initializer)*
-Initializer = (IdentifierName COLON)? Expression
+# C# object initializers name members with `=` only; a colon alternative is not
+# C# syntax. Parenless object creation (without an argument list) is a known
+# subset gap, recorded in the capability corpus as valid-but-uncovered.
+Initializer = IdentifierName EQUALS Expression
 ArgumentList = LPAREN ArgumentSequence? RPAREN
 ArgumentSequence = Argument (COMMA Argument)*
 Argument = Expression

@@ -81,7 +81,7 @@
           "hasOtherCompilerErrors": true,
           "command": "dotnet run --no-restore -- ../fixtures/return-without-expression.cs CSharp1",
           "working_directory": "experiments/csharp-1.x/oracle",
-          "oracle_fixture": "experiments/csharp-1.x/fixtures/return-without-expression.cs"
+          "oracle_fixture": "return-without-expression.cs"
         }
       },
       "frontend": { "parse_status": "AcceptedSubset", "semantic_analysis": "not_performed" },
@@ -93,6 +93,118 @@
       "csharp_syntax": "incomplete",
       "compiler": { "status": "not_run", "diagnostics": null },
       "frontend": { "parse_status": "NotAccepted", "semantic_analysis": "not_performed" }
+    },
+    {
+      "id": "string-terminator-cr-invalid",
+      "fixture": "string-terminator-cr-invalid.cs",
+      "csharp_syntax": "invalid",
+      "compiler": { "status": "not_run", "diagnostics": null },
+      "frontend": { "parse_status": "NotAttempted", "semantic_analysis": "not_performed" },
+      "note": "Regular C# string literals cannot contain a raw CR; the lexer stops at the opener, so parsing is not attempted."
+    },
+    {
+      "id": "string-terminator-lf-invalid",
+      "fixture": "string-terminator-lf-invalid.cs",
+      "csharp_syntax": "invalid",
+      "compiler": { "status": "not_run", "diagnostics": null },
+      "frontend": { "parse_status": "NotAttempted", "semantic_analysis": "not_performed" },
+      "note": "Regular C# string literals cannot contain a raw LF; the lexer stops at the opener, so parsing is not attempted."
+    },
+    {
+      "id": "string-terminator-nel-invalid",
+      "fixture": "string-terminator-nel-invalid.cs",
+      "csharp_syntax": "invalid",
+      "compiler": { "status": "not_run", "diagnostics": null },
+      "frontend": { "parse_status": "NotAttempted", "semantic_analysis": "not_performed" },
+      "note": "NEL is a C# line terminator; a regular string literal containing it is invalid, and the lexer stops at the opener."
+    },
+    {
+      "id": "string-terminator-ls-invalid",
+      "fixture": "string-terminator-ls-invalid.cs",
+      "csharp_syntax": "invalid",
+      "compiler": { "status": "not_run", "diagnostics": null },
+      "frontend": { "parse_status": "NotAttempted", "semantic_analysis": "not_performed" },
+      "note": "LINE SEPARATOR is a C# line terminator; a regular string literal containing it is invalid, and the lexer stops at the opener."
+    },
+    {
+      "id": "string-terminator-ps-invalid",
+      "fixture": "string-terminator-ps-invalid.cs",
+      "csharp_syntax": "invalid",
+      "compiler": { "status": "not_run", "diagnostics": null },
+      "frontend": { "parse_status": "NotAttempted", "semantic_analysis": "not_performed" },
+      "note": "PARAGRAPH SEPARATOR is a C# line terminator; a regular string literal containing it is invalid, and the lexer stops at the opener."
+    },
+    {
+      "id": "char-terminator-cr-invalid",
+      "fixture": "char-terminator-cr-invalid.cs",
+      "csharp_syntax": "invalid",
+      "compiler": { "status": "not_run", "diagnostics": null },
+      "frontend": { "parse_status": "NotAttempted", "semantic_analysis": "not_performed" },
+      "note": "A character literal holding a raw CR is invalid C#; the lexer stops at the opener."
+    },
+    {
+      "id": "char-terminator-lf-invalid",
+      "fixture": "char-terminator-lf-invalid.cs",
+      "csharp_syntax": "invalid",
+      "compiler": { "status": "not_run", "diagnostics": null },
+      "frontend": { "parse_status": "NotAttempted", "semantic_analysis": "not_performed" },
+      "note": "A character literal holding a raw LF is invalid C#; the lexer stops at the opener."
+    },
+    {
+      "id": "char-terminator-nel-invalid",
+      "fixture": "char-terminator-nel-invalid.cs",
+      "csharp_syntax": "invalid",
+      "compiler": { "status": "not_run", "diagnostics": null },
+      "frontend": { "parse_status": "NotAttempted", "semantic_analysis": "not_performed" },
+      "note": "A character literal holding a raw NEL is invalid C#; the lexer stops at the opener."
+    },
+    {
+      "id": "char-terminator-ls-invalid",
+      "fixture": "char-terminator-ls-invalid.cs",
+      "csharp_syntax": "invalid",
+      "compiler": { "status": "not_run", "diagnostics": null },
+      "frontend": { "parse_status": "NotAttempted", "semantic_analysis": "not_performed" },
+      "note": "A character literal holding a raw LINE SEPARATOR is invalid C#; the lexer stops at the opener."
+    },
+    {
+      "id": "char-terminator-ps-invalid",
+      "fixture": "char-terminator-ps-invalid.cs",
+      "csharp_syntax": "invalid",
+      "compiler": { "status": "not_run", "diagnostics": null },
+      "frontend": { "parse_status": "NotAttempted", "semantic_analysis": "not_performed" },
+      "note": "A character literal holding a raw PARAGRAPH SEPARATOR is invalid C#; the lexer stops at the opener."
+    },
+    {
+      "id": "char-supplementary-scalar-invalid",
+      "fixture": "char-supplementary-scalar-invalid.cs",
+      "csharp_syntax": "invalid",
+      "compiler": { "status": "not_run", "diagnostics": null },
+      "frontend": { "parse_status": "NotAttempted", "semantic_analysis": "not_performed" },
+      "note": "A supplementary scalar is two UTF-16 code units; a C# character literal holds exactly one."
+    },
+    {
+      "id": "char-escape-supplementary-invalid",
+      "fixture": "char-escape-supplementary-invalid.cs",
+      "csharp_syntax": "invalid",
+      "compiler": { "status": "not_run", "diagnostics": null },
+      "frontend": { "parse_status": "NotAttempted", "semantic_analysis": "not_performed" },
+      "note": "A \\U escape in a character literal must decode to one non-surrogate BMP code point."
+    },
+    {
+      "id": "object-initializer-colon-invalid",
+      "fixture": "object-initializer-colon-invalid.cs",
+      "csharp_syntax": "invalid",
+      "compiler": { "status": "not_run", "diagnostics": null },
+      "frontend": { "parse_status": "NotAccepted", "semantic_analysis": "not_performed" },
+      "note": "C# object initializers assign with = only; a colon alternative is not C# syntax."
+    },
+    {
+      "id": "object-initializer-parenless-valid-uncovered",
+      "fixture": "object-initializer-parenless-valid-uncovered.cs",
+      "csharp_syntax": "valid",
+      "compiler": { "status": "not_run", "diagnostics": null },
+      "frontend": { "parse_status": "NotAccepted", "semantic_analysis": "not_performed" },
+      "note": "Valid C# parenless object creation is intentionally unsupported by the narrow subset; update this expected frontend result when coverage advances."
     }
   ]
 }
