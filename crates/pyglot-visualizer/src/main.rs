@@ -1,4 +1,6 @@
 mod csharp_mode;
+mod structural_query;
+mod structural_worker;
 
 use csharp_mode::{
     analyze_csharp, load_capability_examples, CSharpAnalysis, CapabilityExample,
@@ -18,6 +20,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::Duration;
+use structural_query::{
+    EmbeddingId, PatternOccurrenceId, StructuralQueryStatus, StructuralQueryViewModel,
+    MAX_QUERY_BYTES,
+};
+use structural_worker::StructuralQueryWorker;
 
 const GRAMMAR: &str = "axiom Document\nterminal LEFT\nterminal RIGHT\n\nDocument = Group*\nGroup = LEFT Document RIGHT\n";
 const LEXER: &str =
@@ -26,6 +33,8 @@ const INPUT: &str = "(()())";
 const MAX_INPUT_BYTES: usize = MAX_CSHARP_INPUT_BYTES;
 const MAX_DEFINITION_BYTES: usize = 64 * 1024;
 const MAX_VISIBLE_EVENTS: usize = 5_000;
+const MAX_VISIBLE_STRUCTURAL_EMBEDDINGS: usize = 200;
+const MAX_VISIBLE_STRUCTURAL_DETAILS: usize = 32;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Event {
@@ -364,6 +373,7 @@ enum Pane {
     Tokens,
     Derivation,
     Tree,
+    StructuralQuery,
     Captures,
     Diagnostics,
     Preview,
@@ -397,6 +407,14 @@ struct Workbench {
     show_all_labels: bool,
     selected_transition: Option<usize>,
     mode: WorkbenchMode,
+    structural_query_text: String,
+    structural_query_revision: u64,
+    structural_worker: Option<StructuralQueryWorker>,
+    structural_view: StructuralQueryViewModel,
+    structural_selected_embedding: Option<EmbeddingId>,
+    structural_selected_occurrence: Option<PatternOccurrenceId>,
+    structural_selected_capture: Option<usize>,
+    structural_source_selection: Option<TargetSpan>,
     csharp_examples: Vec<CapabilityExample>,
     csharp_load_error: Option<String>,
     selected_csharp_example: Option<usize>,
@@ -449,6 +467,14 @@ impl Default for Workbench {
             show_all_labels: false,
             selected_transition: None,
             mode: WorkbenchMode::Grammar,
+            structural_query_text: "(component:Group (terminal:LEFT) @left (component:Document) @inside (terminal:RIGHT) @right)".into(),
+            structural_query_revision: 0,
+            structural_worker: None,
+            structural_view: StructuralQueryViewModel::disabled(),
+            structural_selected_embedding: None,
+            structural_selected_occurrence: None,
+            structural_selected_capture: None,
+            structural_source_selection: None,
             csharp_examples,
             csharp_load_error,
             selected_csharp_example: None,
@@ -474,6 +500,192 @@ impl Default for Workbench {
 }
 
 impl Workbench {
+    fn sync_structural_worker(&mut self) {
+        if self.mode == WorkbenchMode::Grammar && self.pane == Pane::StructuralQuery {
+            if self.structural_query_text.len() > MAX_QUERY_BYTES {
+                self.structural_worker.take();
+                self.structural_view = StructuralQueryViewModel::query_input_limit(
+                    self.revision,
+                    self.structural_query_revision,
+                    self.structural_query_text.len(),
+                    MAX_QUERY_BYTES,
+                );
+                self.structural_selected_embedding = None;
+                self.structural_selected_occurrence = None;
+                self.structural_selected_capture = None;
+                self.structural_source_selection = None;
+                return;
+            }
+            if self.structural_worker.is_none() {
+                match StructuralQueryWorker::new() {
+                    Ok(worker) => self.structural_worker = Some(worker),
+                    Err(error) => {
+                        self.structural_view = StructuralQueryViewModel::unavailable(
+                            self.revision,
+                            self.structural_query_revision,
+                            error,
+                        );
+                        return;
+                    }
+                }
+            }
+            self.structural_view =
+                StructuralQueryViewModel::pending(self.revision, self.structural_query_revision);
+            self.structural_selected_embedding = None;
+            self.structural_selected_occurrence = None;
+            self.structural_selected_capture = None;
+            self.structural_source_selection = None;
+            if let Some(worker) = &self.structural_worker {
+                worker.rebuild(
+                    self.revision,
+                    self.structural_query_revision,
+                    self.grammar.clone(),
+                    self.lexer.clone(),
+                    self.input.clone(),
+                    self.structural_query_text.clone(),
+                );
+            }
+        } else {
+            let was_active = self.structural_worker.take().is_some();
+            self.structural_view = StructuralQueryViewModel::disabled();
+            self.structural_selected_embedding = None;
+            self.structural_selected_occurrence = None;
+            self.structural_selected_capture = None;
+            self.structural_source_selection = None;
+            if was_active {
+                self.selected_span = None;
+            }
+        }
+    }
+
+    fn collect_structural(&mut self) {
+        let Some(snapshot) = self
+            .structural_worker
+            .as_ref()
+            .and_then(StructuralQueryWorker::take_latest)
+        else {
+            return;
+        };
+        if snapshot.document_revision == self.revision
+            && snapshot.query_revision == self.structural_query_revision
+        {
+            self.structural_view = snapshot;
+            if self
+                .structural_selected_embedding
+                .is_some_and(|id| self.structural_view.embedding(id).is_none())
+            {
+                self.structural_selected_embedding = None;
+                self.structural_selected_occurrence = None;
+                self.structural_selected_capture = None;
+            }
+        }
+    }
+
+    fn update_structural_query(&mut self) {
+        self.structural_query_revision = self.structural_query_revision.wrapping_add(1);
+        self.structural_view =
+            StructuralQueryViewModel::pending(self.revision, self.structural_query_revision);
+        self.structural_selected_embedding = None;
+        self.structural_selected_occurrence = None;
+        self.structural_selected_capture = None;
+        if self.structural_source_selection.is_none() {
+            self.selected_span = None;
+        }
+        if self.structural_query_text.len() > MAX_QUERY_BYTES {
+            self.structural_view = StructuralQueryViewModel::query_input_limit(
+                self.revision,
+                self.structural_query_revision,
+                self.structural_query_text.len(),
+                MAX_QUERY_BYTES,
+            );
+            if let Some(worker) = &self.structural_worker {
+                worker.invalidate_query(self.revision, self.structural_query_revision);
+            }
+            return;
+        }
+        if self.structural_worker.is_none()
+            && self.mode == WorkbenchMode::Grammar
+            && self.pane == Pane::StructuralQuery
+        {
+            self.sync_structural_worker();
+            return;
+        }
+        if let Some(worker) = &self.structural_worker {
+            worker.set_query(
+                self.revision,
+                self.structural_query_revision,
+                self.structural_query_text.clone(),
+            );
+        }
+    }
+
+    fn select_structural_source_span(&mut self, span: TargetSpan) {
+        self.structural_source_selection = Some(span);
+        self.structural_selected_embedding = None;
+        self.structural_selected_occurrence = None;
+        self.structural_selected_capture = None;
+        self.selected_span = (span.start < span.end).then_some(span);
+    }
+
+    fn select_structural_embedding(&mut self, id: EmbeddingId) {
+        let Some(embedding) = self.structural_view.embedding(id) else {
+            return;
+        };
+        let root_occurrence = embedding
+            .matched_nodes
+            .iter()
+            .find(|node| node.target == embedding.root)
+            .map(|node| node.occurrence);
+        let first_spanned_node = embedding
+            .matched_nodes
+            .iter()
+            .find(|node| node.span.is_some());
+        self.structural_selected_embedding = Some(id);
+        self.structural_selected_occurrence = if embedding.root_span.is_some() {
+            root_occurrence
+        } else {
+            first_spanned_node
+                .map(|node| node.occurrence)
+                .or(root_occurrence)
+        };
+        self.structural_selected_capture = None;
+        self.structural_source_selection = None;
+        self.selected_span = embedding
+            .root_span
+            .or_else(|| first_spanned_node.and_then(|node| node.span));
+    }
+
+    fn select_structural_matched_node(&mut self, id: EmbeddingId, occurrence: PatternOccurrenceId) {
+        let Some(node) = self.structural_view.embedding(id).and_then(|embedding| {
+            embedding
+                .matched_nodes
+                .iter()
+                .find(|node| node.occurrence == occurrence)
+        }) else {
+            return;
+        };
+        self.structural_selected_embedding = Some(id);
+        self.structural_selected_occurrence = Some(occurrence);
+        self.structural_selected_capture = None;
+        self.structural_source_selection = None;
+        self.selected_span = node.span;
+    }
+
+    fn select_structural_capture(&mut self, id: EmbeddingId, capture_index: usize) {
+        let Some(capture) = self
+            .structural_view
+            .embedding(id)
+            .and_then(|embedding| embedding.captures.get(capture_index))
+        else {
+            return;
+        };
+        self.structural_selected_embedding = Some(id);
+        self.structural_selected_occurrence = capture.occurrence;
+        self.structural_selected_capture = Some(capture_index);
+        self.structural_source_selection = None;
+        self.selected_span = capture.span;
+    }
+
     fn set_mode(&mut self, mode: WorkbenchMode) {
         if self.mode == mode {
             return;
@@ -573,6 +785,7 @@ impl Workbench {
         self.pending = true;
         let revision = self.revision;
         self.latest_revision.store(revision, Ordering::Relaxed);
+        self.sync_structural_worker();
         let latest_revision = Arc::clone(&self.latest_revision);
         let grammar = self.grammar.clone();
         let lexer = self.lexer.clone();
@@ -1042,6 +1255,12 @@ fn syntax_color(source: &str, syntax: SourceSyntax) -> egui::Color32 {
     C::from_rgb(204, 216, 233)
 }
 
+#[derive(Clone, Copy)]
+struct SelectionColors {
+    foreground: egui::Color32,
+    background: egui::Color32,
+}
+
 fn append_layout_piece(
     job: &mut egui::text::LayoutJob,
     source: &str,
@@ -1049,6 +1268,7 @@ fn append_layout_piece(
     end: usize,
     color: egui::Color32,
     selected_span: Option<TargetSpan>,
+    selection_colors: SelectionColors,
 ) {
     if start >= end {
         return;
@@ -1075,8 +1295,8 @@ fn append_layout_piece(
                 selected_end,
                 egui::TextFormat {
                     font_id: egui::FontId::monospace(14.0),
-                    color: egui::Color32::BLACK,
-                    background: egui::Color32::from_rgb(245, 184, 82),
+                    color: selection_colors.foreground,
+                    background: selection_colors.background,
                     ..Default::default()
                 },
             ),
@@ -1112,6 +1332,7 @@ fn syntax_layout(
     syntax: SourceSyntax,
     selected_span: Option<TargetSpan>,
     highlight_spans: Option<&[HighlightSpan]>,
+    selection_colors: SelectionColors,
 ) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     if let Some(highlights) = highlight_spans {
@@ -1128,6 +1349,7 @@ fn syntax_layout(
                 highlight.start,
                 unclassified,
                 selected_span,
+                selection_colors,
             );
             append_layout_piece(
                 &mut job,
@@ -1136,6 +1358,7 @@ fn syntax_layout(
                 highlight.end,
                 highlight.color,
                 selected_span,
+                selection_colors,
             );
             cursor = highlight.end;
         }
@@ -1146,6 +1369,7 @@ fn syntax_layout(
             source.len(),
             unclassified,
             selected_span,
+            selection_colors,
         );
         return job;
     }
@@ -1197,7 +1421,15 @@ fn syntax_layout(
         };
         let token = &source[cursor..end];
         let color = syntax_color(token, syntax);
-        append_layout_piece(&mut job, source, cursor, end, color, selected_span);
+        append_layout_piece(
+            &mut job,
+            source,
+            cursor,
+            end,
+            color,
+            selected_span,
+            selection_colors,
+        );
         cursor = end;
     }
     job
@@ -1212,8 +1444,19 @@ fn code_editor(
     navigate_to_span: bool,
     highlight_spans: Option<&[HighlightSpan]>,
 ) -> egui::text_edit::TextEditOutput {
+    let visual_selection = ui.visuals().selection;
+    let selection_colors = SelectionColors {
+        foreground: visual_selection.stroke.color,
+        background: visual_selection.bg_fill,
+    };
     let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap_width: f32| {
-        let mut job = syntax_layout(text.as_str(), syntax, selected_span, highlight_spans);
+        let mut job = syntax_layout(
+            text.as_str(),
+            syntax,
+            selected_span,
+            highlight_spans,
+            selection_colors,
+        );
         job.wrap.max_width = wrap_width;
         ui.fonts_mut(|fonts| fonts.layout_job(job))
     };
@@ -2249,7 +2492,11 @@ fn show_pilot_graph(
 impl eframe::App for Workbench {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.collect_analysis();
-        if self.pending {
+        self.collect_structural();
+        if self.pending
+            || (self.structural_worker.is_some()
+                && matches!(self.structural_view.status, StructuralQueryStatus::Pending))
+        {
             ui.ctx().request_repaint_after(Duration::from_millis(50));
         }
         ui.horizontal_wrapped(|ui| {
@@ -2321,8 +2568,36 @@ impl eframe::App for Workbench {
                         false,
                         None,
                     );
-                    if g.response.changed() || l.response.changed() || i.response.changed() {
+                    let input_cursor = i.cursor_range;
+                    let input_changed = i.response.changed();
+                    let query_changed = if self.pane == Pane::StructuralQuery {
+                        ui.add_space(8.0);
+                        ui.label("Strict structural query | nested immediate-child patterns");
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.structural_query_text)
+                                .char_limit(MAX_QUERY_BYTES)
+                                .desired_rows(5)
+                                .code_editor()
+                                .font(egui::TextStyle::Monospace),
+                        )
+                        .changed()
+                    } else {
+                        false
+                    };
+                    if g.response.changed() || l.response.changed() || input_changed {
                         self.regenerate();
+                    }
+                    if query_changed {
+                        self.update_structural_query();
+                    }
+                    if self.pane == Pane::StructuralQuery && i.response.has_focus() {
+                        if let Some(span) = input_cursor
+                            .and_then(|range| byte_span_from_cursor_range(&self.input, range))
+                        {
+                            if self.structural_source_selection != Some(span) {
+                                self.select_structural_source_span(span);
+                            }
+                        }
                     }
                     if let Some(span) = self.selected_span {
                         ui.small(format!(
@@ -2357,12 +2632,14 @@ impl eframe::App for Workbench {
                 }
             });
         egui::CentralPanel::default().show(ui, |ui| {
+            let pane_before_tabs = self.pane;
             ui.horizontal_wrapped(|ui| match self.mode {
                 WorkbenchMode::Grammar => {
                     ui.selectable_value(&mut self.pane, Pane::Pilot, "Canonical ELR pilot");
                     ui.selectable_value(&mut self.pane, Pane::Tokens, "Tokens");
                     ui.selectable_value(&mut self.pane, Pane::Derivation, "Observer events");
                     ui.selectable_value(&mut self.pane, Pane::Tree, "Component tree");
+                    ui.selectable_value(&mut self.pane, Pane::StructuralQuery, "Structural query");
                     ui.separator();
                     ui.label(format!("{} tokens | {} observations", self.analysis.tokens.len(), self.analysis.events.len()));
                     ui.add_sized(
@@ -2384,6 +2661,9 @@ impl eframe::App for Workbench {
                     ui.label(format!("{token_count} source tokens | revision {}", self.analyzed_revision));
                 }
             });
+            if self.pane != pane_before_tabs {
+                self.sync_structural_worker();
+            }
             ui.separator();
             if self.pending {
                 ui.colored_label(egui::Color32::YELLOW, "Analyzing current source revision; previous results are not attributed to this source.");
@@ -2556,6 +2836,31 @@ impl eframe::App for Workbench {
                         }
                     }
                 }
+                Pane::StructuralQuery => {
+                    let action = show_structural_query(
+                        ui,
+                        &self.structural_view,
+                        self.structural_selected_embedding,
+                        self.structural_selected_occurrence,
+                        self.structural_selected_capture,
+                        self.structural_source_selection,
+                    );
+                    match action {
+                        Some(StructuralUiAction::Embedding(id)) => {
+                            self.select_structural_embedding(id);
+                        }
+                        Some(StructuralUiAction::MatchedNode {
+                            embedding,
+                            occurrence,
+                        }) => {
+                            self.select_structural_matched_node(embedding, occurrence);
+                        }
+                        Some(StructuralUiAction::Capture { embedding, index }) => {
+                            self.select_structural_capture(embedding, index);
+                        }
+                        None => {}
+                    }
+                }
                 Pane::Captures => {
                     if let Some(analysis) = self.analysis.csharp.as_ref() {
                         let selection = show_csharp_captures(ui, analysis, self.selected_csharp_span);
@@ -2589,6 +2894,233 @@ impl eframe::App for Workbench {
             }
         });
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StructuralUiAction {
+    Embedding(EmbeddingId),
+    MatchedNode {
+        embedding: EmbeddingId,
+        occurrence: PatternOccurrenceId,
+    },
+    Capture {
+        embedding: EmbeddingId,
+        index: usize,
+    },
+}
+
+fn byte_span_from_cursor_range(
+    source: &str,
+    range: egui::text::CCursorRange,
+) -> Option<TargetSpan> {
+    let [start, end] = range.sorted_cursors();
+    let byte_offset = |char_index: usize| {
+        if char_index == source.chars().count() {
+            Some(source.len())
+        } else {
+            source.char_indices().nth(char_index).map(|(byte, _)| byte)
+        }
+    };
+    Some(TargetSpan {
+        start: byte_offset(start.index.0)?,
+        end: byte_offset(end.index.0)?,
+    })
+}
+
+fn show_structural_query(
+    ui: &mut egui::Ui,
+    view: &StructuralQueryViewModel,
+    selected_embedding: Option<EmbeddingId>,
+    selected_occurrence: Option<PatternOccurrenceId>,
+    selected_capture: Option<usize>,
+    source_selection: Option<TargetSpan>,
+) -> Option<StructuralUiAction> {
+    ui.heading("Opt-in structural query");
+    ui.label("Strict S-expression matching over ordered immediate children; every result remains a separate embedding.");
+
+    let source_embeddings = source_selection
+        .map(|span| view.embeddings_for_source_span(span))
+        .unwrap_or_default();
+    if let Some(span) = source_selection {
+        ui.weak(format!(
+            "Source bytes {}..{} touch {} embedding(s); overlapping groups are retained.",
+            span.start,
+            span.end,
+            source_embeddings.len()
+        ));
+    }
+
+    match &view.status {
+        StructuralQueryStatus::Disabled => {
+            ui.label("Structural analysis is disabled until this view is selected.");
+            return None;
+        }
+        StructuralQueryStatus::Pending => {
+            ui.spinner();
+            ui.label("Building the structural document or evaluating the current query…");
+            return None;
+        }
+        StructuralQueryStatus::DocumentUnavailable(message) => {
+            ui.strong("Structural document unavailable");
+            ui.label(message);
+            return None;
+        }
+        StructuralQueryStatus::QueryInputLimit {
+            actual_bytes,
+            limit_bytes,
+        } => {
+            ui.strong("Query exceeds the byte limit");
+            ui.label(format!(
+                "Query text is {actual_bytes} bytes; the API limit is {limit_bytes} bytes."
+            ));
+            ui.weak("The oversized query is not sent to the worker.");
+            return None;
+        }
+        StructuralQueryStatus::QueryDiagnostic { stage, message } => {
+            ui.strong(match stage {
+                structural_query::QueryDiagnosticStage::Syntax => "Strict query syntax diagnostic",
+                structural_query::QueryDiagnosticStage::Schema => "Query schema diagnostic",
+            });
+            ui.label(message);
+            ui.weak("The pinned query API provides message text but no query-source byte range.");
+            return None;
+        }
+        StructuralQueryStatus::BudgetFailure(message) => {
+            ui.strong("Query stopped at a resource budget");
+            ui.label(message);
+            ui.weak("No partial embedding list is presented as complete.");
+            return None;
+        }
+        StructuralQueryStatus::EvaluationFailure(message) => {
+            ui.strong("Query evaluation failed; no match result is asserted");
+            ui.label(message);
+            return None;
+        }
+        StructuralQueryStatus::NoMatches => {
+            ui.strong("Query completed: zero matches");
+            return None;
+        }
+        StructuralQueryStatus::Matches { count } => {
+            ui.strong(format!("Query completed: {count} embedding(s)"));
+        }
+    }
+
+    let mut action = None;
+    egui::ScrollArea::vertical()
+        .id_salt("structural-query-embeddings")
+        .show(ui, |ui| {
+            for id in view
+                .display_order
+                .iter()
+                .take(MAX_VISIBLE_STRUCTURAL_EMBEDDINGS)
+                .copied()
+            {
+                let Some(embedding) = view.embedding(id) else {
+                    continue;
+                };
+                let selected_by_source = source_embeddings.contains(&id);
+                ui.group(|ui| {
+                    let root_span = embedding
+                        .root_span
+                        .map(|span| format!("bytes {}..{}", span.start, span.end))
+                        .unwrap_or_else(|| "span unavailable".into());
+                    let label = format!(
+                        "Embedding #{} | root target node #{} {} | {root_span}",
+                        id.ordinal, embedding.root.index, embedding.root_kind
+                    );
+                    if ui
+                        .selectable_label(
+                            selected_embedding == Some(id) || selected_by_source,
+                            label,
+                        )
+                        .clicked()
+                    {
+                        action = Some(StructuralUiAction::Embedding(id));
+                    }
+                    ui.collapsing("Matched pattern occurrences → target nodes", |ui| {
+                        for node in embedding
+                            .matched_nodes
+                            .iter()
+                            .take(MAX_VISIBLE_STRUCTURAL_DETAILS)
+                        {
+                            let span = node
+                                .span
+                                .map(|span| format!("bytes {}..{}", span.start, span.end))
+                                .unwrap_or_else(|| "span unavailable".into());
+                            let label = format!(
+                                "Pattern occurrence #{} → target node #{} {} | {span}",
+                                node.occurrence.ordinal, node.target.index, node.kind
+                            );
+                            if ui
+                                .selectable_label(
+                                    selected_embedding == Some(id)
+                                        && selected_occurrence == Some(node.occurrence),
+                                    label,
+                                )
+                                .clicked()
+                            {
+                                action = Some(StructuralUiAction::MatchedNode {
+                                    embedding: id,
+                                    occurrence: node.occurrence,
+                                });
+                            }
+                        }
+                        if embedding.matched_nodes.len() > MAX_VISIBLE_STRUCTURAL_DETAILS {
+                            ui.weak(format!(
+                                "{} more pattern occurrences retained but not rendered.",
+                                embedding.matched_nodes.len() - MAX_VISIBLE_STRUCTURAL_DETAILS
+                            ));
+                        }
+                    });
+                    ui.label("Captures");
+                    for (index, capture) in embedding
+                        .captures
+                        .iter()
+                        .take(MAX_VISIBLE_STRUCTURAL_DETAILS)
+                        .enumerate()
+                    {
+                        let occurrence = capture
+                            .occurrence
+                            .map(|id| format!("pattern occurrence #{}", id.ordinal))
+                            .unwrap_or_else(|| "pattern occurrence not uniquely mapped".into());
+                        let span = capture
+                            .span
+                            .map(|span| format!("bytes {}..{}", span.start, span.end))
+                            .unwrap_or_else(|| "span unavailable".into());
+                        let label = format!(
+                            "@{} | {occurrence} | target node #{} | {span}",
+                            capture.name, capture.target.index
+                        );
+                        if ui
+                            .selectable_label(
+                                selected_embedding == Some(id) && selected_capture == Some(index),
+                                label,
+                            )
+                            .clicked()
+                        {
+                            action = Some(StructuralUiAction::Capture {
+                                embedding: id,
+                                index,
+                            });
+                        }
+                    }
+                    if embedding.captures.len() > MAX_VISIBLE_STRUCTURAL_DETAILS {
+                        ui.weak(format!(
+                            "{} more captures retained but not rendered.",
+                            embedding.captures.len() - MAX_VISIBLE_STRUCTURAL_DETAILS
+                        ));
+                    }
+                });
+            }
+        });
+    if view.embeddings.len() > MAX_VISIBLE_STRUCTURAL_EMBEDDINGS {
+        ui.weak(format!(
+            "The complete set has {} embeddings; the UI renders the first {} in source order.",
+            view.embeddings.len(),
+            MAX_VISIBLE_STRUCTURAL_EMBEDDINGS
+        ));
+    }
+    action
 }
 
 fn main() -> eframe::Result {
@@ -2993,12 +3525,22 @@ mod tests {
             start: 0,
             end: "λ".len(),
         };
-        let job = syntax_layout(source, SourceSyntax::Input, Some(span), None);
+        let selection_colors = SelectionColors {
+            foreground: egui::Color32::from_rgb(10, 20, 30),
+            background: egui::Color32::from_rgb(40, 50, 60),
+        };
+        let job = syntax_layout(
+            source,
+            SourceSyntax::Input,
+            Some(span),
+            None,
+            selection_colors,
+        );
         assert_eq!(job.text, source);
         assert!(job
             .sections
             .iter()
-            .any(|section| { section.format.background == egui::Color32::from_rgb(245, 184, 82) }));
+            .any(|section| { section.format.background == selection_colors.background }));
 
         let csharp = "// λ\nclass C {}";
         let frontend = CSharpFrontend::new().expect("shared C# plans build");
@@ -3016,16 +3558,55 @@ mod tests {
                 end: selected.end,
             }),
             Some(&highlights),
+            selection_colors,
         );
         assert_eq!(job.text, csharp);
         assert!(job
             .sections
             .iter()
-            .any(|section| { section.format.background == egui::Color32::from_rgb(245, 184, 82) }));
+            .any(|section| { section.format.background == selection_colors.background }));
         assert!(job
             .sections
             .iter()
             .any(|section| { section.format.color == egui::Color32::from_rgb(206, 154, 255) }));
+    }
+
+    #[test]
+    fn structural_query_worker_is_absent_for_the_default_nonstructural_view() {
+        let workbench = Workbench::default();
+        assert!(matches!(workbench.pane, Pane::Pilot));
+        assert!(workbench.structural_worker.is_none());
+        assert_eq!(
+            workbench.structural_view.status,
+            StructuralQueryStatus::Disabled
+        );
+    }
+
+    #[test]
+    fn structural_query_byte_limit_rejects_multibyte_text_before_worker_submission() {
+        let mut workbench = Workbench::default();
+        workbench.pane = Pane::StructuralQuery;
+        workbench.structural_query_text = "λ".repeat(MAX_QUERY_BYTES / 2 + 1);
+        workbench.sync_structural_worker();
+        assert!(workbench.structural_worker.is_none());
+        assert_eq!(
+            workbench.structural_view.status,
+            StructuralQueryStatus::QueryInputLimit {
+                actual_bytes: MAX_QUERY_BYTES + 2,
+                limit_bytes: MAX_QUERY_BYTES,
+            }
+        );
+    }
+
+    #[test]
+    fn structural_source_cursor_is_converted_from_char_index_to_utf8_bytes() {
+        let source = "aλ()";
+        let cursor =
+            egui::text::CCursorRange::two(egui::text::CCursor::new(1), egui::text::CCursor::new(2));
+        assert_eq!(
+            byte_span_from_cursor_range(source, cursor),
+            Some(TargetSpan { start: 1, end: 3 })
+        );
     }
 
     #[test]
