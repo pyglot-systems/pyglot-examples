@@ -1,7 +1,25 @@
 .vscode/**
-node_modules/**
+# Keep only the production runtime tree; VSIX must not inherit the full dev install.
+node_modules/*
+!node_modules/vscode-languageclient/
+!node_modules/vscode-languageclient/**
+!node_modules/minimatch/
+!node_modules/minimatch/**
+!node_modules/semver/
+!node_modules/semver/**
+!node_modules/vscode-languageserver-protocol/
+!node_modules/vscode-languageserver-protocol/**
+!node_modules/vscode-languageserver-types/
+!node_modules/vscode-languageserver-types/**
+!node_modules/vscode-jsonrpc/
+!node_modules/vscode-jsonrpc/**
+!node_modules/brace-expansion/
+!node_modules/brace-expansion/**
+!node_modules/balanced-match/
+!node_modules/balanced-match/**
 src/**
 scripts/**
+.package/**
 tsconfig.json
 package-lock.json
-*.map
+**/*.map
