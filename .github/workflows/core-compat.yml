@@ -79,6 +79,15 @@ jobs:
           --package token-source
           --core-path ../pyglot/core
           --action test
+      - name: Test C# modernizer against current core
+        working-directory: pyglot-examples
+        run: >-
+          python3 scripts/validate_local_core.py
+          --source-root .
+          --manifest-path crates/csharp-modernize/Cargo.toml
+          --package csharp-modernize
+          --core-path ../pyglot/core
+          --action test
       - name: Test standalone Kaleidoscope against current core
         working-directory: pyglot-examples
         run: >-
