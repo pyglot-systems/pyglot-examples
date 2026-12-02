@@ -1143,6 +1143,38 @@ mod tests {
     }
 
     #[test]
+    fn line_comments_stop_at_all_csharp_line_terminators() {
+        let frontend = frontend();
+        for terminator in ["\r", "\n", "\r\n", "\u{0085}", "\u{2028}", "\u{2029}"] {
+            let source = format!("// comment{terminator}int value = 1;");
+            let report = frontend.parse(&source);
+            assert_eq!(
+                report.status,
+                ParseStatus::AcceptedSubset,
+                "line separator {terminator:?} must leave following code visible: {:#?}",
+                report.diagnostics
+            );
+            assert_eq!(
+                report
+                    .lex
+                    .tokens
+                    .iter()
+                    .find(|token| token.terminal == "LINE_COMMENT")
+                    .unwrap()
+                    .lexeme,
+                "// comment"
+            );
+            let int_token = report
+                .lex
+                .tokens
+                .iter()
+                .find(|token| token.terminal == "INT")
+                .unwrap();
+            assert_eq!(int_token.span.start, source.find("int").unwrap());
+        }
+    }
+
+    #[test]
     fn parser_accepts_complete_source_and_exposes_a_component_root() {
         let source = "namespace Demo; class Widget { public int Value { get; set; } public int Twice(int n) { return n * 2; } }";
         let report = frontend().parse(source);

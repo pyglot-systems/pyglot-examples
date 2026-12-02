@@ -3,7 +3,8 @@
 
 # Comments and whitespace are trivia, never discarded by the public lexer.
 BLOCK_COMMENT = /\/\*(?:[^*]|\*[^\/])*\*\// -> BLOCK_COMMENT
-LINE_COMMENT = /\/\/[^\r\n]*/ -> LINE_COMMENT
+# C# line comments terminate at CR, LF, NEL, LINE SEPARATOR, or PARAGRAPH SEPARATOR.
+LINE_COMMENT = /\/\/[^\r\n\u0085\u2028\u2029]*/ -> LINE_COMMENT
 WHITESPACE = /[\t\r\n\f\u000B\u0085\u2028\u2029\p{Zs}]+/ -> WHITESPACE
 
 # Interpolations and raw literals are opaque/unsupported by the syntax grammar.
