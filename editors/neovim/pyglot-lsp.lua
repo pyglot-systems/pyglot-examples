@@ -107,16 +107,32 @@ function M.setup(options)
   end
 
   local group = vim.api.nvim_create_augroup("PyglotLspOrdinaryBuffers", { clear = true })
+  local function attach_buffer(buffer)
+    if not vim.api.nvim_buf_is_valid(buffer) or not vim.api.nvim_buf_is_loaded(buffer) then
+      return
+    end
+    local filetype = vim.api.nvim_get_option_value("filetype", { buf = buffer })
+    if not vim.tbl_contains(filetypes, filetype) then
+      return
+    end
+    local client_options = vim.tbl_extend("force", {}, options)
+    client_options.definition_root = root
+    client_options.manifest = options.manifest or manifest_path
+    M.attach(buffer, client_options)
+  end
+
   vim.api.nvim_create_autocmd("FileType", {
     group = group,
     pattern = filetypes,
     callback = function(event)
-      local client_options = vim.tbl_extend("force", {}, options)
-      client_options.definition_root = root
-      client_options.manifest = options.manifest or manifest_path
-      M.attach(event.buf, client_options)
+      attach_buffer(event.buf)
     end,
   })
+  -- FileType may have fired before setup (e.g. a plugin manager loads late).
+  -- M.attach is idempotent for a buffer already served by this definition root.
+  for _, buffer in ipairs(vim.api.nvim_list_bufs()) do
+    attach_buffer(buffer)
+  end
   return true
 end
 
