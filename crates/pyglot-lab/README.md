@@ -21,4 +21,15 @@ The checked-in JSON grammar and lexer are authored descriptions for the generate
 
 Try the cases in `fixtures/`: the nested balanced-parentheses sample is valid; the incomplete sample reaches EOF before a closing group; and the invalid sample contains an unrecognized multibyte scalar. `tests/cli.rs` checks process status and standard streams, including structured-output behavior and the generated JSON differential corpus.
 
+## Reproducible corpus runner
+
+A corpus is a JSON manifest with grammar and lexer paths relative to the manifest, plus ordered cases. Each case names an input file (also relative to the manifest), its expected `accepted` boolean, and optional `failure_kind` and half-open UTF-8 byte `span` for negative expectations. Extra observed tree/structure assertions are intentionally not offered: the public source parse observer reports terminal/reduction events, not a constructed syntax tree.
+
+```sh
+cargo run --locked -p pyglot-lab -- corpus crates/pyglot-lab/fixtures/parentheses-corpus.json
+cargo run --locked -p pyglot-lab -- corpus crates/pyglot-lab/fixtures/parentheses-corpus.json --format json
+```
+
+The command generates parser and scanner plans once per manifest, then evaluates each case independently. Text output gives an aggregate and per-case result; process status is success only if all expectations match. JSON output uses protocol version 1 and includes ordered case outcomes and actual failure kind/span where available. This format is experimental, like the single-input JSON protocol.
+
 The current source frontend keeps lexer descriptions and context-free grammar descriptions separate. This tool does not define a combined `.pyglot` container or infer source meaning from a filename suffix.

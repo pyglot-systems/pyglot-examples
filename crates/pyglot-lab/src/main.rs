@@ -13,7 +13,9 @@ use pyglot::pilot::token::TargetSpan;
 use pyglot::pilot::types::{NoTokenCause, TokenSource};
 use serde_json::{json, Value};
 
-const USAGE: &str = "Usage:\n  pyglot-lab check GRAMMAR.pyglot [--format text|json]\n  pyglot-lab scan LEXER_SOURCE --input FILE|- [--format text|json]\n  pyglot-lab parse GRAMMAR.pyglot --lexer LEXER_SOURCE --input FILE|- [--format text|json]\n\nGrammar and lexer descriptions are read from files. Target input is read from FILE,\nor from stdin only when --input - is explicit. JSON output uses protocol version 1.\n";
+mod corpus;
+
+const USAGE: &str = "Usage:\n  pyglot-lab check GRAMMAR.pyglot [--format text|json]\n  pyglot-lab scan LEXER_SOURCE --input FILE|- [--format text|json]\n  pyglot-lab parse GRAMMAR.pyglot --lexer LEXER_SOURCE --input FILE|- [--format text|json]\n  pyglot-lab corpus CORPUS.json [--format text|json]\n\nGrammar and lexer descriptions are read from files. Target input is read from FILE,\nor from stdin only when --input - is explicit. JSON output uses protocol version 1.\n";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OutputFormat {
@@ -38,6 +40,10 @@ enum Command {
         input: String,
         format: OutputFormat,
     },
+    Corpus {
+        manifest: String,
+        format: OutputFormat,
+    },
 }
 
 impl Command {
@@ -46,14 +52,16 @@ impl Command {
             Self::Check { .. } => "check",
             Self::Scan { .. } => "scan",
             Self::Parse { .. } => "parse",
+            Self::Corpus { .. } => "corpus",
         }
     }
 
     fn format(&self) -> OutputFormat {
         match self {
-            Self::Check { format, .. } | Self::Scan { format, .. } | Self::Parse { format, .. } => {
-                *format
-            }
+            Self::Check { format, .. }
+            | Self::Scan { format, .. }
+            | Self::Parse { format, .. }
+            | Self::Corpus { format, .. } => *format,
         }
     }
 }
@@ -96,7 +104,11 @@ fn parse_arguments(arguments: &[String]) -> Result<Option<Command>, String> {
                 format,
             }))
         }
-        Some("check" | "scan" | "parse") => Err(USAGE.trim_end().to_owned()),
+        Some("corpus") if arguments.len() == 2 => Ok(Some(Command::Corpus {
+            manifest: arguments[1].clone(),
+            format,
+        })),
+        Some("check" | "scan" | "parse" | "corpus") => Err(USAGE.trim_end().to_owned()),
         Some(command) => Err(format!("unknown command {command:?}\n\n{USAGE}")),
         None => Ok(None),
     }
@@ -346,6 +358,7 @@ enum Report {
     Check,
     Scan(Vec<TokenRecord>),
     Parse(Vec<Observation>),
+    Corpus(Value),
 }
 
 impl Report {
@@ -369,6 +382,7 @@ impl Report {
                 "mode": "parse",
                 "events": events.iter().map(observation_json).collect::<Vec<_>>(),
             }),
+            Self::Corpus(value) => value.clone(),
         }
     }
 
@@ -384,6 +398,7 @@ impl Report {
                     )
                 })
                 .collect(),
+            Self::Corpus(value) => corpus::text(value),
             Self::Parse(events) => events
                 .iter()
                 .map(|event| match event {
@@ -425,6 +440,7 @@ fn observation_json(event: &Observation) -> Value {
 
 fn execute(command: &Command) -> Result<Report, ToolError> {
     match command {
+        Command::Corpus { manifest, .. } => corpus::run(manifest).map(Report::Corpus),
         Command::Check { grammar, .. } => {
             let source = read_file(grammar, "grammar")?;
             ParserPlan::build(&source).map_err(build_error)?;
@@ -470,7 +486,12 @@ fn main() -> ExitCode {
                 } else {
                     print!("{}", report.to_text());
                 }
-                ExitCode::SUCCESS
+                if matches!(&report, Report::Corpus(value) if value["failed"].as_u64().unwrap_or(1) > 0)
+                {
+                    ExitCode::FAILURE
+                } else {
+                    ExitCode::SUCCESS
+                }
             }
             Err(error) => {
                 if command.format() == OutputFormat::Json {
