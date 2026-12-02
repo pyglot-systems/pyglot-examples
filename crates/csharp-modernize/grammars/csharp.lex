@@ -13,9 +13,17 @@ WHITESPACE = /[\t\r\n\f\u000B\u0085\u2028\u2029\p{Zs}]+/ -> WHITESPACE
 RAW_STRING_UNSUPPORTED = /\$*"{3,}/ -> RAW_STRING_UNSUPPORTED
 INTERPOLATED_STRING = /(?:\$@|@\$|\$)"(?:\\.|""|[^"\\])*"/ -> INTERPOLATED_STRING
 # Ordinary C# literals accept only simple, Unicode, and hexadecimal escape forms.
+# Regular string/character literals cannot contain C# line terminators (CR, LF,
+# NEL, LINE SEPARATOR, PARAGRAPH SEPARATOR).
 VERBATIM_STRING = /@"(?:""|[^"])*"/ -> STRING_LITERAL
-STRING_LITERAL = /"(?:\\(?:['"\\0abfnrtv]|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|x[0-9A-Fa-f]{1,4})|[^"\\\r\n])*"/ -> STRING_LITERAL
-CHARACTER_LITERAL = /'(?:\\(?:['"\\0abfnrtv]|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|x[0-9A-Fa-f]{1,4})|[^'\\\r\n])'/ -> CHARACTER_LITERAL
+STRING_LITERAL = /"(?:\\(?:['"\\0abfnrtv]|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|x[0-9A-Fa-f]{1,4})|[^"\\\r\n\u0085\u2028\u2029])*"/ -> STRING_LITERAL
+# A C# character literal holds exactly one UTF-16 code unit: the simple
+# character branch is restricted to the BMP (supplementary scalars are two
+# UTF-16 code units), and the \U escape must decode to a non-surrogate BMP
+# code point. The \u branch stays any four hex digits (one UTF-16 code unit);
+# lone-surrogate \u escapes remain a known subset laxity, not a C# validity
+# claim.
+CHARACTER_LITERAL = /'(?:\\(?:['"\\0abfnrtv]|u[0-9A-Fa-f]{4}|U0{4}(?:[0-9A-C][0-9A-Fa-f]{3}|D[0-7][0-9A-Fa-f]{2}|[E-F][0-9A-Fa-f]{3})|x[0-9A-Fa-f]{1,4})|[^'\\\r\n\u0085\u2028\u2029\u{10000}-\u{10FFFF}])'/ -> CHARACTER_LITERAL
 
 # Decimal/hex/binary integers and real literals with C#-shaped separators/suffixes.
 NUMBER = /(?:0[xX][0-9A-Fa-f](?:_?[0-9A-Fa-f])*(?:[uU](?:[lL])?|[lL][uU]?)?|0[bB][01](?:_?[01])*(?:[uU](?:[lL])?|[lL][uU]?)?|[0-9](?:_?[0-9])*(?:[uU](?:[lL])?|[lL][uU]?)?|[0-9](?:_?[0-9])*\.(?:[0-9](?:_?[0-9])*)?(?:[eE][+-]?[0-9](?:_?[0-9])*)?(?:[fFdDmM])?|\.[0-9](?:_?[0-9])*(?:[eE][+-]?[0-9](?:_?[0-9])*)?(?:[fFdDmM])?|[0-9](?:_?[0-9])*(?:[eE][+-]?[0-9](?:_?[0-9])*)[fFdDmM]?|[0-9](?:_?[0-9])*[fFdDmM])/ -> NUMBER
