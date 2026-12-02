@@ -52,6 +52,33 @@ jobs:
           --package convergence
           --core-path ../pyglot/core
           --action test
+      - name: Test pyglot-lab against current core
+        working-directory: pyglot-examples
+        run: >-
+          python3 scripts/validate_local_core.py
+          --source-root .
+          --manifest-path crates/pyglot-lab/Cargo.toml
+          --package pyglot-lab
+          --core-path ../pyglot/core
+          --action test
+      - name: Test pyglot-visualizer against current core
+        working-directory: pyglot-examples
+        run: >-
+          python3 scripts/validate_local_core.py
+          --source-root .
+          --manifest-path crates/pyglot-visualizer/Cargo.toml
+          --package pyglot-visualizer
+          --core-path ../pyglot/core
+          --action test
+      - name: Test token-source against current core
+        working-directory: pyglot-examples
+        run: >-
+          python3 scripts/validate_local_core.py
+          --source-root .
+          --manifest-path crates/token-source/Cargo.toml
+          --package token-source
+          --core-path ../pyglot/core
+          --action test
       - name: Test standalone Kaleidoscope against current core
         working-directory: pyglot-examples
         run: >-

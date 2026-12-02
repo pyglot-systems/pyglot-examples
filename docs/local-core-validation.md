@@ -6,7 +6,9 @@ move a consumer baseline only at a meaningful integration, correctness, or
 capability milestone after review. Compatibility with the current public core is
 checked independently by `.github/workflows/core-compat.yml` on push, pull
 request, and a weekly schedule; that lane follows the public `draft` ref without
-editing this repository's manifests or lockfiles.
+editing this repository's manifests or lockfiles. It validates every existing
+direct core consumer: workspace packages calculator, convergence, pyglot-lab,
+pyglot-visualizer, and token-source, plus standalone Kaleidoscope.
 
 ## Run a local validation
 
