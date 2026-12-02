@@ -16,6 +16,28 @@ cargo run --locked -p pyglot-lab -- parse \
 
 The checker prints `ELR(1) parser generation: ready`; the parse command prints terminal/reduction observations and ends with `accepted`. Replace the input path with `-` and pipe text to read target input from stdin. Invalid input exits nonzero and writes its diagnostic to stderr.
 
+## Structural search across languages
+
+`pyglot-lab search` compiles the supplied grammar and lexer, validates one structural query against that grammar's schema, then reuses the prepared query for every input. It searches parser-produced component/terminal structure, not source text with regular expressions. For the checked-in JSON grammar, find object members and capture their keys and values:
+
+```sh
+cargo run --locked -p pyglot-lab -- search \
+  --grammar crates/pyglot-lab/grammars/json.pyglot \
+  --lexer crates/pyglot-lab/grammars/json.lex \
+  --query '(component:Member (terminal:STRING) @key (component:Value) @value)' \
+  --input crates/pyglot-lab/fixtures/editor-example.json
+```
+
+The text output begins with grouped source spans and ordered captures:
+
+```text
+crates/pyglot-lab/fixtures/editor-example.json:4..20 Member
+  @key bytes 4..10 = "name"
+  @value bytes 12..20 = "Pyglot"
+```
+
+Repeat `--input` to add files or pass a directory for recursive, deterministic path-order expansion. Use a comment-capable `--query-file` for maintained queries and `--captures-only` to emit capture source text for piping. `--format json` keeps the protocol-1 schema. Search exits 0 when matches exist, 1 when no matches exist, and 2 for grammar/query/input errors. Query children constrain an ordered subsequence of immediate children; they do not mean arbitrary descendants. See the [eight-stage structural-search tutorial](docs/tutorial/structural-search.md) for capture, span, C# 1.x, Lua, query-file, multi-input, and Rust API examples.
+
 ## Integrate into your toolchain
 
 The package [calculator](crates/calculator/README.md) is a small external consumer using `lexer_source::parse`, `GlobalScannerPlan`, `ParserPlan`, and `parse_observed` to evaluate expressions and report byte-span errors. Start with:
