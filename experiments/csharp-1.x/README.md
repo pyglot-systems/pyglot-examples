@@ -99,11 +99,11 @@ Syntax-vs-binding probes (all with `CSharp1`):
 | `../fixtures/line-terminator-{nel,ls,ps}.cs` | Empty | Compiler-only CS0246 for the `Missing…` sentinel (plus CS0169 warnings) | Accepts; the diagnostics prove CSharp1-mode Roslyn parsed the text after each separator/comment. This is observed Roslyn 2.3.0 behavior, not a claim that the first-edition ECMA text was independently audited for these characters. |
 | `../fixtures/valid-foreach.cs`, `../fixtures/valid-enum-trailing-comma.cs` | Empty | No errors | CSharp1 mode accepts these syntax probes; this does not establish 1.2 foreach lowering or full conformance. |
 
-The oracle output lists `CSharp1`, `CSharp2`, etc. but no `CSharp1_2`; **it cannot independently distinguish C# 1.0 from 1.2**. The C#1.2 foreach differences are lowering/runtime behavior and this harness does not emit or execute code. The outer build host here was .NET SDK `10.0.108`; the harness output confirms the loaded parser assembly is `2.3.0.0`. The SDK compiler used to build the harness is not the Roslyn assembly used by `CSharpSyntaxTree`/`CSharpCompilation`. This is a package-pinned test oracle, not the historical compiler or an ECMA conformance suite.
+The oracle output lists `CSharp1`, `CSharp2`, etc. but no `CSharp1_2`; **it cannot independently distinguish C# 1.0 from 1.2**. The C#1.2 foreach differences are lowering/runtime behavior and this harness does not emit or execute code. The output confirms the loaded parser assembly is `2.3.0.0`, matching the pinned Roslyn package. The SDK compiler used to build the harness is not the Roslyn assembly used at runtime by `CSharpSyntaxTree`/`CSharpCompilation`; the loaded assembly is `2.3.0.0` because of the package pin, independent of the SDK version. This is a package-pinned test oracle, not the historical compiler or an ECMA conformance suite.
 
 ### Isolated restore note
 
-An initial restore using the machine-global NuGet paths failed with ordinary `Read-only file system` errors while writing `/home/vbm/.local/share/NuGet/http-cache/...dat-new` and `/home/vbm/.nuget/packages/microsoft.netcore.app.host.linux-x64/9.0.16`. The tool did **not** report a DSH sandbox-policy denial, and no wider permission was requested. Restore then succeeded with `DOTNET_CLI_HOME`, `NUGET_PACKAGES`, and `NUGET_HTTP_CACHE_PATH` inside this experiment; `<UseAppHost>false</UseAppHost>` avoids apphost-package restore. These local cache/build directories are ignored by [`oracle/.gitignore`](oracle/.gitignore) and are not deliverables.
+On a machine whose global NuGet cache directories are read-only, a plain `dotnet restore` fails with ordinary `Read-only file system` errors while writing them. Pin the caches to this experiment with `DOTNET_CLI_HOME`, `NUGET_PACKAGES`, and `NUGET_HTTP_CACHE_PATH` (exported below); `<UseAppHost>false</UseAppHost>` avoids apphost-package restore. The optional oracle keeps those NuGet caches and build outputs under its local `oracle/` directory, which [`oracle/.gitignore`](oracle/.gitignore) excludes from version control; these local cache/build directories are not deliverables. A fresh cache requires NuGet package access. The commands below use the locked package graph and local paths; no repo-wide NuGet configuration or root dependency changes are needed.
 
 Run the optional harness from `experiments/csharp-1.x/oracle`:
 
@@ -122,4 +122,4 @@ dotnet run --no-restore -- ../fixtures/expression-bodied-property.cs CSharp6
 dotnet run --no-restore -- ../fixtures/return-without-expression.cs CSharp1
 ```
 
-A fresh local cache requires NuGet network access. The oracle can be skipped entirely when only running the Pyglot grammar/corpus experiment.
+The oracle can be skipped entirely when only running the Pyglot grammar/corpus experiment.
