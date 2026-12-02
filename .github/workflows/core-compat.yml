@@ -1,0 +1,63 @@
+name: Current Pyglot core compatibility
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 6 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  compatibility:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out examples
+        uses: actions/checkout@v4
+        with:
+          path: pyglot-examples
+          persist-credentials: false
+      - name: Check out current public core draft
+        uses: actions/checkout@v4
+        with:
+          repository: pyglot-systems/pyglot
+          ref: draft
+          path: pyglot
+          persist-credentials: false
+      - name: Install Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install the examples' Cargo toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: nightly-2026-08-04
+      - name: Test workspace calculator against current core
+        working-directory: pyglot-examples
+        run: >-
+          python3 scripts/validate_local_core.py
+          --source-root .
+          --manifest-path crates/calculator/Cargo.toml
+          --package calculator
+          --core-path ../pyglot/core
+          --action test
+      - name: Test workspace convergence consumer against current core
+        working-directory: pyglot-examples
+        run: >-
+          python3 scripts/validate_local_core.py
+          --source-root .
+          --manifest-path crates/convergence/Cargo.toml
+          --package convergence
+          --core-path ../pyglot/core
+          --action test
+      - name: Test standalone Kaleidoscope against current core
+        working-directory: pyglot-examples
+        run: >-
+          python3 scripts/validate_local_core.py
+          --source-root crates/kaleidoscope
+          --manifest-path Cargo.toml
+          --package kaleidoscope
+          --core-path ../pyglot/core
+          --action test
