@@ -31,8 +31,11 @@ trivia internally but the lexical report retains it.
 - Stable typed diagnostic codes/kinds and separate coverage issues are for
   program behavior. Message text is presentation only. A subset mismatch says
   only that this grammar did not accept the input; it does not claim that C# is
-  invalid. Recognized interpolation and preprocessor marker tokens carry known
-  unsupported coverage information.
+  invalid. `SubsetMismatch` accompanies ordinary unexpected-token/early-EOF
+  grammar rejection only; parser internal/conflict/lexical-source failures and
+  projection invariants do not claim a source-coverage mismatch. Recognized
+  interpolation, preprocessor markers, unsupported reserved words, and
+  Unicode-escaped identifier forms carry known unsupported coverage information.
 
 The root is a Pyglot-observed component/reduction projection, not a lossless CST,
 complete C# AST, EBNF occurrence tree, or type system. Nodes retain source-order
@@ -44,8 +47,9 @@ indistinguishable. No span is fabricated when no token extent was observed.
 Level-3 operations are deliberately C#-specific structural traversals:
 `component_captures`, syntax-only `outline_symbols`, `folding_ranges`, and
 `navigate_syntax`. The `target_typed_new` candidate is found only under parsed
-local declarations. It exposes stable rule/code names, distinct finding/edit
-spans, named source captures, replacement bytes, `SyntacticPatternOnly`
+local declarations. It exposes stable rule/code names, separately named
+finding/edit spans (currently the same extent for this rule), named source
+captures, replacement bytes, `SyntacticPatternOnly`
 evidence, and a non-contract rationale. Identical simple type spellings do not
 prove symbol/type identity, language-version compatibility, or safety. No
 semantic resolution or automatic file write is implied.
@@ -72,23 +76,45 @@ Important exclusions include generic/nullable/array/pointer types, alias and
 expressions, switch/for/foreach/try statements, and many C# operators and
 expressions. Interpolated strings are lexed as opaque unsupported tokens and raw
 strings stop scanning at their opener; preprocessor directives are not parsed.
-Contextual-keyword spellings are emitted as distinct terminals and are accepted
-only where this subset has a grammar production for them; the subset does not
-currently admit every such spelling in identifier positions. A source may be
-valid C# yet be outside this grammar. Roslyn may be an independent test oracle,
+All C# reserved keywords have explicit lexical recognition, including
+`UNSUPPORTED_RESERVED_KEYWORD` for reserved spellings with no grammar production.
+Those tokens carry `KnownUnsupportedSyntax` coverage and cannot be reclassified as
+identifiers; strict parsing rejects them without claiming that valid unsupported
+constructs are invalid C#. Contextual keywords are treated separately: only the
+subset's selected contextual spellings (`async`, `partial`, `record`, `get`,
+`set`, `init`) have distinct tokens, and the current `IdentifierName` productions
+do not accept all of those in identifier positions. Other contextual spellings
+remain identifiers rather than being blanket-reserved. Literal Unicode identifiers
+and `@`-escaped names (including `@goto`) are supported; Unicode-escaped
+identifier sequences are deliberately emitted as `UNSUPPORTED_IDENTIFIER_ESCAPE`
+until decoded start/part categories are checked. This rejects even a valid escape
+such as `\u0061` as out of subset, not as invalid C#; it also prevents an invalid
+start escape such as `\u0031` from becoming an identifier. Ordinary string and
+character tokens accept only C# simple/hex/Unicode escape forms; an unknown escape
+stops lexing. Integer versus real numeric suffix forms are kept separate so
+repeated or mismatched suffixes cannot be accepted as one literal. A source may
+be valid C# yet be outside this grammar. Roslyn may be an independent test oracle,
 but it does not produce runtime nodes or semantic claims.
 
 ## Tutorials: executable levels 1–3
 
 All chapters use the same evolving C# source at
 [`fixtures/sample.cs`](fixtures/sample.cs), the same scanner/grammar, and focused
-executable tests. From the workspace root:
+executable tests. The exact focused probes live beside the reusable JSON
+[capability corpus](fixtures/capabilities/corpus.json), whose fixture paths are
+relative to that manifest. Each record separates C# syntax validity,
+compiler/semantic status, frontend parse status, and frontend semantic-analysis
+status; future LSP or Visualizer adapters can consume this same source-backed
+matrix. From the workspace root:
 
 ### Level 1 — generated scanner and source spans
 
 ```sh
 cargo run --locked -p csharp-modernize -- lex crates/csharp-modernize/fixtures/sample.cs
+cargo run --locked -p csharp-modernize -- lex crates/csharp-modernize/fixtures/capabilities/var-local.cs
+cargo run --locked -p csharp-modernize -- lex crates/csharp-modernize/fixtures/capabilities/goto-invocation-invalid.cs
 cargo test --locked -p csharp-modernize scanner_emits_source_slices_and_trivia_with_utf8_byte_spans
+cargo test --locked -p csharp-modernize --test capabilities
 ```
 
 The command prints terminal, token class, exact source slice, and UTF-8 byte
@@ -103,12 +129,19 @@ boundary, not a guessed ordinary string.
 cargo run --locked -p csharp-modernize -- parse crates/csharp-modernize/fixtures/sample.cs
 cargo test --locked -p csharp-modernize parser_accepts_complete_source_and_exposes_a_component_root
 cargo test --locked -p csharp-modernize malformed_subset_parse_has_no_partial_tree_but_keeps_tokens
+cargo test --locked -p csharp-modernize --test capabilities
 ```
 
 The parse command reports `AcceptedSubset`, `NotAccepted`, or `NotAttempted`,
 plus a component tree only on full acceptance. The parser never silently skips
 an unrecognized token or publishes a tree from a failed parse. Rejection means
-“outside this executable subset,” not “invalid C#.”
+“outside this executable subset,” not “invalid C#.” The capability corpus
+keeps the invalid `goto(1)` probe separate from valid-but-unimplemented
+`goto label;`, syntax-valid but compilation-invalid `return;`, and the incomplete
+class probe. `return;` is accepted by the syntax frontend while its semantic
+analysis remains `not_performed`; the corpus separately records the historical
+CSharp1 Roslyn 2.3.0 result (no syntax-tree diagnostics, compilation error
+CS0126). An incomplete class is rejected with no root.
 
 ### Level 3 — structural queries and reviewable candidates
 
@@ -119,9 +152,13 @@ cargo test --locked -p csharp-modernize modernization_candidate_has_named_captur
 ```
 
 `inspect` prints syntax-only outline entries, fold spans, and target-typed-new
-findings/captures. The Rust API additionally supports component captures and
-smallest-containing-component navigation by byte offset. Definition/reference
-navigation waits for optional semantic identity. Candidate edits preserve every
+findings/captures. The evolving sample exercises additive/multiplicative
+precedence, an auto-property, and a `var` local. Expression-bodied properties and
+generic types are recorded as C#-valid current gaps, not permanent grammar
+restrictions; update their expected frontend outcomes as coverage advances. The
+Rust API additionally supports component captures and smallest-containing-component
+navigation by byte offset. Definition/reference navigation waits for optional
+semantic identity. Candidate edits preserve every
 byte outside their explicit finding/edit spans; comments inside a candidate
 range, mismatched type spellings, `var`, non-empty arguments, and object
 initializers are not rewritten.

@@ -12,20 +12,22 @@ WHITESPACE = /[\t\r\n\f\u000B\u0085\u2028\u2029\p{Zs}]+/ -> WHITESPACE
 # be mistaken for C# tokens; matching its delimiter count requires stateful lexing.
 RAW_STRING_UNSUPPORTED = /\$*"{3,}/ -> RAW_STRING_UNSUPPORTED
 INTERPOLATED_STRING = /(?:\$@|@\$|\$)"(?:\\.|""|[^"\\])*"/ -> INTERPOLATED_STRING
+# Ordinary C# literals accept only simple, Unicode, and hexadecimal escape forms.
 VERBATIM_STRING = /@"(?:""|[^"])*"/ -> STRING_LITERAL
-STRING_LITERAL = /"(?:\\.|[^"\\\r\n])*"/ -> STRING_LITERAL
-CHARACTER_LITERAL = /'(?:\\.|[^'\\\r\n])'/ -> CHARACTER_LITERAL
+STRING_LITERAL = /"(?:\\(?:['"\\0abfnrtv]|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|x[0-9A-Fa-f]{1,4})|[^"\\\r\n])*"/ -> STRING_LITERAL
+CHARACTER_LITERAL = /'(?:\\(?:['"\\0abfnrtv]|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|x[0-9A-Fa-f]{1,4})|[^'\\\r\n])'/ -> CHARACTER_LITERAL
 
-# Decimal, hexadecimal, and binary numeric literals with common separators/suffixes.
-NUMBER = /(?:0[xX][0-9A-Fa-f](?:_?[0-9A-Fa-f])*(?:[uU](?:[lL])?|[lL][uU]?)?|0[bB][01](?:_?[01])*(?:[uU](?:[lL])?|[lL][uU]?)?|[0-9](?:_?[0-9])*(?:\.(?:[0-9](?:_?[0-9])*)?)?(?:[eE][+-]?[0-9](?:_?[0-9])*)?(?:[fFdDmMuUlL]+)?)/ -> NUMBER
+# Decimal/hex/binary integers and real literals with C#-shaped separators/suffixes.
+NUMBER = /(?:0[xX][0-9A-Fa-f](?:_?[0-9A-Fa-f])*(?:[uU](?:[lL])?|[lL][uU]?)?|0[bB][01](?:_?[01])*(?:[uU](?:[lL])?|[lL][uU]?)?|[0-9](?:_?[0-9])*(?:[uU](?:[lL])?|[lL][uU]?)?|[0-9](?:_?[0-9])*\.(?:[0-9](?:_?[0-9])*)?(?:[eE][+-]?[0-9](?:_?[0-9])*)?(?:[fFdDmM])?|\.[0-9](?:_?[0-9])*(?:[eE][+-]?[0-9](?:_?[0-9])*)?(?:[fFdDmM])?|[0-9](?:_?[0-9])*(?:[eE][+-]?[0-9](?:_?[0-9])*)[fFdDmM]?|[0-9](?:_?[0-9])*[fFdDmM])/ -> NUMBER
 
-# C# identifier-start/part categories and Unicode escapes. @-escaped spellings
-# remain one IDENTIFIER token; selected contextual spellings use explicit terminals.
-IDENTIFIER = /@?(?:[_\p{L}\p{Nl}]|\\u[0-9A-Fa-f]{4}|\\U[0-9A-Fa-f]{8})(?:[_\p{L}\p{Nl}\p{Mn}\p{Mc}\p{Nd}\p{Pc}\p{Cf}]|\\u[0-9A-Fa-f]{4}|\\U[0-9A-Fa-f]{8})*/ -> IDENTIFIER
+# C# identifier-start/part categories for literal Unicode source characters.
+# @-escaped spellings remain one IDENTIFIER token. Unicode escape identifiers are
+# recognized conservatively as unsupported until decoded codepoint categories can be checked.
+IDENTIFIER = /@?[_\p{L}\p{Nl}][_\p{L}\p{Nl}\p{Mn}\p{Mc}\p{Nd}\p{Pc}\p{Cf}]*/ -> IDENTIFIER
+UNSUPPORTED_IDENTIFIER_ESCAPE = /@?(?:\\u[0-9A-Fa-f]{4}|\\U[0-9A-Fa-f]{8})/ -> UNSUPPORTED_IDENTIFIER_ESCAPE
 
-# Reserved and contextual spellings used by this grammar subset have distinct
-# terminals. Current IdentifierName productions intentionally accept IDENTIFIER
-# only, so these contextual spellings are reserved in identifier positions here.
+# Reserved keywords used by the grammar have dedicated terminals; the remaining
+# C# reserved spellings share one unsupported terminal. Contextual words stay separate.
 USING = "using" -> USING
 NAMESPACE = "namespace" -> NAMESPACE
 CLASS = "class" -> CLASS
@@ -72,6 +74,9 @@ USHORT = "ushort" -> USHORT
 GET = "get" -> GET
 SET = "set" -> SET
 INIT = "init" -> INIT
+
+# Reserved words not modeled by the grammar remain opaque significant tokens.
+UNSUPPORTED_RESERVED_KEYWORD = /(?:as|base|break|case|catch|checked|continue|default|delegate|do|enum|event|explicit|extern|finally|fixed|for|foreach|goto|implicit|in|is|lock|operator|out|params|ref|sizeof|stackalloc|switch|this|throw|try|typeof|unchecked|unsafe|volatile)/ -> UNSUPPORTED_RESERVED_KEYWORD
 
 # Operators and punctuation. Maximal munch selects the longest spelling.
 ARROW = "=>" -> ARROW
@@ -160,6 +165,8 @@ USHORT > IDENTIFIER
 GET > IDENTIFIER
 SET > IDENTIFIER
 INIT > IDENTIFIER
+UNSUPPORTED_IDENTIFIER_ESCAPE > IDENTIFIER
+UNSUPPORTED_RESERVED_KEYWORD > IDENTIFIER
 
 # Opaque/unsupported strings must not be reinterpreted as ordinary literals.
 RAW_STRING_UNSUPPORTED > INTERPOLATED_STRING

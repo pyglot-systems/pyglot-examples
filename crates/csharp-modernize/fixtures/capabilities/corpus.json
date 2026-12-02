@@ -1,0 +1,98 @@
+{
+  "schema_version": 1,
+  "description": "Shared C# syntax/compiler/frontend capability corpus. Fixture paths are relative to this manifest; frontend semantic analysis is deliberately separate from syntax parsing.",
+  "csharp_syntax_baseline": "C# 12.0",
+  "cases": [
+    {
+      "id": "add-precedence",
+      "fixture": "add-precedence.cs",
+      "csharp_syntax": "valid",
+      "compiler": { "status": "not_run", "diagnostics": null },
+      "frontend": { "parse_status": "AcceptedSubset", "semantic_analysis": "not_performed" }
+    },
+    {
+      "id": "auto-property",
+      "fixture": "auto-property.cs",
+      "csharp_syntax": "valid",
+      "compiler": { "status": "not_run", "diagnostics": null },
+      "frontend": { "parse_status": "AcceptedSubset", "semantic_analysis": "not_performed" }
+    },
+    {
+      "id": "var-local",
+      "fixture": "var-local.cs",
+      "csharp_syntax": "valid",
+      "compiler": { "status": "not_run", "diagnostics": null },
+      "frontend": { "parse_status": "AcceptedSubset", "semantic_analysis": "not_performed" }
+    },
+    {
+      "id": "expression-bodied-property",
+      "fixture": "expression-bodied-property.cs",
+      "csharp_syntax": "valid",
+      "compiler": { "status": "not_run", "diagnostics": null },
+      "frontend": { "parse_status": "NotAccepted", "semantic_analysis": "not_performed" },
+      "note": "Valid C# current grammar gap; update this expected frontend result when coverage advances."
+    },
+    {
+      "id": "generic-type",
+      "fixture": "generic-type.cs",
+      "csharp_syntax": "valid",
+      "compiler": { "status": "not_run", "diagnostics": null },
+      "frontend": { "parse_status": "NotAccepted", "semantic_analysis": "not_performed" },
+      "note": "Valid C# current grammar gap; update this expected frontend result when coverage advances."
+    },
+    {
+      "id": "goto-invocation-invalid",
+      "fixture": "goto-invocation-invalid.cs",
+      "csharp_syntax": "invalid",
+      "compiler": { "status": "not_run", "diagnostics": null },
+      "frontend": { "parse_status": "NotAccepted", "semantic_analysis": "not_performed" }
+    },
+    {
+      "id": "goto-label-valid-unsupported",
+      "fixture": "goto-label-unsupported.cs",
+      "csharp_syntax": "valid",
+      "compiler": { "status": "not_run", "diagnostics": null },
+      "frontend": { "parse_status": "NotAccepted", "semantic_analysis": "not_performed" },
+      "note": "Valid goto-label syntax and target; parser intentionally has no goto production."
+    },
+    {
+      "id": "return-without-expression",
+      "fixture": "return-without-expression.cs",
+      "inline_example": "class C { int M() { return; } }",
+      "csharp_syntax": "valid",
+      "compiler": {
+        "status": "invalid",
+        "diagnostics": [
+          {
+            "id": "CS0126",
+            "severity": "error",
+            "message": "An object of a type convertible to 'int' is required",
+            "span": { "source": "fixture", "coordinate": "UTF-16", "start": 36, "end": 42 }
+          }
+        ],
+        "oracle": {
+          "product": "Microsoft.CodeAnalysis.CSharp",
+          "package_version": "2.3.0",
+          "assembly_version": "2.3.0.0",
+          "language_version": "CSharp1",
+          "syntax_tree_diagnostics": [],
+          "hasSyntaxErrors": false,
+          "hasLanguageVersionErrors": false,
+          "hasOtherCompilerErrors": true,
+          "command": "dotnet run --no-restore -- ../fixtures/return-without-expression.cs CSharp1",
+          "working_directory": "experiments/csharp-1.x/oracle",
+          "oracle_fixture": "experiments/csharp-1.x/fixtures/return-without-expression.cs"
+        }
+      },
+      "frontend": { "parse_status": "AcceptedSubset", "semantic_analysis": "not_performed" },
+      "note": "Historical CSharp1 oracle confirms syntax-valid but compilation-invalid; UTF-16 diagnostic offsets are not frontend byte spans."
+    },
+    {
+      "id": "incomplete-class",
+      "fixture": "incomplete-class.cs",
+      "csharp_syntax": "incomplete",
+      "compiler": { "status": "not_run", "diagnostics": null },
+      "frontend": { "parse_status": "NotAccepted", "semantic_analysis": "not_performed" }
+    }
+  ]
+}
