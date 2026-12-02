@@ -5,6 +5,10 @@
   "publisher": "pyglot-systems",
   "version": "0.1.0",
   "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/pyglot-systems/pyglot-examples"
+  },
   "engines": {
     "vscode": "^1.82.0"
   },

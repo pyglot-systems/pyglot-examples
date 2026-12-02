@@ -66,6 +66,16 @@ PYGLOT_LSP_BIN=target/debug/pyglot-lsp npm run smoke
 
 The smoke uses an intentionally invalid JSON document to demonstrate push diagnostics; it does not modify repository fixtures.
 
+## Build a VSIX
+
+After `npm install`, package the extension locally with:
+
+```sh
+npm exec --yes --package=@vscode/vsce@4.1.1 -- vsce package
+```
+
+The `vscode:prepublish` hook compiles the client. `.vscodeignore` keeps the production `vscode-languageclient` dependency closure and excludes development-only packages; update that allowlist if the runtime dependency tree changes. This creates a local VSIX only and does not publish it.
+
 ## Shared server with Neovim
 
 Both editor integrations consume the same Rust process, `crates/pyglot-lab/src/bin/lsp.rs`, and `crates/pyglot-lab/languages.json`. They therefore share parser generation, analysis, diagnostic mapping, semantic-token roles, and the LSP's advertised standard providers. No VS Code or Neovim language parser is duplicated. See the [Neovim setup and native/LSP boundaries](../neovim/README.md) for its built-in LSP and optional native backends.
