@@ -1,0 +1,46 @@
+name: Typst figure checks
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  figures:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install exact Typst version
+        uses: typst-community/setup-typst@v4
+        with:
+          typst-version: "0.15.1"
+
+      - name: Cache pinned Typst packages
+        uses: actions/cache@v4
+        with:
+          path: target/typst-package-cache
+          key: typst-packages-${{ runner.os }}-0.15.1-${{ hashFiles('design/**/*.typ', 'crates/kaleidoscope/tutorial/figures/*.typ') }}
+          restore-keys: |
+            typst-packages-${{ runner.os }}-0.15.1-
+
+      - name: Install the examples' Cargo toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: nightly-2026-08-04
+
+      - name: Build figures and verify observed parser evidence
+        run: sh scripts/check-typst-figures.sh
+
+      - name: Upload short-lived figure review artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: typst-figures-${{ github.sha }}
+          path: target/typst/
+          if-no-files-found: error
+          retention-days: 7

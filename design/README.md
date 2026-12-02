@@ -4,14 +4,17 @@ The native interactive consumer is [pyglot-visualizer](../crates/pyglot-visualiz
 
 ## Build the figures
 
-Requires Typst **0.15.1** (the installed/verified compiler) and network access on the first render for the exact pinned Typst Universe packages. Compilation uses a workspace-local ignored package cache:
+Requires Typst **0.15.1**. The source imports pin Fletcher **0.6.0** and CeTZ **0.5.3**. A cold package cache needs network access to fetch those exact Typst Universe packages; after they are cached, the same build can run without network access. The cache and all render outputs are workspace-local under ignored `target/`.
+
+From the repository root:
 
 ```sh
-./design/render.sh
-./design/check-generated.sh
+scripts/check-typst-figures.sh
 ```
 
-The scripts render SVG from the tracked `.typ` sources and compare the captured JSON against a real `pyglot-lab` run. Re-render after changing grammar, lexer, fixture input, package/compiler versions, or event output. Generated SVG previews are tracked beside their sources so consumers can open them without compiling Typst.
+`design/render.sh` remains a compatibility entry point for rendering only. The build compiles each standalone design source to SVG and PDF, plus the Kaleidoscope tutorial source to a target-only PNG and SVG; it never writes over the tracked PNG preview. `design/check-generated.sh` replays the nested-parentheses input through `pyglot-lab` and compares its actual JSON output with the captured evidence. Re-run the check after changing a grammar, lexer, fixture input, source figure, event output, or pinned compiler/package version.
+
+The scripts require the exact Typst version and pin package versions in the source imports. They set a stable creation timestamp for generated metadata; font discovery still depends on the host, so outputs are not promised to be byte-identical across different font installations. GitHub Actions uses the same Typst version and publishes only a seven-day review artifact; it does not deploy or host the figures.
 
 ## Source files and claims
 
