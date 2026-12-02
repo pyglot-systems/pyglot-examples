@@ -26,6 +26,50 @@ cargo run --locked -p calculator -- "2 + 3 * 4"
 
 Expected output is `14`. For a progressive integration path, start with [a handwritten token source](crates/token-source/README.md), inspect generated tokens independently with `pyglot-lab scan`, then use the calculator for generated scanner + parser + semantic evaluation. For grammar-only conflict diagnostics, see [convergence](crates/convergence/README.md). The core repository also provides a JSON text-to-value example in its [JSON module](https://github.com/pyglot-systems/pyglot/blob/main/core/src/json.rs) and [stdin example](https://github.com/pyglot-systems/pyglot/blob/main/core/examples/json-parse.rs).
 
+## C# subset toolchain
+
+A vertically integrated C# toolchain consumes one shared source frontend
+([`csharp-modernize`](crates/csharp-modernize/README.md)), so the CLI, LSP,
+workbench, and Roslyn bridge all report the same lexical/parse status
+(`AcceptedSubset`, `NotAccepted`, `NotAttempted`) and share one [capability
+corpus](crates/csharp-modernize/fixtures/capabilities/corpus.json) (23 cases:
+4 accepted, 7 not accepted, 12 not attempted).
+
+The C# coverage is a bounded, authored subset, not a C# implementation: a
+lookahead-free Unicode-mode scanner, a documented class/property/local/method/
+return subset, honest coverage for unsupported constructs, and no semantic
+analysis. Modernization candidates are syntax-pattern evidence: matching a type
+spelling never establishes semantic type identity.
+
+```sh
+# Analysis CLI: lex / parse / inspect, plus the historic rewrite mode
+cargo run --locked -p csharp-modernize -- parse crates/csharp-modernize/fixtures/sample.cs
+cargo run --locked -p csharp-modernize -- rewrite crates/csharp-modernize/fixtures/sample.cs
+
+# The shared capability corpus
+cargo test --locked -p csharp-modernize
+
+# LSP: C# is an ordinary-buffer language; the manifest's csharp.language_version
+# gates the modernization code actions
+cargo build --locked -p pyglot-lab --features lsp --bin pyglot-lsp
+
+# Native workbench with a C# mode (read-only modernization preview)
+cargo run --locked -p pyglot-visualizer
+```
+
+| Component | Demonstrates |
+| --- | --- |
+| [csharp-modernize](crates/csharp-modernize/README.md) | Shared frontend: lex/parse status, coverage issues, target-typed `new` candidates, Roslyn projection |
+| [Neovim C#](editors/neovim/README.md) | C# in ordinary buffers: lexical highlighting, symbols/folds for accepted sources only, versioned code actions, `pyglot/csharpStatus` |
+| [Visual workbench](crates/pyglot-visualizer/README.md) | C# mode: token/capture/outline views with a read-only modernization preview |
+| [Roslyn bridge](experiments/csharp-roslyn/README.md) | Fail-closed compile/emit/execute of a projected accepted tree via pinned Roslyn 4.8.0 |
+| [C# 1.x oracle](experiments/csharp-1.x/README.md) | Package-pinned historical Roslyn (2.3.0, `CSharp1`) fixture probes |
+| [C# workbench tutorial](crates/csharp-modernize/tutorial/visualizer.md) | Progressive workbench walkthrough |
+
+For the editor setup (`LangVersion` gating, status command) see the
+[Neovim C# section](editors/neovim/README.md); for the Roslyn self-test and
+end-to-end commands see the [bridge README](experiments/csharp-roslyn/README.md).
+
 ## Build a language
 
 Start by changing the [parentheses grammar](crates/pyglot-lab/grammars/parentheses.pyglot) and its [scanner rules](crates/pyglot-lab/grammars/parentheses.lex), then check and run the result with `pyglot-lab`. This recursive grammar recognizes nested groups while keeping scanner declarations independent. The authored grammar and lexer texts currently use distinct source frontends; their `.pyglot`/`.lex` suffixes are not a self-identifying combined language format.
