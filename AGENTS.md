@@ -6,6 +6,10 @@ This repository contains standalone, public-facing examples that consume Pyglot 
 
 Prefer Rust for substantive implementation, reusable language analysis, and source-backed editor tooling. Keep language recognition and analysis in shared Rust code rather than duplicating it in editor languages. Use Lua for Neovim-specific setup, filetype registration, buffer lifecycle, diagnostics, extmarks, and lightweight presentation. Avoid Vimscript for modern Neovim work unless a concrete compatibility or technical requirement justifies it. A public example may use another ecosystem when that is itself the point of the demonstration.
 
+## Semantic commentary
+
+Maintain sufficient semantic and algorithmic commentary throughout complex implementations. Explain conceptual operations, semantic phases, motivation, invariants and correctness constraints rather than narrating mechanical code operations. The conceptual meaning of an algorithm should be understandable without reverse-engineering individual assignments, loops and data structures. Apply this to new implementations and to existing algorithms when substantially modifying them; comment density follows semantic complexity, not line count.
+
 ## Checks
 
 From the workspace root:
