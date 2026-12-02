@@ -1,0 +1,222 @@
+# Broad, unreduced C# 1.x grammar attempt; parser generation currently reports
+# conflicts. Production families are mapped to ECMA-334 first-edition §§9-12 /
+# Appendix A; the standard text is not copied. The runnable subset is csharp1-core.pyglot.
+axiom CompilationUnit
+terminal IDENTIFIER
+terminal INTEGER
+terminal REAL
+terminal STRING
+terminal CHARACTER
+terminal ABSTRACT
+terminal AS
+terminal BASE
+terminal BOOL
+terminal BREAK
+terminal BYTE
+terminal CASE
+terminal CATCH
+terminal CHAR
+terminal CHECKED
+terminal CLASS
+terminal CONST
+terminal CONTINUE
+terminal DECIMAL
+terminal DEFAULT
+terminal DELEGATE
+terminal DO
+terminal DOUBLE
+terminal ELSE
+terminal ENUM
+terminal EVENT
+terminal EXPLICIT
+terminal EXTERN
+terminal FALSE
+terminal FINALLY
+terminal FIXED
+terminal FLOAT
+terminal FOR
+terminal FOREACH
+terminal GOTO
+terminal IF
+terminal IMPLICIT
+terminal IN
+terminal INT
+terminal INTERFACE
+terminal INTERNAL
+terminal IS
+terminal LOCK
+terminal LONG
+terminal NAMESPACE
+terminal NEW
+terminal NULL
+terminal OBJECT
+terminal OPERATOR
+terminal OUT
+terminal OVERRIDE
+terminal PARAMS
+terminal PRIVATE
+terminal PROTECTED
+terminal PUBLIC
+terminal READONLY
+terminal REF
+terminal RETURN
+terminal SBYTE
+terminal SEALED
+terminal SHORT
+terminal SIZEOF
+terminal STACKALLOC
+terminal STATIC
+terminal STRING_KW
+terminal STRUCT
+terminal SWITCH
+terminal THIS
+terminal THROW
+terminal TRUE
+terminal TRY
+terminal TYPEOF
+terminal UINT
+terminal ULONG
+terminal UNCHECKED
+terminal UNSAFE
+terminal USHORT
+terminal USING
+terminal VIRTUAL
+terminal VOID
+terminal VOLATILE
+terminal WHILE
+terminal PLUS_PLUS
+terminal MINUS_MINUS
+terminal ARROW
+terminal EQUAL_EQUAL
+terminal BANG_EQUAL
+terminal LESS_EQUAL
+terminal GREATER_EQUAL
+terminal AND_AND
+terminal OR_OR
+terminal LESS_LESS
+terminal GREATER_GREATER
+terminal PLUS_EQUAL
+terminal MINUS_EQUAL
+terminal STAR_EQUAL
+terminal SLASH_EQUAL
+terminal PERCENT_EQUAL
+terminal AMPERSAND_EQUAL
+terminal BAR_EQUAL
+terminal CARET_EQUAL
+terminal LESS_LESS_EQUAL
+terminal GREATER_GREATER_EQUAL
+terminal LBRACE
+terminal RBRACE
+terminal LBRACKET
+terminal RBRACKET
+terminal LPAREN
+terminal RPAREN
+terminal DOT
+terminal COMMA
+terminal COLON
+terminal SEMICOLON
+terminal QUESTION
+terminal PLUS
+terminal MINUS
+terminal STAR
+terminal SLASH
+terminal PERCENT
+terminal AMPERSAND
+terminal BAR
+terminal CARET
+terminal BANG
+terminal TILDE
+terminal EQUALS
+terminal LESS
+terminal GREATER
+
+CompilationUnit = UsingDirective* NamespaceMember*
+UsingDirective = USING QualifiedName SEMICOLON
+NamespaceMember = NamespaceDeclaration | TypeDeclaration
+NamespaceDeclaration = NAMESPACE QualifiedName LBRACE UsingDirective* NamespaceMember* RBRACE
+TypeDeclaration = ClassDeclaration | StructDeclaration | InterfaceDeclaration | EnumDeclaration | DelegateDeclaration
+
+ClassDeclaration = ClassModifiers CLASS IDENTIFIER BaseList? LBRACE ClassMember* RBRACE
+StructDeclaration = TypeModifiers STRUCT IDENTIFIER BaseList? LBRACE ClassMember* RBRACE
+ClassMember = FieldDeclaration | MethodDeclaration | ConstructorDeclaration | TypeDeclaration
+ClassModifiers = ClassModifier*
+ClassModifier = AccessModifier | NEW | ABSTRACT | SEALED | UNSAFE
+TypeModifiers = AccessModifier | NEW | UNSAFE
+MemberModifiers = MemberModifier*
+MemberModifier = AccessModifier | NEW | STATIC | ABSTRACT | SEALED | VIRTUAL | OVERRIDE | EXTERN | UNSAFE | READONLY | CONST | VOLATILE
+AccessModifier = PUBLIC | PRIVATE | PROTECTED | INTERNAL
+BaseList = COLON Type (COMMA Type)*
+FieldDeclaration = MemberModifiers Type VariableDeclarators SEMICOLON
+MethodDeclaration = MemberModifiers ReturnType IDENTIFIER LPAREN ParameterList? RPAREN (Block | SEMICOLON)
+ConstructorDeclaration = MemberModifiers IDENTIFIER LPAREN ParameterList? RPAREN Block
+VariableDeclarators = VariableDeclarator (COMMA VariableDeclarator)*
+VariableDeclarator = IDENTIFIER (EQUALS Expression)?
+
+InterfaceDeclaration = TypeModifiers INTERFACE IDENTIFIER BaseList? LBRACE InterfaceMember* RBRACE
+InterfaceMember = ReturnType IDENTIFIER LPAREN ParameterList? RPAREN SEMICOLON
+EnumDeclaration = TypeModifiers ENUM IDENTIFIER LBRACE EnumMembers? RBRACE
+EnumMembers = EnumMember (COMMA EnumMember)*
+EnumMember = IDENTIFIER (EQUALS Expression)?
+DelegateDeclaration = MemberModifiers DELEGATE ReturnType IDENTIFIER LPAREN ParameterList? RPAREN SEMICOLON
+
+ReturnType = VOID | Type
+Type = NonArrayType ArraySuffix*
+NonArrayType = PredefinedType | QualifiedName
+PredefinedType = BOOL | BYTE | CHAR | DECIMAL | DOUBLE | FLOAT | INT | LONG | OBJECT | SBYTE | SHORT | STRING_KW | UINT | ULONG | USHORT
+QualifiedName = IDENTIFIER (DOT IDENTIFIER)*
+ArraySuffix = LBRACKET COMMA* RBRACKET
+ParameterList = Parameter (COMMA Parameter)*
+Parameter = ParameterModifier? Type IDENTIFIER
+ParameterModifier = REF | OUT | PARAMS
+
+Block = LBRACE Statement* RBRACE
+Statement = Block | LocalDeclaration SEMICOLON | ReturnStatement | IfStatement | WhileStatement | ForeachStatement | ForStatement | DoStatement | UsingStatement | LockStatement | BreakStatement | ContinueStatement | ThrowStatement | TryStatement | ExpressionStatement
+LocalDeclaration = Type VariableDeclarators
+ReturnStatement = RETURN Expression? SEMICOLON
+IfStatement = IF LPAREN Expression RPAREN Block (ELSE Block)?
+WhileStatement = WHILE LPAREN Expression RPAREN Block
+ForeachStatement = FOREACH LPAREN Type IDENTIFIER IN Expression RPAREN Block
+ForStatement = FOR LPAREN ForInitializer? SEMICOLON Expression? SEMICOLON StatementExpressionList? RPAREN Block
+ForInitializer = LocalDeclaration | StatementExpressionList
+StatementExpressionList = StatementExpression (COMMA StatementExpression)*
+DoStatement = DO Block WHILE LPAREN Expression RPAREN SEMICOLON
+UsingStatement = USING LPAREN Expression RPAREN Block
+LockStatement = LOCK LPAREN Expression RPAREN Block
+BreakStatement = BREAK SEMICOLON
+ContinueStatement = CONTINUE SEMICOLON
+ThrowStatement = THROW Expression? SEMICOLON
+TryStatement = TRY Block (CatchClause+ FinallyClause? | FinallyClause)
+CatchClause = CATCH (LPAREN Type IDENTIFIER? RPAREN)? Block
+FinallyClause = FINALLY Block
+ExpressionStatement = StatementExpression SEMICOLON
+StatementExpression = AssignmentStatementExpression | InvocationStatementExpression | IncrementStatementExpression | ObjectCreationStatementExpression
+AssignmentStatementExpression = UnaryExpression AssignmentOperator Expression
+InvocationStatementExpression = InvocationTarget ArgumentList
+IncrementStatementExpression = IncrementableExpression (PLUS_PLUS | MINUS_MINUS)
+IncrementableExpression = PrimaryExpression (DOT IDENTIFIER | ArrayAccess)*
+ObjectCreationStatementExpression = NEW NonArrayType ArgumentList
+InvocationTarget = PrimaryExpression (DOT IDENTIFIER)*
+ArgumentList = LPAREN Arguments? RPAREN
+Arguments = Argument (COMMA Argument)*
+Argument = (REF | OUT)? Expression
+
+Expression = AssignmentExpression
+AssignmentExpression = ConditionalExpression (AssignmentOperator AssignmentExpression)?
+AssignmentOperator = EQUALS | PLUS_EQUAL | MINUS_EQUAL | STAR_EQUAL | SLASH_EQUAL | PERCENT_EQUAL | AMPERSAND_EQUAL | BAR_EQUAL | CARET_EQUAL | LESS_LESS_EQUAL | GREATER_GREATER_EQUAL
+ConditionalExpression = LogicalOrExpression (QUESTION Expression COLON ConditionalExpression)?
+LogicalOrExpression = LogicalAndExpression (OR_OR LogicalAndExpression)*
+LogicalAndExpression = BitwiseOrExpression (AND_AND BitwiseOrExpression)*
+BitwiseOrExpression = BitwiseXorExpression (BAR BitwiseXorExpression)*
+BitwiseXorExpression = BitwiseAndExpression (CARET BitwiseAndExpression)*
+BitwiseAndExpression = EqualityExpression (AMPERSAND EqualityExpression)*
+EqualityExpression = RelationalExpression ((EQUAL_EQUAL | BANG_EQUAL) RelationalExpression)*
+RelationalExpression = ShiftExpression ((LESS | GREATER | LESS_EQUAL | GREATER_EQUAL | IS | AS) ShiftExpression)?
+ShiftExpression = AdditiveExpression ((LESS_LESS | GREATER_GREATER) AdditiveExpression)*
+AdditiveExpression = MultiplicativeExpression ((PLUS | MINUS) MultiplicativeExpression)*
+MultiplicativeExpression = UnaryExpression ((STAR | SLASH | PERCENT) UnaryExpression)*
+UnaryExpression = (PLUS | MINUS | BANG | TILDE | PLUS_PLUS | MINUS_MINUS) UnaryExpression | PostfixExpression
+PostfixExpression = PrimaryExpression PostfixSuffix*
+PostfixSuffix = DOT IDENTIFIER | ArgumentList | ArrayAccess | PLUS_PLUS | MINUS_MINUS
+ArrayAccess = LBRACKET Expression RBRACKET
+PrimaryExpression = IDENTIFIER | INTEGER | REAL | STRING | CHARACTER | TRUE | FALSE | NULL | THIS | BASE | NEW NonArrayType (ArgumentList | ArrayCreationRank) | LPAREN Expression RPAREN
+ArrayCreationRank = LBRACKET Expression (COMMA Expression)* RBRACKET

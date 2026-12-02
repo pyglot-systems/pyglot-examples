@@ -1,0 +1,9 @@
+# Isolated proposed trailing-comma production/lowering witness; not in csharp1.pyglot.
+axiom Enumeration
+terminal ENUM
+terminal IDENTIFIER
+terminal LBRACE
+terminal RBRACE
+terminal COMMA
+Enumeration = ENUM IDENTIFIER LBRACE EnumMembers RBRACE
+EnumMembers = IDENTIFIER (COMMA IDENTIFIER)* COMMA?

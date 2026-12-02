@@ -1,0 +1,140 @@
+# Deterministic generated-parser checkpoint: bounded C# 1.x syntax only.
+# The production map and exact omissions are documented in README.md.
+axiom CompilationUnit
+terminal IDENTIFIER
+terminal INTEGER
+terminal REAL
+terminal STRING
+terminal CHARACTER
+terminal CLASS
+terminal STRUCT
+terminal INTERFACE
+terminal ENUM
+terminal NAMESPACE
+terminal USING
+terminal BOOL
+terminal BYTE
+terminal CHAR
+terminal DECIMAL
+terminal DOUBLE
+terminal FLOAT
+terminal INT
+terminal LONG
+terminal OBJECT
+terminal SBYTE
+terminal SHORT
+terminal STRING_KW
+terminal UINT
+terminal ULONG
+terminal USHORT
+terminal VOID
+terminal TRUE
+terminal FALSE
+terminal NULL
+terminal THIS
+terminal BASE
+terminal NEW
+terminal RETURN
+terminal IF
+terminal ELSE
+terminal WHILE
+terminal FOREACH
+terminal IN
+terminal BREAK
+terminal CONTINUE
+terminal REF
+terminal OUT
+terminal LBRACE
+terminal RBRACE
+terminal LBRACKET
+terminal RBRACKET
+terminal LPAREN
+terminal RPAREN
+terminal DOT
+terminal COMMA
+terminal SEMICOLON
+terminal QUESTION
+terminal COLON
+terminal PLUS
+terminal MINUS
+terminal STAR
+terminal SLASH
+terminal PERCENT
+terminal BANG
+terminal TILDE
+terminal EQUALS
+terminal PLUS_EQUAL
+terminal MINUS_EQUAL
+terminal STAR_EQUAL
+terminal SLASH_EQUAL
+terminal PERCENT_EQUAL
+terminal EQUAL_EQUAL
+terminal BANG_EQUAL
+terminal LESS
+terminal GREATER
+terminal LESS_EQUAL
+terminal GREATER_EQUAL
+terminal LESS_LESS
+terminal GREATER_GREATER
+terminal AMPERSAND
+terminal BAR
+terminal CARET
+terminal AND_AND
+terminal OR_OR
+
+CompilationUnit = UsingDirective* NamespaceMember*
+UsingDirective = USING QualifiedName SEMICOLON
+NamespaceMember = NamespaceDeclaration | ClassDeclaration | StructDeclaration | InterfaceDeclaration | EnumDeclaration
+NamespaceDeclaration = NAMESPACE QualifiedName LBRACE UsingDirective* NamespaceMember* RBRACE
+ClassDeclaration = CLASS IDENTIFIER LBRACE ClassMember* RBRACE
+StructDeclaration = STRUCT IDENTIFIER LBRACE ClassMember* RBRACE
+InterfaceDeclaration = INTERFACE IDENTIFIER LBRACE InterfaceMember* RBRACE
+InterfaceMember = Type IDENTIFIER LPAREN ParameterList? RPAREN SEMICOLON | VOID IDENTIFIER LPAREN ParameterList? RPAREN SEMICOLON
+EnumDeclaration = ENUM IDENTIFIER LBRACE EnumMembers? RBRACE
+# The trailing-comma form is omitted here; see the isolated EBNF lowering witness.
+EnumMembers = EnumMember (COMMA EnumMember)*
+EnumMember = IDENTIFIER (EQUALS Expression)?
+# Factor the shared typed-member prefix so the generated parser makes one Type reduction.
+ClassMember = Type IDENTIFIER MemberTail | VoidMethod
+VoidMethod = VOID IDENTIFIER MethodTail
+MemberTail = FieldTail | MethodTail
+FieldTail = (EQUALS Expression)? SEMICOLON
+MethodTail = LPAREN ParameterList? RPAREN Block
+Type = NonArrayType ArraySuffix*
+NonArrayType = PredefinedType | QualifiedName
+QualifiedName = IDENTIFIER (DOT IDENTIFIER)*
+PredefinedType = BOOL | BYTE | CHAR | DECIMAL | DOUBLE | FLOAT | INT | LONG | OBJECT | SBYTE | SHORT | STRING_KW | UINT | ULONG | USHORT
+ArraySuffix = LBRACKET COMMA* RBRACKET
+ParameterList = Parameter (COMMA Parameter)*
+Parameter = (REF | OUT)? Type IDENTIFIER
+
+Block = LBRACE Statement* RBRACE
+Statement = Block | SEMICOLON | LocalDeclaration SEMICOLON | ReturnStatement | IfStatement | WhileStatement | ForeachStatement | BreakStatement | ContinueStatement | ExpressionStatement
+LocalDeclaration = Type IDENTIFIER (EQUALS Expression)?
+ReturnStatement = RETURN Expression? SEMICOLON
+IfStatement = IF LPAREN Expression RPAREN Block (ELSE Block)?
+WhileStatement = WHILE LPAREN Expression RPAREN Block
+ForeachStatement = FOREACH LPAREN Type IDENTIFIER IN Expression RPAREN Block
+BreakStatement = BREAK SEMICOLON
+ContinueStatement = CONTINUE SEMICOLON
+ExpressionStatement = IDENTIFIER IdentifierStatementTail SEMICOLON
+IdentifierStatementTail = AssignmentOperator Expression | ArgumentList
+ArgumentList = LPAREN Arguments? RPAREN
+Arguments = (REF | OUT)? Expression (COMMA (REF | OUT)? Expression)*
+
+Expression = AssignmentExpression
+AssignmentExpression = ConditionalExpression (AssignmentOperator AssignmentExpression)?
+AssignmentOperator = EQUALS | PLUS_EQUAL | MINUS_EQUAL | STAR_EQUAL | SLASH_EQUAL | PERCENT_EQUAL
+ConditionalExpression = LogicalOrExpression (QUESTION Expression COLON ConditionalExpression)?
+LogicalOrExpression = LogicalAndExpression (OR_OR LogicalAndExpression)*
+LogicalAndExpression = BitwiseOrExpression (AND_AND BitwiseOrExpression)*
+BitwiseOrExpression = BitwiseXorExpression (BAR BitwiseXorExpression)*
+BitwiseXorExpression = BitwiseAndExpression (CARET BitwiseAndExpression)*
+BitwiseAndExpression = EqualityExpression (AMPERSAND EqualityExpression)*
+EqualityExpression = RelationalExpression ((EQUAL_EQUAL | BANG_EQUAL) RelationalExpression)*
+RelationalExpression = ShiftExpression ((LESS | GREATER | LESS_EQUAL | GREATER_EQUAL) ShiftExpression)?
+ShiftExpression = AdditiveExpression ((LESS_LESS | GREATER_GREATER) AdditiveExpression)*
+AdditiveExpression = MultiplicativeExpression ((PLUS | MINUS) MultiplicativeExpression)*
+MultiplicativeExpression = UnaryExpression ((STAR | SLASH | PERCENT) UnaryExpression)*
+UnaryExpression = (PLUS | MINUS | BANG | TILDE) UnaryExpression | PrimaryExpression
+PrimaryExpression = IDENTIFIER | INTEGER | REAL | STRING | CHARACTER | TRUE | FALSE | NULL | THIS | BASE | NEW NonArrayType ArgumentList | LPAREN Expression RPAREN
