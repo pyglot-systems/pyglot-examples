@@ -18,6 +18,36 @@ Examples include nested groups, Unicode-spanned tokens, invalid/incomplete input
 
 The pilot is a canonical ELR(1) control graph, **not** a source-occurrence graph. Candidate `pi` is static pilot lookahead; it is not the active caller-local runtime `rho`. The public inspection DTO does not expose proof provenance/source spans or runtime origins/restoration. The source-facing observer reports terminal reads, component name and child arity, and parse outcome; it is not a full source-occurrence tree or per-shift/reduction execution trace. A generation conflict is not itself proof of source ambiguity. The app marks these limits in each view.
 
+## C# source inspection
+
+From the examples workspace root, launch the same native workbench with:
+
+```sh
+cargo run --locked -p pyglot-visualizer
+```
+
+Choose **C# frontend** in the top bar. The left pane loads the evolving sample
+and selectable capability fixtures from the shared
+[`csharp-modernize` corpus](../csharp-modernize/fixtures/capabilities/corpus.json).
+For the exact guided walk-through and interpretation limits, see the
+[C# Visualizer tutorial](../csharp-modernize/tutorial/visualizer.md).
+
+The C# views reuse `CSharpFrontend` for lexical and strict full-input parsing.
+They show retained trivia and generated tokens, a component/reduction
+projection, syntax-only outline/navigation and folding ranges, typed
+lexical/parser/coverage findings, and source-preserving modernization preview.
+The structure is **not** a lossless CST, complete AST, or EBNF production tree.
+Clicking source-backed spans highlights exact UTF-8 bytes in the selected
+snapshot. The preview is read-only: it does not apply edits or write files.
+
+Keep three separate facts in view: corpus C# syntax validity, optional compiler
+status/diagnostics, and this frontend's `AcceptedSubset` result. The grammar is a
+subset; acceptance does not prove compiler validity, and rejection does not
+prove invalid C#. Compiler labels are static corpus metadata for the original
+fixture, not a compiler run. Editing a fixture explicitly marks its metadata as
+belonging to the original source only. The shared sample is labeled
+"not independently checked". No semantic analysis is run by the Visualizer.
+
 ## Dependency
 
 The workspace manifest and lockfile pin Pyglot, including `ParserPlan::inspect`. No local path override is required.

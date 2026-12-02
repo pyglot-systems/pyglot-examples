@@ -2114,9 +2114,11 @@ dependencies = [
 name = "pyglot-visualizer"
 version = "0.1.0"
 dependencies = [
+ "csharp-modernize",
  "eframe",
  "egui_graphs",
  "pyglot",
+ "serde_json",
 ]
 
 [[package]]
