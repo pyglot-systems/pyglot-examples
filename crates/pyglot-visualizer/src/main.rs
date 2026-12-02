@@ -1,3 +1,10 @@
+mod csharp_mode;
+
+use csharp_mode::{
+    analyze_csharp, load_capability_examples, CSharpAnalysis, CapabilityExample,
+    MAX_CSHARP_INPUT_BYTES, MAX_VISIBLE_ROWS, MAX_VISIBLE_TOKENS,
+};
+use csharp_modernize::{ByteSpan, CSharpFrontend, SyntaxElement, SyntaxNode, TokenClass};
 use eframe::egui;
 use pyglot::lex::{GlobalScanner, GlobalScannerPlan};
 use pyglot::lexer_source;
@@ -16,9 +23,8 @@ const GRAMMAR: &str = "axiom Document\nterminal LEFT\nterminal RIGHT\n\nDocument
 const LEXER: &str =
     "LEFT = \"(\" -> LEFT\nRIGHT = \")\" -> RIGHT\nWHITESPACE = [\" \" \\t \\r \\n]+ -> skip\n";
 const INPUT: &str = "(()())";
-const MAX_INPUT_BYTES: usize = 64 * 1024;
+const MAX_INPUT_BYTES: usize = MAX_CSHARP_INPUT_BYTES;
 const MAX_DEFINITION_BYTES: usize = 64 * 1024;
-const MAX_VISIBLE_TOKENS: usize = 10_000;
 const MAX_VISIBLE_EVENTS: usize = 5_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,6 +91,13 @@ struct Analysis {
     events_truncated: bool,
     diagnostic: Option<Diagnostic>,
     tree: Option<DerivTree>,
+    csharp: Option<CSharpAnalysis>,
+}
+
+#[derive(Default)]
+struct AnalysisResult {
+    analysis: Analysis,
+    csharp_frontend: Option<Arc<CSharpFrontend>>,
 }
 
 /// Rebuilds the authored scanner/parser plans and observes one complete input.
@@ -196,6 +209,7 @@ fn analyze(grammar: &str, lexer: &str, input: &str) -> Analysis {
         events_truncated: log.truncated,
         diagnostic: result.err().map(Diagnostic::Parse),
         tree,
+        csharp: None,
     }
 }
 
@@ -337,12 +351,22 @@ fn build_derivation_tree(events: &[Event], tokens: &[Token], truncated: bool) ->
     (!tree.nodes.is_empty() || accepted).then_some(tree)
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum WorkbenchMode {
+    #[default]
+    Grammar,
+    CSharp,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pane {
     Pilot,
     Tokens,
     Derivation,
     Tree,
+    Captures,
+    Diagnostics,
+    Preview,
 }
 
 fn result_matches_revision(result_revision: u64, current_revision: u64) -> bool {
@@ -372,10 +396,23 @@ struct Workbench {
     expanded_tree_nodes: std::collections::HashSet<usize>,
     show_all_labels: bool,
     selected_transition: Option<usize>,
+    mode: WorkbenchMode,
+    csharp_examples: Vec<CapabilityExample>,
+    csharp_load_error: Option<String>,
+    selected_csharp_example: Option<usize>,
+    csharp_metadata_matches_source: bool,
+    csharp_frontend: Option<Arc<CSharpFrontend>>,
+    csharp_highlights: Vec<HighlightSpan>,
+    selected_csharp_span: Option<ByteSpan>,
+    selected_csharp_token: Option<usize>,
+    selected_csharp_capture: Option<usize>,
+    selected_csharp_symbol: Option<usize>,
+    selected_csharp_candidate: Option<usize>,
+    selected_csharp_navigation: Option<csharp_modernize::NavigationTarget>,
     revision: u64,
     analyzed_revision: u64,
-    sender: Sender<(u64, Analysis)>,
-    receiver: Receiver<(u64, Analysis)>,
+    sender: Sender<(u64, AnalysisResult)>,
+    receiver: Receiver<(u64, AnalysisResult)>,
     pending: bool,
     latest_revision: Arc<AtomicU64>,
 }
@@ -384,6 +421,10 @@ impl Default for Workbench {
     fn default() -> Self {
         let (sender, receiver) = mpsc::channel();
         let latest_revision = Arc::new(AtomicU64::new(0));
+        let (csharp_examples, csharp_load_error) = match load_capability_examples() {
+            Ok(examples) => (examples, None),
+            Err(error) => (Vec::new(), Some(error)),
+        };
         let mut app = Self {
             grammar: GRAMMAR.into(),
             lexer: LEXER.into(),
@@ -407,6 +448,19 @@ impl Default for Workbench {
             expanded_tree_nodes: std::collections::HashSet::new(),
             show_all_labels: false,
             selected_transition: None,
+            mode: WorkbenchMode::Grammar,
+            csharp_examples,
+            csharp_load_error,
+            selected_csharp_example: None,
+            csharp_metadata_matches_source: false,
+            csharp_frontend: None,
+            csharp_highlights: Vec::new(),
+            selected_csharp_span: None,
+            selected_csharp_token: None,
+            selected_csharp_capture: None,
+            selected_csharp_symbol: None,
+            selected_csharp_candidate: None,
+            selected_csharp_navigation: None,
             revision: 0,
             analyzed_revision: u64::MAX,
             sender,
@@ -420,9 +474,84 @@ impl Default for Workbench {
 }
 
 impl Workbench {
+    fn set_mode(&mut self, mode: WorkbenchMode) {
+        if self.mode == mode {
+            return;
+        }
+        self.mode = mode;
+        match mode {
+            WorkbenchMode::Grammar => {
+                self.pane = Pane::Pilot;
+                self.csharp_metadata_matches_source = false;
+            }
+            WorkbenchMode::CSharp => {
+                self.pane = Pane::Tokens;
+                if let Some(example) = self.csharp_examples.first() {
+                    self.input = example.source.clone();
+                    self.selected_csharp_example = Some(0);
+                    self.csharp_metadata_matches_source = true;
+                }
+            }
+        }
+        self.regenerate();
+    }
+
+    fn select_csharp_example(&mut self, index: usize) {
+        let Some(example) = self.csharp_examples.get(index) else {
+            return;
+        };
+        self.selected_csharp_example = Some(index);
+        self.input = example.source.clone();
+        self.csharp_metadata_matches_source = true;
+        self.regenerate();
+    }
+
+    fn select_csharp_span(&mut self, span: ByteSpan) {
+        self.selected_csharp_span = Some(span);
+        self.selected_span = Some(TargetSpan {
+            start: span.start,
+            end: span.end,
+        });
+        self.selected_csharp_token = self.analysis.csharp.as_ref().and_then(|analysis| {
+            analysis
+                .tokens
+                .iter()
+                .position(|token| token.span == span)
+                .or_else(|| {
+                    analysis
+                        .tokens
+                        .iter()
+                        .position(|token| span.contains(token.span.start))
+                })
+        });
+        self.selected_csharp_navigation = self.selected_csharp_token.and_then(|index| {
+            self.analysis
+                .csharp
+                .as_ref()?
+                .tokens
+                .get(index)?
+                .navigation
+                .clone()
+        });
+    }
+
+    fn select_csharp_token(&mut self, index: usize) {
+        let Some(token) = self
+            .analysis
+            .csharp
+            .as_ref()
+            .and_then(|analysis| analysis.tokens.get(index))
+        else {
+            return;
+        };
+        self.select_csharp_span(token.span);
+        self.selected_csharp_token = Some(index);
+    }
+
     fn regenerate(&mut self) {
         self.revision = self.revision.wrapping_add(1);
         self.analysis = Analysis::default();
+        self.csharp_highlights.clear();
         self.visible_graph = None;
         self.pilot_matches = None;
         self.neighborhood_root = None;
@@ -435,6 +564,12 @@ impl Workbench {
         self.tree_selection = None;
         self.definition_highlight = None;
         self.definition_navigation_pending = false;
+        self.selected_csharp_span = None;
+        self.selected_csharp_token = None;
+        self.selected_csharp_capture = None;
+        self.selected_csharp_symbol = None;
+        self.selected_csharp_candidate = None;
+        self.selected_csharp_navigation = None;
         self.pending = true;
         let revision = self.revision;
         self.latest_revision.store(revision, Ordering::Relaxed);
@@ -442,6 +577,8 @@ impl Workbench {
         let grammar = self.grammar.clone();
         let lexer = self.lexer.clone();
         let input = self.input.clone();
+        let mode = self.mode;
+        let csharp_frontend = self.csharp_frontend.clone();
         let sender = self.sender.clone();
         std::thread::spawn(move || {
             // Coalesce rapid edits before doing expensive plan construction. An
@@ -450,14 +587,73 @@ impl Workbench {
             if latest_revision.load(Ordering::Relaxed) != revision {
                 return;
             }
-            let analysis = analyze(&grammar, &lexer, &input);
-            let _ = sender.send((revision, analysis));
+            let result = match mode {
+                WorkbenchMode::Grammar => AnalysisResult {
+                    analysis: analyze(&grammar, &lexer, &input),
+                    csharp_frontend: None,
+                },
+                WorkbenchMode::CSharp if input.len() > MAX_CSHARP_INPUT_BYTES => {
+                    AnalysisResult {
+                        analysis: Analysis {
+                            csharp: Some(CSharpAnalysis {
+                                source_bytes: input.len(),
+                                input_limit: Some(format!(
+                                    "C# input exceeds the {MAX_CSHARP_INPUT_BYTES}-byte workbench limit"
+                                )),
+                                ..CSharpAnalysis::default()
+                            }),
+                            ..Analysis::default()
+                        },
+                        csharp_frontend: csharp_frontend,
+                    }
+                }
+                WorkbenchMode::CSharp => {
+                    let frontend = match csharp_frontend {
+                        Some(frontend) => Ok(frontend),
+                        None => CSharpFrontend::new().map(Arc::new).map_err(|error| error.to_string()),
+                    };
+                    match frontend {
+                        Ok(frontend) => {
+                            if latest_revision.load(Ordering::Relaxed) != revision {
+                                return;
+                            }
+                            let csharp = analyze_csharp(&frontend, &input);
+                            AnalysisResult {
+                                analysis: Analysis {
+                                    csharp: Some(csharp),
+                                    ..Analysis::default()
+                                },
+                                csharp_frontend: Some(frontend),
+                            }
+                        }
+                        Err(error) => AnalysisResult {
+                            analysis: Analysis {
+                                csharp: Some(CSharpAnalysis {
+                                    source_bytes: input.len(),
+                                    setup_error: Some(error),
+                                    ..CSharpAnalysis::default()
+                                }),
+                                ..Analysis::default()
+                            },
+                            csharp_frontend: None,
+                        },
+                    }
+                }
+            };
+            let _ = sender.send((revision, result));
         });
     }
 
     fn collect_analysis(&mut self) {
-        while let Ok((revision, analysis)) = self.receiver.try_recv() {
+        while let Ok((revision, result)) = self.receiver.try_recv() {
             if result_matches_revision(revision, self.revision) {
+                let AnalysisResult {
+                    analysis,
+                    csharp_frontend,
+                } = result;
+                if csharp_frontend.is_some() {
+                    self.csharp_frontend = csharp_frontend;
+                }
                 self.expanded_tree_nodes = analysis
                     .tree
                     .as_ref()
@@ -471,6 +667,11 @@ impl Workbench {
                             .map(|(index, _)| index)
                             .collect()
                     })
+                    .unwrap_or_default();
+                self.csharp_highlights = analysis
+                    .csharp
+                    .as_ref()
+                    .map(csharp_highlights)
                     .unwrap_or_default();
                 self.analysis = analysis;
                 self.tree_selection = None;
@@ -579,6 +780,113 @@ impl Workbench {
         self.definition_highlight = terminal_declaration_span(&self.grammar, name);
         self.definition_navigation_pending = self.definition_highlight.is_some();
     }
+
+    fn show_csharp_sidebar(&mut self, ui: &mut egui::Ui) {
+        ui.heading("C# source | shared frontend + corpus");
+        if let Some(error) = &self.csharp_load_error {
+            ui.colored_label(egui::Color32::LIGHT_RED, error);
+        }
+        if !self.csharp_examples.is_empty() {
+            let mut selected = self.selected_csharp_example.unwrap_or(0);
+            let selected_label = self
+                .csharp_examples
+                .get(selected)
+                .map(CapabilityExample::label)
+                .unwrap_or_else(|| "Select an illustration".to_owned());
+            egui::ComboBox::from_label("Shared capability example")
+                .selected_text(selected_label)
+                .show_ui(ui, |ui| {
+                    for (index, example) in self.csharp_examples.iter().enumerate() {
+                        ui.selectable_value(&mut selected, index, example.label());
+                    }
+                });
+            if Some(selected) != self.selected_csharp_example {
+                self.select_csharp_example(selected);
+            }
+        }
+        ui.label("Generated C# tokens highlight the exact source snapshot; trivia is retained.");
+        if let Some(example) = self
+            .selected_csharp_example
+            .and_then(|index| self.csharp_examples.get(index))
+        {
+            if self.csharp_metadata_matches_source {
+                ui.separator();
+                ui.label(format!("Syntax baseline: {}", example.syntax_baseline));
+                ui.label(format!("C# syntax validity: {}", example.syntax_validity));
+                ui.label(format!("Compiler status: {}", example.compiler_status));
+                ui.label(format!(
+                    "Frontend expected: {}",
+                    example.expected_parse_status
+                ));
+                ui.label(format!("Semantic analysis: {}", example.semantic_analysis));
+                ui.label(format!("Shared fixture: {}", example.fixture));
+                if let Some(oracle) = &example.oracle_summary {
+                    ui.small(format!("Oracle: {oracle}"));
+                }
+                for diagnostic in &example.compiler_diagnostics {
+                    ui.small(diagnostic);
+                }
+                if let Some(note) = &example.note {
+                    ui.small(note);
+                }
+            } else {
+                ui.colored_label(
+                    egui::Color32::YELLOW,
+                    "Edited source: corpus syntax/compiler labels refer only to the original fixture; no compiler run is implied.",
+                );
+            }
+        }
+        if let Some(analysis) = self.analysis.csharp.as_ref() {
+            if let Some(error) = &analysis.input_limit {
+                ui.colored_label(egui::Color32::LIGHT_RED, error);
+            } else if let Some(error) = &analysis.setup_error {
+                ui.colored_label(
+                    egui::Color32::LIGHT_RED,
+                    format!("C# plan setup failed: {error}"),
+                );
+            } else {
+                ui.label(format!(
+                    "Frontend result: lex {:?} | parse {:?} | {} bytes",
+                    analysis.lex_status, analysis.parse_status, analysis.source_bytes
+                ));
+            }
+        }
+        ui.add_space(6.0);
+        let editor = code_editor(
+            ui,
+            &mut self.input,
+            SourceSyntax::CSharp,
+            self.selected_span,
+            20,
+            false,
+            Some(&self.csharp_highlights),
+        );
+        if editor.response.changed() {
+            self.csharp_metadata_matches_source = false;
+            self.regenerate();
+        }
+        if let Some(span) = self.selected_csharp_span {
+            ui.small(format!(
+                "Selected C# source bytes {}..{}",
+                span.start, span.end
+            ));
+        }
+        if let Some(target) = &self.selected_csharp_navigation {
+            ui.small(format!(
+                "Syntax-only navigation: {} at {}..{}",
+                target.component, target.span.start, target.span.end
+            ));
+        }
+        ui.label(format!(
+            "source revision {} | {}",
+            self.revision,
+            if self.pending {
+                "analysis pending"
+            } else {
+                "analysis current"
+            }
+        ));
+    }
 }
 
 /// Maps a component name to an exact rule-head spelling when the authored line
@@ -633,6 +941,82 @@ enum SourceSyntax {
     Grammar,
     Lexer,
     Input,
+    CSharp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HighlightSpan {
+    start: usize,
+    end: usize,
+    color: egui::Color32,
+}
+
+fn csharp_highlights(analysis: &CSharpAnalysis) -> Vec<HighlightSpan> {
+    analysis
+        .tokens
+        .iter()
+        .map(|token| {
+            use egui::Color32 as C;
+            let color = match token.class {
+                TokenClass::Trivia
+                    if token.terminal == "LINE_COMMENT" || token.terminal == "BLOCK_COMMENT" =>
+                {
+                    C::from_rgb(128, 145, 165)
+                }
+                TokenClass::Trivia => C::from_rgb(170, 182, 198),
+                TokenClass::Unsupported => C::from_rgb(244, 117, 117),
+                TokenClass::Significant
+                    if matches!(
+                        token.terminal.as_str(),
+                        "USING"
+                            | "NAMESPACE"
+                            | "CLASS"
+                            | "STRUCT"
+                            | "INTERFACE"
+                            | "RECORD"
+                            | "RETURN"
+                            | "IF"
+                            | "ELSE"
+                            | "WHILE"
+                            | "PUBLIC"
+                            | "PRIVATE"
+                            | "PROTECTED"
+                            | "INTERNAL"
+                            | "STATIC"
+                            | "VOID"
+                            | "INT"
+                            | "STRING"
+                            | "BOOL"
+                            | "NEW"
+                    ) =>
+                {
+                    C::from_rgb(206, 154, 255)
+                }
+                TokenClass::Significant
+                    if matches!(
+                        token.terminal.as_str(),
+                        "NUMBER"
+                            | "STRING_LITERAL"
+                            | "CHARACTER_LITERAL"
+                            | "TRUE"
+                            | "FALSE"
+                            | "NULL"
+                    ) =>
+                {
+                    C::from_rgb(232, 183, 116)
+                }
+                TokenClass::Significant if token.terminal == "IDENTIFIER" => {
+                    C::from_rgb(158, 211, 157)
+                }
+                TokenClass::Significant => C::from_rgb(115, 193, 231),
+            };
+            HighlightSpan {
+                start: token.span.start,
+                end: token.span.end,
+                color,
+            }
+        })
+        .collect()
 }
 
 fn syntax_color(source: &str, syntax: SourceSyntax) -> egui::Color32 {
@@ -658,12 +1042,113 @@ fn syntax_color(source: &str, syntax: SourceSyntax) -> egui::Color32 {
     C::from_rgb(204, 216, 233)
 }
 
+fn append_layout_piece(
+    job: &mut egui::text::LayoutJob,
+    source: &str,
+    start: usize,
+    end: usize,
+    color: egui::Color32,
+    selected_span: Option<TargetSpan>,
+) {
+    if start >= end {
+        return;
+    }
+    let Some(text) = source.get(start..end) else {
+        return;
+    };
+    let selected = selected_span.filter(|span| start < span.end && end > span.start);
+    if let Some(span) = selected {
+        let selected_start = start.max(span.start);
+        let selected_end = end.min(span.end);
+        for (piece_start, piece_end, format) in [
+            (
+                start,
+                selected_start,
+                egui::TextFormat {
+                    font_id: egui::FontId::monospace(14.0),
+                    color,
+                    ..Default::default()
+                },
+            ),
+            (
+                selected_start,
+                selected_end,
+                egui::TextFormat {
+                    font_id: egui::FontId::monospace(14.0),
+                    color: egui::Color32::BLACK,
+                    background: egui::Color32::from_rgb(245, 184, 82),
+                    ..Default::default()
+                },
+            ),
+            (
+                selected_end,
+                end,
+                egui::TextFormat {
+                    font_id: egui::FontId::monospace(14.0),
+                    color,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            if piece_start < piece_end {
+                job.append(&source[piece_start..piece_end], 0.0, format);
+            }
+        }
+    } else {
+        job.append(
+            text,
+            0.0,
+            egui::TextFormat {
+                font_id: egui::FontId::monospace(14.0),
+                color,
+                ..Default::default()
+            },
+        );
+    }
+}
+
 fn syntax_layout(
     source: &str,
     syntax: SourceSyntax,
     selected_span: Option<TargetSpan>,
+    highlight_spans: Option<&[HighlightSpan]>,
 ) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
+    if let Some(highlights) = highlight_spans {
+        let mut cursor = 0;
+        let unclassified = egui::Color32::from_rgb(204, 216, 233);
+        for highlight in highlights {
+            if highlight.start < cursor || highlight.end > source.len() {
+                continue;
+            }
+            append_layout_piece(
+                &mut job,
+                source,
+                cursor,
+                highlight.start,
+                unclassified,
+                selected_span,
+            );
+            append_layout_piece(
+                &mut job,
+                source,
+                highlight.start,
+                highlight.end,
+                highlight.color,
+                selected_span,
+            );
+            cursor = highlight.end;
+        }
+        append_layout_piece(
+            &mut job,
+            source,
+            cursor,
+            source.len(),
+            unclassified,
+            selected_span,
+        );
+        return job;
+    }
     let mut cursor = 0;
     while cursor < source.len() {
         let ch = source[cursor..]
@@ -712,52 +1197,7 @@ fn syntax_layout(
         };
         let token = &source[cursor..end];
         let color = syntax_color(token, syntax);
-        if let Some(span) = selected_span.filter(|span| cursor < span.end && end > span.start) {
-            let selected_start = cursor.max(span.start);
-            let selected_end = end.min(span.end);
-            if selected_start > cursor {
-                job.append(
-                    &source[cursor..selected_start],
-                    0.0,
-                    egui::TextFormat {
-                        font_id: egui::FontId::monospace(14.0),
-                        color,
-                        ..Default::default()
-                    },
-                );
-            }
-            job.append(
-                &source[selected_start..selected_end],
-                0.0,
-                egui::TextFormat {
-                    font_id: egui::FontId::monospace(14.0),
-                    color: egui::Color32::BLACK,
-                    background: egui::Color32::from_rgb(245, 184, 82),
-                    ..Default::default()
-                },
-            );
-            if selected_end < end {
-                job.append(
-                    &source[selected_end..end],
-                    0.0,
-                    egui::TextFormat {
-                        font_id: egui::FontId::monospace(14.0),
-                        color,
-                        ..Default::default()
-                    },
-                );
-            }
-        } else {
-            job.append(
-                token,
-                0.0,
-                egui::TextFormat {
-                    font_id: egui::FontId::monospace(14.0),
-                    color,
-                    ..Default::default()
-                },
-            );
-        }
+        append_layout_piece(&mut job, source, cursor, end, color, selected_span);
         cursor = end;
     }
     job
@@ -770,9 +1210,10 @@ fn code_editor(
     selected_span: Option<TargetSpan>,
     rows: usize,
     navigate_to_span: bool,
+    highlight_spans: Option<&[HighlightSpan]>,
 ) -> egui::text_edit::TextEditOutput {
     let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap_width: f32| {
-        let mut job = syntax_layout(text.as_str(), syntax, selected_span);
+        let mut job = syntax_layout(text.as_str(), syntax, selected_span, highlight_spans);
         job.wrap.max_width = wrap_width;
         ui.fonts_mut(|fonts| fonts.layout_job(job))
     };
@@ -802,6 +1243,398 @@ fn code_editor(
         }
     }
     output
+}
+
+#[derive(Clone, Debug)]
+struct CSharpTreeRow {
+    depth: usize,
+    label: String,
+    span: Option<ByteSpan>,
+    token_index: Option<usize>,
+}
+
+fn csharp_tree_rows(analysis: &CSharpAnalysis) -> (Vec<CSharpTreeRow>, bool) {
+    enum Pending<'a> {
+        Node(&'a SyntaxNode, usize),
+        Token(usize, usize),
+    }
+    let mut rows = Vec::new();
+    let Some(root) = analysis.root.as_ref() else {
+        return (rows, false);
+    };
+    let mut pending = vec![Pending::Node(root, 0)];
+    let mut truncated = false;
+    while let Some(item) = pending.pop() {
+        if rows.len() >= MAX_VISIBLE_ROWS {
+            truncated = true;
+            break;
+        }
+        match item {
+            Pending::Node(node, depth) => {
+                rows.push(CSharpTreeRow {
+                    depth,
+                    label: format!("component {}", node.kind),
+                    span: node.span,
+                    token_index: None,
+                });
+                if depth >= 256 {
+                    if !node.children.is_empty() {
+                        truncated = true;
+                    }
+                    continue;
+                }
+                pending.extend(node.children.iter().rev().map(|child| match child {
+                    SyntaxElement::Node(child) => Pending::Node(child, depth + 1),
+                    SyntaxElement::Token(index) => Pending::Token(*index, depth + 1),
+                }));
+            }
+            Pending::Token(index, depth) => {
+                let Some(token) = analysis.tokens.get(index) else {
+                    truncated = true;
+                    continue;
+                };
+                rows.push(CSharpTreeRow {
+                    depth,
+                    label: format!("token {} {:?}", token.terminal, token.lexeme),
+                    span: Some(token.span),
+                    token_index: Some(index),
+                });
+            }
+        }
+    }
+    (rows, truncated)
+}
+
+fn show_csharp_tokens(
+    ui: &mut egui::Ui,
+    analysis: &CSharpAnalysis,
+    selected_span: Option<ByteSpan>,
+    selected_token: Option<usize>,
+) -> Option<usize> {
+    ui.heading("C# generated scanner tokens");
+    ui.label("Terminal names, token roles, lexemes and spans come from the shared CSharpFrontend.");
+    if let Some(error) = &analysis.input_limit {
+        ui.colored_label(egui::Color32::LIGHT_RED, error);
+        return None;
+    }
+    if analysis.tokens.len() > MAX_VISIBLE_TOKENS {
+        ui.colored_label(
+            egui::Color32::YELLOW,
+            format!(
+                "Displaying the first {MAX_VISIBLE_TOKENS} of {} scanner tokens.",
+                analysis.tokens.len()
+            ),
+        );
+    }
+    let count = analysis.tokens.len().min(MAX_VISIBLE_TOKENS);
+    let mut selected = None;
+    egui::ScrollArea::vertical()
+        .id_salt("csharp-token-list")
+        .show_rows(ui, 20.0, count, |ui, row_range| {
+            for index in row_range {
+                let token = &analysis.tokens[index];
+                let selected_by_span = selected_span.is_some_and(|span| {
+                    span.start <= token.span.start && token.span.end <= span.end
+                });
+                let label = format!(
+                    "{}  {:?}  bytes {}..{}  {:?}",
+                    token.terminal, token.class, token.span.start, token.span.end, token.lexeme
+                );
+                if ui
+                    .selectable_label(selected_token == Some(index) || selected_by_span, label)
+                    .clicked()
+                {
+                    selected = Some(index);
+                }
+            }
+        });
+    selected
+}
+
+fn show_csharp_tree(
+    ui: &mut egui::Ui,
+    analysis: &CSharpAnalysis,
+    selected_span: Option<ByteSpan>,
+) -> Option<(ByteSpan, Option<usize>)> {
+    ui.heading("Observed C# component/reduction projection");
+    ui.label("Not a CST, full C# AST, or authored-production occurrence tree. Nodes expose observed component names, child order and token-span hulls only.");
+    if analysis.root.is_none() {
+        ui.label(format!(
+            "No component tree is published: {:?}.",
+            analysis.parse_status
+        ));
+        return None;
+    }
+    let (rows, truncated) = csharp_tree_rows(analysis);
+    if truncated {
+        ui.colored_label(
+            egui::Color32::YELLOW,
+            format!("Tree display is bounded to {MAX_VISIBLE_ROWS} rows or depth 256."),
+        );
+    }
+    let mut selected = None;
+    egui::ScrollArea::vertical()
+        .id_salt("csharp-observed-tree")
+        .show_rows(ui, 20.0, rows.len(), |ui, row_range| {
+            for index in row_range {
+                let row = &rows[index];
+                let Some(span) = row.span else {
+                    ui.label(format!(
+                        "{}{} (no observed token extent)",
+                        "  ".repeat(row.depth.min(64)),
+                        row.label
+                    ));
+                    continue;
+                };
+                let label = format!(
+                    "{}{}  bytes {}..{}",
+                    "  ".repeat(row.depth.min(64)),
+                    row.label,
+                    span.start,
+                    span.end
+                );
+                let selected_by_span = selected_span.is_some_and(|selected| {
+                    selected.start <= span.start && span.end <= selected.end
+                });
+                if ui.selectable_label(selected_by_span, label).clicked() {
+                    selected = Some((span, row.token_index));
+                }
+            }
+        });
+    selected
+}
+
+enum CSharpSelection {
+    Candidate(usize, ByteSpan),
+}
+
+fn show_csharp_captures(
+    ui: &mut egui::Ui,
+    analysis: &CSharpAnalysis,
+    selected_span: Option<ByteSpan>,
+) -> Option<ByteSpan> {
+    ui.heading("C# structural captures and outline");
+    ui.label("Captures are grammar-component occurrences in this source snapshot, not semantic symbols or production identities.");
+    let mut selected = None;
+    egui::ScrollArea::vertical()
+        .id_salt("csharp-captures")
+        .max_height(280.0)
+        .show(ui, |ui| {
+            ui.strong("Outline symbols (syntax only)");
+            for symbol in analysis.symbols.iter().take(MAX_VISIBLE_ROWS) {
+                let label = format!(
+                    "{:?} {}  name {}..{}  node {}..{}",
+                    symbol.kind,
+                    symbol.name,
+                    symbol.name_span.start,
+                    symbol.name_span.end,
+                    symbol.span.start,
+                    symbol.span.end
+                );
+                if ui
+                    .selectable_label(selected_span == Some(symbol.name_span), label)
+                    .clicked()
+                {
+                    selected = Some(symbol.name_span);
+                }
+            }
+            ui.separator();
+            ui.strong("Component captures");
+            for capture in analysis.component_captures.iter().take(MAX_VISIBLE_ROWS) {
+                if let Some(span) = capture.span {
+                    let label = format!(
+                        "{} #{}  bytes {}..{}",
+                        capture.component, capture.occurrence, span.start, span.end
+                    );
+                    if ui
+                        .selectable_label(selected_span == Some(span), label)
+                        .clicked()
+                    {
+                        selected = Some(span);
+                    }
+                } else {
+                    ui.label(format!(
+                        "{} #{} (no observed token extent)",
+                        capture.component, capture.occurrence
+                    ));
+                }
+            }
+            ui.separator();
+            ui.strong("Folding ranges");
+            for fold in analysis.folds.iter().take(MAX_VISIBLE_ROWS) {
+                let label = format!(
+                    "{}  bytes {}..{}",
+                    fold.kind, fold.span.start, fold.span.end
+                );
+                if ui
+                    .selectable_label(selected_span == Some(fold.span), label)
+                    .clicked()
+                {
+                    selected = Some(fold.span);
+                }
+            }
+        });
+    selected
+}
+
+fn show_csharp_diagnostics(ui: &mut egui::Ui, analysis: &CSharpAnalysis) -> Option<ByteSpan> {
+    ui.heading("C# lexical, parser and coverage evidence");
+    ui.label("A subset rejection is not a claim that the source is invalid C#. Compiler/oracle metadata appears only for an unmodified shared fixture.");
+    if analysis.input_limit.is_some() || analysis.setup_error.is_some() {
+        ui.colored_label(
+            egui::Color32::LIGHT_RED,
+            analysis
+                .input_limit
+                .as_deref()
+                .or(analysis.setup_error.as_deref())
+                .unwrap_or_default(),
+        );
+        return None;
+    }
+    let mut selected = None;
+    egui::ScrollArea::vertical()
+        .id_salt("csharp-diagnostics")
+        .show(ui, |ui| {
+            if analysis.diagnostics.is_empty() {
+                ui.label("No lexical/parser diagnostics for the current subset pass.");
+            }
+            for diagnostic in analysis.diagnostics.iter().take(MAX_VISIBLE_ROWS) {
+                let message = format!(
+                    "{:?} {} {:?} {:?} expected {:?}: {}",
+                    diagnostic.phase,
+                    diagnostic.code.as_str(),
+                    diagnostic.kind,
+                    diagnostic.outcome,
+                    diagnostic.expected_terminals,
+                    diagnostic.message
+                );
+                if let Some(span) = diagnostic.span {
+                    let label = format!("{message}  bytes {}..{}", span.start, span.end);
+                    if ui.selectable_label(false, label).clicked() {
+                        selected = Some(span);
+                    }
+                } else {
+                    ui.label(message);
+                }
+            }
+            ui.separator();
+            ui.strong("Coverage issues (not compiler diagnostics)");
+            if analysis.coverage_issues.is_empty() {
+                ui.label("No known coverage issue was reported.");
+            }
+            for issue in analysis.coverage_issues.iter().take(MAX_VISIBLE_ROWS) {
+                let label = format!(
+                    "{} {:?} {:?}",
+                    issue.code.as_str(),
+                    issue.kind,
+                    issue.severity
+                );
+                if let Some(span) = issue.span {
+                    if ui
+                        .selectable_label(
+                            false,
+                            format!("{label}  bytes {}..{}", span.start, span.end),
+                        )
+                        .clicked()
+                    {
+                        selected = Some(span);
+                    }
+                } else {
+                    ui.label(label);
+                }
+            }
+        });
+    selected
+}
+
+fn show_csharp_preview(
+    ui: &mut egui::Ui,
+    analysis: &CSharpAnalysis,
+    source: &str,
+    selected_candidate: Option<usize>,
+) -> Option<CSharpSelection> {
+    ui.heading("Source-preserving modernization preview");
+    ui.label("Preview only: the existing file is never written and candidates are never applied implicitly.");
+    let mut selected = None;
+    egui::ScrollArea::vertical()
+        .id_salt("csharp-preview-findings")
+        .max_height(220.0)
+        .show(ui, |ui| {
+            if analysis.candidates.is_empty() {
+                ui.label("No modernization candidate for the current source snapshot.");
+            }
+            for (index, candidate) in analysis
+                .candidates
+                .iter()
+                .take(MAX_VISIBLE_ROWS)
+                .enumerate()
+            {
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .selectable_label(
+                            selected_candidate == Some(index),
+                            format!("Finding {} ({})", candidate.code, candidate.rule),
+                        )
+                        .clicked()
+                    {
+                        selected = Some(CSharpSelection::Candidate(index, candidate.finding_span));
+                    }
+                    ui.label(format!(
+                        "bytes {}..{} | {:?}",
+                        candidate.finding_span.start,
+                        candidate.finding_span.end,
+                        candidate.evidence
+                    ));
+                });
+                for capture in &candidate.captures {
+                    if ui
+                        .selectable_label(
+                            false,
+                            format!(
+                                "capture {}  bytes {}..{}",
+                                capture.name, capture.span.start, capture.span.end
+                            ),
+                        )
+                        .clicked()
+                    {
+                        selected = Some(CSharpSelection::Candidate(index, capture.span));
+                    }
+                }
+                if ui
+                    .selectable_label(
+                        false,
+                        format!(
+                            "edit {}..{} -> {:?}",
+                            candidate.edit.start, candidate.edit.end, candidate.edit.replacement
+                        ),
+                    )
+                    .clicked()
+                {
+                    selected = Some(CSharpSelection::Candidate(
+                        index,
+                        ByteSpan {
+                            start: candidate.edit.start,
+                            end: candidate.edit.end,
+                        },
+                    ));
+                }
+                ui.small(&candidate.rationale);
+            }
+        });
+    ui.separator();
+    if let Some(preview) = &analysis.preview_source {
+        ui.columns(2, |columns| {
+            columns[0].heading("Original snapshot");
+            egui::ScrollArea::both()
+                .id_salt("csharp-preview-original")
+                .show(&mut columns[0], |ui| ui.monospace(source));
+            columns[1].heading("Preview output");
+            egui::ScrollArea::both()
+                .id_salt("csharp-preview-result")
+                .show(&mut columns[1], |ui| ui.monospace(preview));
+        });
+    }
+    selected
 }
 
 fn derivation_tree_rows(
@@ -1419,11 +2252,29 @@ impl eframe::App for Workbench {
         if self.pending {
             ui.ctx().request_repaint_after(Duration::from_millis(50));
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.heading("Pyglot - Visual Parser Workbench");
             ui.separator();
-            ui.label("generated scanner | ELR(1) | source-facing observations");
-            if ui.button("Regenerate + replay").clicked() {
+            if ui
+                .selectable_label(self.mode == WorkbenchMode::Grammar, "Grammar lab")
+                .clicked()
+            {
+                self.set_mode(WorkbenchMode::Grammar);
+            }
+            if ui
+                .selectable_label(self.mode == WorkbenchMode::CSharp, "C# frontend")
+                .clicked()
+            {
+                self.set_mode(WorkbenchMode::CSharp);
+            }
+            ui.separator();
+            ui.label(match self.mode {
+                WorkbenchMode::Grammar => "generated scanner | ELR(1) | source-facing observations",
+                WorkbenchMode::CSharp => {
+                    "shared C# scanner/parser | captures | diagnostics | preview only"
+                }
+            });
+            if ui.button("Reanalyze current source").clicked() {
                 self.regenerate();
             }
         });
@@ -1433,84 +2284,132 @@ impl eframe::App for Workbench {
             .default_size(430.0)
             .min_size(320.0)
             .max_size(720.0)
-            .show(ui, |ui| {
-                ui.heading("Grammar & input");
-                ui.label("Authored grammar");
-                let g = code_editor(
-                    ui,
-                    &mut self.grammar,
-                    SourceSyntax::Grammar,
-                    self.definition_highlight,
-                    7,
-                    self.definition_navigation_pending,
-                );
-                self.definition_navigation_pending = false;
-                ui.add_space(6.0);
-                ui.label("Lexical rules");
-                let l = code_editor(ui, &mut self.lexer, SourceSyntax::Lexer, None, 5, false);
-                ui.add_space(6.0);
-                ui.label("Target input | selected byte spans highlighted");
-                let i = code_editor(
-                    ui,
-                    &mut self.input,
-                    SourceSyntax::Input,
-                    self.selected_span,
-                    3,
-                    false,
-                );
-                if g.response.changed() || l.response.changed() || i.response.changed() {
-                    self.regenerate();
-                }
-                if let Some(span) = self.selected_span {
-                    ui.small(format!(
-                        "Selected target bytes {}..{}",
-                        span.start, span.end
+            .show(ui, |ui| match self.mode {
+                WorkbenchMode::CSharp => self.show_csharp_sidebar(ui),
+                WorkbenchMode::Grammar => {
+                    ui.heading("Grammar & input");
+                    ui.label("Authored grammar");
+                    let g = code_editor(
+                        ui,
+                        &mut self.grammar,
+                        SourceSyntax::Grammar,
+                        self.definition_highlight,
+                        7,
+                        self.definition_navigation_pending,
+                        None,
+                    );
+                    self.definition_navigation_pending = false;
+                    ui.add_space(6.0);
+                    ui.label("Lexical rules");
+                    let l = code_editor(
+                        ui,
+                        &mut self.lexer,
+                        SourceSyntax::Lexer,
+                        None,
+                        5,
+                        false,
+                        None,
+                    );
+                    ui.add_space(6.0);
+                    ui.label("Target input | selected byte spans highlighted");
+                    let i = code_editor(
+                        ui,
+                        &mut self.input,
+                        SourceSyntax::Input,
+                        self.selected_span,
+                        3,
+                        false,
+                        None,
+                    );
+                    if g.response.changed() || l.response.changed() || i.response.changed() {
+                        self.regenerate();
+                    }
+                    if let Some(span) = self.selected_span {
+                        ui.small(format!(
+                            "Selected target bytes {}..{}",
+                            span.start, span.end
+                        ));
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Nested example").clicked() {
+                            self.grammar = GRAMMAR.into();
+                            self.lexer = LEXER.into();
+                            self.input = "(()())".into();
+                            self.regenerate();
+                        }
+                        if ui.button("Unicode span test").clicked() {
+                            self.grammar = GRAMMAR.into();
+                            self.lexer = "LEFT = \"λ(\" -> LEFT\nRIGHT = \")\" -> RIGHT\n".into();
+                            self.input = "λ()".into();
+                            self.regenerate();
+                        }
+                    });
+                    ui.add_space(8.0);
+                    ui.label(format!(
+                        "definition revision {} | {}",
+                        self.revision,
+                        if self.pending {
+                            "generation in progress"
+                        } else {
+                            "analysis current"
+                        }
                     ));
                 }
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("Nested example").clicked() {
-                        self.grammar = GRAMMAR.into();
-                        self.lexer = LEXER.into();
-                        self.input = "(()())".into();
-                        self.regenerate();
-                    }
-                    if ui.button("Unicode span test").clicked() {
-                        self.grammar = GRAMMAR.into();
-                        self.lexer = "LEFT = \"λ(\" -> LEFT\nRIGHT = \")\" -> RIGHT\n".into();
-                        self.input = "λ()".into();
-                        self.regenerate();
-                    }
-                });
-                ui.add_space(8.0);
-                ui.label(format!(
-                    "definition revision {} | {}",
-                    self.revision,
-                    if self.pending {
-                        "generation in progress"
-                    } else {
-                        "analysis current"
-                    }
-                ));
             });
         egui::CentralPanel::default().show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.selectable_value(&mut self.pane, Pane::Pilot, "Canonical ELR pilot");
-                ui.selectable_value(&mut self.pane, Pane::Tokens, "Tokens");
-                ui.selectable_value(&mut self.pane, Pane::Derivation, "Observer events");
-                ui.selectable_value(&mut self.pane, Pane::Tree, "Component tree");
-                ui.separator();
-                ui.label(format!("{} tokens | {} observations", self.analysis.tokens.len(), self.analysis.events.len()));
-                ui.add_sized(
-                    [220.0, 24.0],
-                    egui::TextEdit::singleline(&mut self.filter)
-                        .char_limit(128)
-                        .hint_text("Filter states, symbols, tokens, events"),
-                )
-                .on_hover_text("Filter components, symbols, lookahead and timeline labels");
+            ui.horizontal_wrapped(|ui| match self.mode {
+                WorkbenchMode::Grammar => {
+                    ui.selectable_value(&mut self.pane, Pane::Pilot, "Canonical ELR pilot");
+                    ui.selectable_value(&mut self.pane, Pane::Tokens, "Tokens");
+                    ui.selectable_value(&mut self.pane, Pane::Derivation, "Observer events");
+                    ui.selectable_value(&mut self.pane, Pane::Tree, "Component tree");
+                    ui.separator();
+                    ui.label(format!("{} tokens | {} observations", self.analysis.tokens.len(), self.analysis.events.len()));
+                    ui.add_sized(
+                        [220.0, 24.0],
+                        egui::TextEdit::singleline(&mut self.filter)
+                            .char_limit(128)
+                            .hint_text("Filter states, symbols, tokens, events"),
+                    )
+                    .on_hover_text("Filter components, symbols, lookahead and timeline labels");
+                }
+                WorkbenchMode::CSharp => {
+                    ui.selectable_value(&mut self.pane, Pane::Tokens, "Tokens");
+                    ui.selectable_value(&mut self.pane, Pane::Tree, "Structure");
+                    ui.selectable_value(&mut self.pane, Pane::Captures, "Captures / outline / folds");
+                    ui.selectable_value(&mut self.pane, Pane::Diagnostics, "Diagnostics");
+                    ui.selectable_value(&mut self.pane, Pane::Preview, "Preview diff");
+                    ui.separator();
+                    let token_count = self.analysis.csharp.as_ref().map_or(0, |analysis| analysis.tokens.len());
+                    ui.label(format!("{token_count} source tokens | revision {}", self.analyzed_revision));
+                }
             });
             ui.separator();
             if self.pending {
-                ui.colored_label(egui::Color32::YELLOW, "Generating current revision; previous results are not attributed to this definition.");
+                ui.colored_label(egui::Color32::YELLOW, "Analyzing current source revision; previous results are not attributed to this source.");
+            } else if self.mode == WorkbenchMode::CSharp {
+                if let Some(analysis) = self.analysis.csharp.as_ref() {
+                    if let Some(message) = &analysis.input_limit {
+                        ui.colored_label(egui::Color32::LIGHT_RED, message);
+                    } else if let Some(message) = &analysis.setup_error {
+                        ui.colored_label(egui::Color32::LIGHT_RED, format!("C# frontend setup failed: {message}"));
+                    } else {
+                        match analysis.parse_status {
+                            Some(csharp_modernize::ParseStatus::AcceptedSubset) => ui.colored_label(
+                                egui::Color32::LIGHT_GREEN,
+                                "Generated grammar accepted this complete C# subset input; compiler validity is not implied.",
+                            ),
+                            Some(csharp_modernize::ParseStatus::NotAccepted) => ui.colored_label(
+                                egui::Color32::YELLOW,
+                                "Not accepted by the current C# subset; this is not a claim that C# syntax is invalid.",
+                            ),
+                            Some(csharp_modernize::ParseStatus::NotAttempted) | None => ui.colored_label(
+                                egui::Color32::YELLOW,
+                                "C# parse not attempted for this source snapshot.",
+                            ),
+                        };
+                    }
+                }
             } else if let Some(diagnostic) = &self.analysis.diagnostic {
                 let (message, span) = match diagnostic {
                     Diagnostic::Grammar(message) | Diagnostic::Limit(message) => (message.clone(), None),
@@ -1574,6 +2473,22 @@ impl eframe::App for Workbench {
                     }
                 }
                 Pane::Tokens => {
+                    if self.mode == WorkbenchMode::CSharp {
+                        if let Some(analysis) = self.analysis.csharp.as_ref() {
+                            let selected = show_csharp_tokens(
+                                ui,
+                                analysis,
+                                self.selected_csharp_span,
+                                self.selected_csharp_token,
+                            );
+                            if let Some(index) = selected {
+                                self.select_csharp_token(index);
+                            }
+                        } else {
+                            ui.spinner();
+                            ui.label("Waiting for the shared C# frontend.");
+                        }
+                    } else {
                     ui.heading("Scanner output");
                     ui.label("Token identities and UTF-8 byte spans are from GlobalScanner; skipped whitespace is not emitted. Component selection highlights the token-span hull.");
                     let mut selected = None;
@@ -1595,6 +2510,7 @@ impl eframe::App for Workbench {
                         });
                     if let Some(index) = selected {
                         self.select_token(index);
+                    }
                     }
                 }
                 Pane::Derivation => {
@@ -1621,14 +2537,53 @@ impl eframe::App for Workbench {
                     if let Some(index) = selected { self.select_event(index); }
                 }
                 Pane::Tree => {
-                    ui.heading("Observed component derivation tree");
-                    if let Some(node) = show_derivation_tree(
-                        ui,
-                        &self.analysis,
-                        self.tree_selection,
-                        &mut self.expanded_tree_nodes,
-                    ) {
-                        self.select_tree_node(node);
+                    if self.mode == WorkbenchMode::CSharp {
+                        let selection = self.analysis.csharp.as_ref().and_then(|analysis| {
+                            show_csharp_tree(ui, analysis, self.selected_csharp_span)
+                        });
+                        if let Some((span, _token)) = selection {
+                            self.select_csharp_span(span);
+                        }
+                    } else {
+                        ui.heading("Observed component derivation tree");
+                        if let Some(node) = show_derivation_tree(
+                            ui,
+                            &self.analysis,
+                            self.tree_selection,
+                            &mut self.expanded_tree_nodes,
+                        ) {
+                            self.select_tree_node(node);
+                        }
+                    }
+                }
+                Pane::Captures => {
+                    if let Some(analysis) = self.analysis.csharp.as_ref() {
+                        let selection = show_csharp_captures(ui, analysis, self.selected_csharp_span);
+                        if let Some(span) = selection {
+                            self.select_csharp_span(span);
+                        }
+                    }
+                }
+                Pane::Diagnostics => {
+                    if let Some(analysis) = self.analysis.csharp.as_ref() {
+                        let selection = show_csharp_diagnostics(ui, analysis);
+                        if let Some(span) = selection {
+                            self.select_csharp_span(span);
+                        }
+                    }
+                }
+                Pane::Preview => {
+                    if let Some(analysis) = self.analysis.csharp.as_ref() {
+                        let selection = show_csharp_preview(
+                            ui,
+                            analysis,
+                            &self.input,
+                            self.selected_csharp_candidate,
+                        );
+                        if let Some(CSharpSelection::Candidate(index, span)) = selection {
+                            self.selected_csharp_candidate = Some(index);
+                            self.select_csharp_span(span);
+                        }
                     }
                 }
             }
@@ -2038,12 +2993,39 @@ mod tests {
             start: 0,
             end: "λ".len(),
         };
-        let job = syntax_layout(source, SourceSyntax::Input, Some(span));
+        let job = syntax_layout(source, SourceSyntax::Input, Some(span), None);
         assert_eq!(job.text, source);
         assert!(job
             .sections
             .iter()
             .any(|section| { section.format.background == egui::Color32::from_rgb(245, 184, 82) }));
+
+        let csharp = "// λ\nclass C {}";
+        let frontend = CSharpFrontend::new().expect("shared C# plans build");
+        let analysis = analyze_csharp(&frontend, csharp);
+        let highlights = csharp_highlights(&analysis);
+        let selected = ByteSpan {
+            start: "// ".len(),
+            end: "// λ".len(),
+        };
+        let job = syntax_layout(
+            csharp,
+            SourceSyntax::CSharp,
+            Some(TargetSpan {
+                start: selected.start,
+                end: selected.end,
+            }),
+            Some(&highlights),
+        );
+        assert_eq!(job.text, csharp);
+        assert!(job
+            .sections
+            .iter()
+            .any(|section| { section.format.background == egui::Color32::from_rgb(245, 184, 82) }));
+        assert!(job
+            .sections
+            .iter()
+            .any(|section| { section.format.color == egui::Color32::from_rgb(206, 154, 255) }));
     }
 
     #[test]
