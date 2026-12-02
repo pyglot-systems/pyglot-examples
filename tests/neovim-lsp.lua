@@ -4,7 +4,7 @@ vim.lsp.log.set_level("off")
 local plugin = dofile(root .. "/editors/neovim/pyglot-lsp.lua")
 local state = plugin.open_workbench("json", {
   root = root,
-  server = root .. "/target/debug/pyglot-lsp",
+  server = vim.env.PYGLOT_LSP_BIN or (root .. "/target/debug/pyglot-lsp"),
 })
 assert(vim.filetype.match({ filename = "example.pyglot" }) == "pyglot", ".pyglot filetype registration failed")
 assert(vim.filetype.match({ filename = "example.lex" }) == "pyglotlex", ".lex filetype registration failed")
@@ -77,7 +77,7 @@ end, "corrected grammar/input revisions did not clear diagnostics")
 
 local parens = plugin.open_workbench("parentheses", {
   root = root,
-  server = root .. "/target/debug/pyglot-lsp",
+  server = vim.env.PYGLOT_LSP_BIN or (root .. "/target/debug/pyglot-lsp"),
 })
 wait_for(function()
   local clients = vim.lsp.get_clients({ name = "pyglot-lsp" })
