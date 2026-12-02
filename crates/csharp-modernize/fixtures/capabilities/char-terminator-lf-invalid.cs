@@ -1,0 +1,2 @@
+class C { char X = '
+'; } }
