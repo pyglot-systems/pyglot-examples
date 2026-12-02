@@ -1,9 +1,164 @@
-axiom Declaration
-terminal IDENT
+# Progressive C# 12.0 subset. See the package README for authoritative spec links
+# and explicit exclusions. Every accepted file consumes this axiom through EOF.
+axiom CompilationUnit
+
+terminal IDENTIFIER
+terminal NUMBER
+terminal STRING_LITERAL
+terminal CHARACTER_LITERAL
+terminal INTERPOLATED_STRING
+terminal RAW_STRING_UNSUPPORTED
+terminal WHITESPACE
+terminal LINE_COMMENT
+terminal BLOCK_COMMENT
+terminal USING
+terminal NAMESPACE
+terminal CLASS
+terminal STRUCT
+terminal INTERFACE
+terminal RECORD
 terminal NEW
-terminal EQUALS
+terminal RETURN
+terminal IF
+terminal ELSE
+terminal WHILE
+terminal TRUE
+terminal FALSE
+terminal NULL
+terminal PUBLIC
+terminal PRIVATE
+terminal PROTECTED
+terminal INTERNAL
+terminal STATIC
+terminal READONLY
+terminal SEALED
+terminal VIRTUAL
+terminal OVERRIDE
+terminal ABSTRACT
+terminal PARTIAL
+terminal ASYNC
+terminal CONST
+terminal VOID
+terminal BOOL
+terminal BYTE
+terminal CHAR
+terminal DECIMAL
+terminal DOUBLE
+terminal FLOAT
+terminal INT
+terminal LONG
+terminal OBJECT
+terminal SBYTE
+terminal SHORT
+terminal STRING
+terminal UINT
+terminal ULONG
+terminal USHORT
+terminal GET
+terminal SET
+terminal INIT
+terminal ARROW
+terminal EQUAL_EQUAL
+terminal NOT_EQUAL
+terminal LESS_EQUAL
+terminal GREATER_EQUAL
+terminal AND_AND
+terminal OR_OR
+terminal PLUS_PLUS
+terminal MINUS_MINUS
+terminal PLUS_EQUAL
+terminal MINUS_EQUAL
+terminal STAR_EQUAL
+terminal SLASH_EQUAL
+terminal LBRACE
+terminal RBRACE
 terminal LPAREN
 terminal RPAREN
+terminal LBRACKET
+terminal RBRACKET
 terminal SEMICOLON
+terminal COMMA
+terminal DOT
+terminal COLON
+terminal QUESTION
+terminal EQUALS
+terminal PLUS
+terminal MINUS
+terminal STAR
+terminal SLASH
+terminal PERCENT
+terminal BANG
+terminal AMPERSAND
+terminal PIPE
+terminal LESS
+terminal GREATER
+terminal TILDE
+terminal HASH
 
-Declaration = IDENT IDENT EQUALS NEW IDENT LPAREN RPAREN SEMICOLON
+# A file-scoped namespace and top-level statements are separate compilation-unit forms.
+CompilationUnit = UsingDirective* (FileScopedNamespace | TopLevelContent)
+TopLevelContent = Statement* NamespaceMember*
+FileScopedNamespace = NAMESPACE QualifiedName SEMICOLON UsingDirective* TypeDeclaration*
+
+UsingDirective = USING QualifiedName SEMICOLON
+NamespaceMember = NamespaceDeclaration | TypeDeclaration
+NamespaceDeclaration = NAMESPACE QualifiedName LBRACE UsingDirective* NamespaceMember* RBRACE
+
+TypeDeclaration = Modifiers? TypeKind IdentifierName BaseList? LBRACE MemberDeclaration* RBRACE
+TypeKind = CLASS | STRUCT | INTERFACE | RECORD (STRUCT)?
+BaseList = COLON QualifiedName (COMMA QualifiedName)*
+Modifiers = Modifier+
+Modifier = PUBLIC | PRIVATE | PROTECTED | INTERNAL | STATIC | READONLY | SEALED | VIRTUAL | OVERRIDE | ABSTRACT | PARTIAL | ASYNC
+
+MemberDeclaration = Modifiers? (VoidMethodDeclaration | TypedMember)
+VoidMethodDeclaration = VOID IdentifierName MethodDeclaration
+TypedMember = TypeName IdentifierName TypedMemberTail
+TypedMemberTail = FieldDeclaration | PropertyDeclaration | MethodDeclaration
+FieldDeclaration = (EQUALS Expression)? (COMMA VariableDeclarator)* SEMICOLON
+VariableDeclarator = IdentifierName (EQUALS Expression)?
+PropertyDeclaration = LBRACE AccessorDeclaration+ RBRACE
+AccessorDeclaration = (GET | SET | INIT) SEMICOLON
+MethodDeclaration = ParameterList MethodBody
+MethodBody = Block | SEMICOLON
+ParameterList = LPAREN ParameterSequence? RPAREN
+ParameterSequence = Parameter (COMMA Parameter)*
+Parameter = TypeName IdentifierName
+
+Block = LBRACE Statement* RBRACE
+Statement = LocalDeclarationStatement | ReturnStatement | IfStatement | WhileStatement | ExpressionStatement | Block
+LocalDeclarationStatement = LocalVariableDeclaration SEMICOLON
+LocalVariableDeclaration = TypeName VariableDeclarator (COMMA VariableDeclarator)*
+ReturnStatement = RETURN Expression? SEMICOLON
+IfStatement = IF LPAREN Expression RPAREN Block (ELSE Block)?
+WhileStatement = WHILE LPAREN Expression RPAREN Block
+ExpressionStatement = Expression SEMICOLON
+
+TypeName = PredefinedType | IDENTIFIER
+QualifiedName = IDENTIFIER (DOT IDENTIFIER)*
+IdentifierName = IDENTIFIER
+PredefinedType = BOOL | BYTE | CHAR | DECIMAL | DOUBLE | FLOAT | INT | LONG | OBJECT | SBYTE | SHORT | STRING | UINT | ULONG | USHORT
+
+Expression = AssignmentExpression
+AssignmentExpression = ConditionalExpression (AssignmentOperator AssignmentExpression)?
+AssignmentOperator = EQUALS | PLUS_EQUAL | MINUS_EQUAL | STAR_EQUAL | SLASH_EQUAL
+ConditionalExpression = LogicalOrExpression (QUESTION Expression COLON ConditionalExpression)?
+LogicalOrExpression = LogicalAndExpression (OR_OR LogicalAndExpression)*
+LogicalAndExpression = EqualityExpression (AND_AND EqualityExpression)*
+EqualityExpression = RelationalExpression ((EQUAL_EQUAL | NOT_EQUAL) RelationalExpression)*
+RelationalExpression = AdditiveExpression ((LESS | LESS_EQUAL | GREATER | GREATER_EQUAL) AdditiveExpression)*
+AdditiveExpression = MultiplicativeExpression ((PLUS | MINUS) MultiplicativeExpression)*
+MultiplicativeExpression = UnaryExpression ((STAR | SLASH | PERCENT) UnaryExpression)*
+UnaryExpression = (BANG | PLUS | MINUS | TILDE) UnaryExpression | PostfixExpression
+PostfixExpression = PrimaryExpression PostfixPart*
+PostfixPart = DOT IdentifierName | ArgumentList | PLUS_PLUS | MINUS_MINUS
+PrimaryExpression = ObjectCreationExpression | TargetTypedNewExpression | ParenthesizedExpression | LiteralExpression | IdentifierName
+ParenthesizedExpression = LPAREN Expression RPAREN
+ObjectCreationExpression = NEW TypeName ArgumentList ObjectInitializer?
+TargetTypedNewExpression = NEW LPAREN ArgumentSequence? RPAREN ObjectInitializer?
+ObjectInitializer = LBRACE InitializerSequence? RBRACE
+InitializerSequence = Initializer (COMMA Initializer)*
+Initializer = (IdentifierName COLON)? Expression
+ArgumentList = LPAREN ArgumentSequence? RPAREN
+ArgumentSequence = Argument (COMMA Argument)*
+Argument = Expression
+LiteralExpression = NUMBER | STRING_LITERAL | CHARACTER_LITERAL | TRUE | FALSE | NULL

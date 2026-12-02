@@ -1,0 +1,33 @@
+# Left-factored equivalent member shape: parse the shared type/name prefix once,
+# then select the method/property/field tail from the next significant token.
+axiom CompilationUnit
+terminal IDENTIFIER
+terminal CLASS
+terminal INT
+terminal STRING
+terminal VOID
+terminal LBRACE
+terminal RBRACE
+terminal SEMICOLON
+terminal LPAREN
+terminal RPAREN
+terminal COMMA
+terminal GET
+terminal SET
+CompilationUnit = TypeDeclaration
+TypeDeclaration = CLASS IDENTIFIER LBRACE MemberDeclaration* RBRACE
+MemberDeclaration = VoidMethodDeclaration | TypedMember
+VoidMethodDeclaration = VOID IdentifierName MethodDeclaration
+TypedMember = TypeName IdentifierName TypedMemberTail
+TypedMemberTail = FieldDeclaration | PropertyDeclaration | MethodDeclaration
+FieldDeclaration = SEMICOLON
+PropertyDeclaration = LBRACE AccessorDeclaration+ RBRACE
+AccessorDeclaration = GET SEMICOLON | SET SEMICOLON
+MethodDeclaration = ParameterList Block
+Block = LBRACE RBRACE
+ParameterList = LPAREN ParameterSequence? RPAREN
+ParameterSequence = Parameter (COMMA Parameter)*
+Parameter = TypeName IdentifierName
+TypeName = PredefinedType | IDENTIFIER
+IdentifierName = IDENTIFIER
+PredefinedType = INT | STRING

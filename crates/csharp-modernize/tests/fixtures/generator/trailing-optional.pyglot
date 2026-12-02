@@ -1,0 +1,9 @@
+# Bounded generator case: optional trailing separator after a repeated sequence.
+# The source is accepted by the grammar source reader but its current lowering
+# asks for determinization; this output is not an ambiguity classification.
+axiom Sequence
+terminal IDENTIFIER
+terminal COMMA
+Sequence = InitializerSequence
+InitializerSequence = Item (COMMA Item)* COMMA?
+Item = IDENTIFIER
