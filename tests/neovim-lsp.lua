@@ -1,5 +1,9 @@
 local root = vim.fn.getcwd()
-vim.env.XDG_STATE_HOME = root .. "/target/pyglot-nvim-lsp-state"
+local state_home = root .. "/target/pyglot-nvim-state"
+assert(vim.env.XDG_STATE_HOME == state_home,
+  "launch Neovim with XDG_STATE_HOME set in the parent shell to " .. state_home)
+assert(vim.fn.stdpath("state") == state_home .. "/nvim",
+  "Neovim state path did not use the isolated parent XDG_STATE_HOME")
 vim.lsp.log.set_level("off")
 local plugin = dofile(root .. "/editors/neovim/pyglot-lsp.lua")
 local state = plugin.open_workbench("json", {
@@ -87,5 +91,7 @@ client = client_for(parens.input_buf)
 local paren_symbols = request(parens.input_buf, "textDocument/documentSymbol")
 assert(#paren_symbols > 0 and paren_symbols[1].name == "Document", "parentheses parse tree was not returned")
 
+assert(vim.fn.filereadable(root .. "/nvim.log") == 0,
+  "Neovim wrote a fallback nvim.log into the checkout")
 print("Pyglot persistent LSP Neovim smoke test passed")
 vim.cmd("qa!")
