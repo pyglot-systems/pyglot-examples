@@ -1,0 +1,5 @@
+machine unsupported_token {
+  state idle;
+  initial idle;
+  @
+}

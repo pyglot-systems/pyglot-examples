@@ -1,0 +1,20 @@
+# Small state-machine configuration language. The component boundaries are
+# stable structural units; state-name resolution is deliberately semantic.
+axiom Machine
+terminal MACHINE
+terminal IDENTIFIER
+terminal LBRACE
+terminal RBRACE
+terminal STATE
+terminal INITIAL
+terminal TRANSITION
+terminal ARROW
+terminal ON
+terminal SEMICOLON
+
+Machine = MACHINE IDENTIFIER LBRACE Members RBRACE
+Members = Member*
+Member = StateDecl | InitialDecl | TransitionDecl
+StateDecl = STATE IDENTIFIER SEMICOLON
+InitialDecl = INITIAL IDENTIFIER SEMICOLON
+TransitionDecl = TRANSITION IDENTIFIER ARROW IDENTIFIER ON IDENTIFIER SEMICOLON

@@ -1,0 +1,7 @@
+machine duplicate_transition {
+  state locked;
+  state unlocked;
+  initial locked;
+  transition locked -> unlocked on coin;
+  transition locked -> unlocked on coin;
+}
