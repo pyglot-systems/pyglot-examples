@@ -1,0 +1,30 @@
+# Minimal failed grammar: three alternatives repeat the common type/name prefix.
+# ParserPlan::build reports ShiftReduce on IDENTIFIER; this is generator evidence,
+# not by itself a proof that the recognized language is ambiguous.
+axiom CompilationUnit
+terminal IDENTIFIER
+terminal CLASS
+terminal INT
+terminal STRING
+terminal VOID
+terminal LBRACE
+terminal RBRACE
+terminal SEMICOLON
+terminal LPAREN
+terminal RPAREN
+terminal COMMA
+terminal GET
+terminal SET
+CompilationUnit = TypeDeclaration
+TypeDeclaration = CLASS IDENTIFIER LBRACE MemberDeclaration* RBRACE
+MemberDeclaration = FieldDeclaration | PropertyDeclaration | MethodDeclaration
+FieldDeclaration = TypeName IDENTIFIER SEMICOLON
+PropertyDeclaration = TypeName IDENTIFIER LBRACE AccessorDeclaration+ RBRACE
+AccessorDeclaration = GET SEMICOLON | SET SEMICOLON
+MethodDeclaration = ReturnType IDENTIFIER ParameterList LBRACE RBRACE
+ReturnType = TypeName | VOID
+ParameterList = LPAREN ParameterSequence? RPAREN
+ParameterSequence = Parameter (COMMA Parameter)*
+Parameter = TypeName IDENTIFIER
+TypeName = PredefinedType | IDENTIFIER
+PredefinedType = INT | STRING

@@ -1,0 +1,9 @@
+# Equivalent sequence language with an optional trailing comma, factored into
+# one comma-tail step so the generated parser does not need determinization.
+axiom Sequence
+terminal IDENTIFIER
+terminal COMMA
+Sequence = InitializerSequence
+InitializerSequence = Item CommaTail?
+CommaTail = COMMA InitializerSequence?
+Item = IDENTIFIER
