@@ -1,0 +1,25 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Build pyglot-lsp",
+      "type": "shell",
+      "command": "cargo build --locked -p pyglot-lab --features lsp --bin pyglot-lsp",
+      "options": {"cwd": "${workspaceFolder}/../.."},
+      "problemMatcher": "$rustc"
+    },
+    {
+      "label": "Compile VS Code extension",
+      "type": "shell",
+      "command": "npm run compile",
+      "options": {"cwd": "${workspaceFolder}"},
+      "problemMatcher": "$tsc"
+    },
+    {
+      "label": "Build Pyglot LSP and extension",
+      "dependsOrder": "sequence",
+      "dependsOn": ["Build pyglot-lsp", "Compile VS Code extension"],
+      "problemMatcher": []
+    }
+  ]
+}

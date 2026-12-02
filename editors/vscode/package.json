@@ -1,0 +1,80 @@
+{
+  "name": "pyglot-vscode",
+  "displayName": "Pyglot Language Support",
+  "description": "A thin VS Code client for the Rust pyglot-lsp server.",
+  "publisher": "pyglot-systems",
+  "version": "0.1.0",
+  "license": "MIT OR Apache-2.0",
+  "engines": {
+    "vscode": "^1.82.0"
+  },
+  "main": "./out/extension.js",
+  "activationEvents": [
+    "onLanguage:json",
+    "onLanguage:parentheses",
+    "onLanguage:pyglot-grammar",
+    "onLanguage:pyglot-lexer",
+    "onLanguage:csharp",
+    "workspaceContains:crates/pyglot-lab/languages.json"
+  ],
+  "categories": [
+    "Programming Languages"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "parentheses",
+        "aliases": ["Pyglot Parentheses"],
+        "extensions": [".paren"],
+        "configuration": "./language-configuration-parentheses.json"
+      },
+      {
+        "id": "pyglot-grammar",
+        "aliases": ["Pyglot Grammar"],
+        "extensions": [".pyglot"],
+        "configuration": "./language-configuration-grammar.json"
+      },
+      {
+        "id": "pyglot-lexer",
+        "aliases": ["Pyglot Lexer"],
+        "extensions": [".lex"],
+        "configuration": "./language-configuration-lexer.json"
+      }
+    ],
+    "configuration": {
+      "title": "Pyglot",
+      "properties": {
+        "pyglot.server.path": {
+          "type": "string",
+          "default": "",
+          "description": "Optional path to pyglot-lsp; when empty, use <definitionRoot>/target/debug/pyglot-lsp."
+        },
+        "pyglot.server.definitionRoot": {
+          "type": "string",
+          "default": "",
+          "description": "Examples checkout containing languages.json and its grammar/lexer files; empty uses the first workspace folder."
+        },
+        "pyglot.server.manifest": {
+          "type": "string",
+          "default": "crates/pyglot-lab/languages.json",
+          "description": "Manifest path, resolved relative to the definition root unless absolute."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -w -p ./",
+    "smoke": "node ./scripts/smoke.mjs",
+    "test": "npm run compile && npm run smoke",
+    "vscode:prepublish": "npm run compile"
+  },
+  "dependencies": {
+    "vscode-languageclient": "9.0.1"
+  },
+  "devDependencies": {
+    "@types/node": "22.15.30",
+    "@types/vscode": "1.82.0",
+    "typescript": "5.9.3"
+  }
+}
