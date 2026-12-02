@@ -1,0 +1,5 @@
+machine unknown_source {
+  state idle;
+  initial idle;
+  transition ghost -> idle on arrive;
+}

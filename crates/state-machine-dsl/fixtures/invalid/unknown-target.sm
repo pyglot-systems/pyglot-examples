@@ -1,0 +1,5 @@
+machine unknown_target {
+  state idle;
+  initial idle;
+  transition idle -> missing on depart;
+}

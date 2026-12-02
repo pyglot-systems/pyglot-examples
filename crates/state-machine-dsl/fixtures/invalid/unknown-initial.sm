@@ -1,0 +1,4 @@
+machine unknown_initial {
+  state idle;
+  initial ghost;
+}

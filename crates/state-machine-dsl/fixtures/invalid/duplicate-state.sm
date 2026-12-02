@@ -1,0 +1,5 @@
+machine duplicate_state {
+  state idle;
+  state idle;
+  initial idle;
+}
