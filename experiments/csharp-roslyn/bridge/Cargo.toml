@@ -1,0 +1,9 @@
+[package]
+name = "csharp-roslyn-bridge"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+csharp-modernize = { path = "../../../crates/csharp-modernize" }
