@@ -16,6 +16,7 @@ use pyglot::parser::{
 };
 use pyglot::pilot::token::TargetSpan;
 use pyglot::pilot::types::{NoTokenCause, TokenSource};
+use pyglot::structural::{StructuralPlan, StructuralSchema};
 use serde::Serialize;
 
 /// Half-open UTF-8 byte range in the exact source string passed to the analysis API.
@@ -138,6 +139,7 @@ struct CompiledLanguage {
     plan_revision: u64,
     parser: ParserPlan,
     scanner: GlobalScannerPlan,
+    structural_schema: Option<StructuralSchema>,
 }
 
 struct CompiledScanner {
@@ -342,6 +344,26 @@ impl DefinitionCache {
         clip_inspection_to_source(&mut report, source.len());
         report.events.clear();
         report
+    }
+
+    /// Return the schema for the currently valid definition, preparing it on first request.
+    ///
+    /// Preparation is lazy because it needs a temporary `StructuralPlan` borrowed from the parser:
+    /// the schema is cloned out of that plan so the cache stays acyclic, and a consumer that never
+    /// asks for query feedback pays nothing for it. The cloned schema travels with the compiled plan
+    /// it came from, so rebuilding a definition or restoring a last-good plan can never pair one
+    /// plan's names with another plan's schema. Invalid current definitions intentionally expose no
+    /// last-good schema. This query-only metadata path does not inspect or parse any target document.
+    pub fn structural_schema(&mut self, language: &str) -> Option<&StructuralSchema> {
+        let compiled = self.languages.get_mut(language)?.current.as_mut()?;
+        if compiled.structural_schema.is_none() {
+            let schema = {
+                let structural = StructuralPlan::new(&compiled.parser);
+                structural.schema().clone()
+            };
+            compiled.structural_schema = Some(schema);
+        }
+        compiled.structural_schema.as_ref()
     }
 
     /// Return the current revision, plan availability, generation counters, and diagnostics.
@@ -582,6 +604,7 @@ fn compile_language(
             plan_revision,
             parser,
             scanner,
+            structural_schema: None,
         }),
         (parser, scanner) => Err(CompileFailure {
             diagnostics,
