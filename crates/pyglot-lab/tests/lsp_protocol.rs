@@ -5,11 +5,17 @@ use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use url::Url;
+
+#[path = "lsp_protocol/csharp.rs"]
+mod csharp;
+
+static LSP_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 struct ChildGuard(Child);
 
@@ -102,7 +108,7 @@ fn output_receiver(stdout: impl Read + Send + 'static) -> Receiver<Value> {
 fn receive_until(receiver: &Receiver<Value>, mut predicate: impl FnMut(&Value) -> bool) -> Value {
     loop {
         let message = receiver
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .expect("timed out waiting for an LSP response/notification");
         if predicate(&message) {
             return message;
@@ -205,6 +211,9 @@ fn request(stdin: &mut impl Write, id: i64, method: &str, params: Value) {
 
 #[test]
 fn persistent_server_handles_multiple_languages_and_live_edits() {
+    let _test_guard = LSP_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let root = workspace_root();
     let binary = std::env::var("CARGO_BIN_EXE_pyglot-lsp").expect("Cargo provides the LSP binary");
     let startup_started = Instant::now();

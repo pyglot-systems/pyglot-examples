@@ -3,6 +3,12 @@ use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+use csharp_modernize::{
+    ByteSpan as CSharpByteSpan, CSharpFrontend, CoverageIssue, CoverageIssueKind,
+    Diagnostic as CSharpDiagnostic, DiagnosticSeverity as CSharpDiagnosticSeverity,
+    LexStatus as CSharpLexStatus, OutlineSymbol, ParseReport as CSharpParseReport,
+    ParseStatus as CSharpParseStatus, SymbolKind as CSharpSymbolKind, TokenClass,
+};
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, RequestId, Response};
 use lsp_types::{
     Diagnostic, DiagnosticSeverity, Position, PublishDiagnosticsParams, Range, SymbolKind, Uri,
@@ -41,6 +47,8 @@ const BASE_TOKEN_TYPES: &[&str] = &[
     "decorator",
 ];
 
+const CSHARP_LANGUAGE_ID: &str = "csharp";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PositionEncoding {
     Utf8,
@@ -62,6 +70,14 @@ impl PositionEncoding {
             Self::Utf8 => text.len() as u32,
             Self::Utf16 => text.encode_utf16().count() as u32,
             Self::Utf32 => text.chars().count() as u32,
+        }
+    }
+
+    fn character_width(self, character: char) -> u32 {
+        match self {
+            Self::Utf8 => character.len_utf8() as u32,
+            Self::Utf16 => character.len_utf16() as u32,
+            Self::Utf32 => 1,
         }
     }
 }
@@ -89,6 +105,15 @@ struct Manifest {
     languages: Vec<LanguageConfig>,
     #[serde(default)]
     description_languages: DescriptionLanguages,
+    #[serde(default)]
+    csharp: Option<CSharpLanguageConfig>,
+}
+
+#[derive(Clone, Deserialize)]
+struct CSharpLanguageConfig {
+    extensions: Vec<String>,
+    #[serde(default)]
+    language_version: Option<u16>,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -146,6 +171,8 @@ struct Workspace {
     next_refresh_id: i32,
     languages: HashMap<String, LanguageState>,
     cache: DefinitionCache,
+    csharp_config: Option<CSharpLanguageConfig>,
+    csharp_frontend: Option<CSharpFrontend>,
     documents: HashMap<String, OpenDocument>,
     inspections: HashMap<String, InspectionReport>,
 }
@@ -167,11 +194,30 @@ impl Workspace {
                 }
             }
         }
+        if let Some(config) = &manifest.csharp {
+            if !ids.insert(CSHARP_LANGUAGE_ID.to_owned()) {
+                return Err(format!("language id {CSHARP_LANGUAGE_ID:?} is reserved").into());
+            }
+            if config.extensions.is_empty() {
+                return Err("C# manifest entry must declare at least one extension".into());
+            }
+            if config.language_version == Some(0) {
+                return Err("C# language_version must be a positive version or null".into());
+            }
+            for extension in &config.extensions {
+                if !extensions.insert(extension.clone()) {
+                    return Err(format!("duplicate input extension {extension:?}").into());
+                }
+            }
+        }
         let mut token_types = BASE_TOKEN_TYPES
             .iter()
             .map(|token_type| (*token_type).to_owned())
             .collect::<Vec<_>>();
         let mut token_modifiers = BTreeSet::new();
+        if manifest.csharp.is_some() {
+            token_modifiers.insert("declaration".to_owned());
+        }
         for config in &manifest.languages {
             for token_type in config.highlights.token_types() {
                 if !token_types.contains(&token_type) {
@@ -185,6 +231,15 @@ impl Workspace {
                 "highlight mappings exceed the 32 LSP semantic-token modifier limit".into(),
             );
         }
+        let csharp_config = manifest.csharp;
+        let csharp_frontend = if csharp_config.is_some() {
+            Some(
+                CSharpFrontend::new()
+                    .map_err(|error| std::io::Error::other(format!("C# frontend: {error}")))?,
+            )
+        } else {
+            None
+        };
         let mut workspace = Self {
             position_encoding: PositionEncoding::Utf16,
             token_types,
@@ -194,6 +249,8 @@ impl Workspace {
             next_refresh_id: -1,
             languages: HashMap::new(),
             cache: DefinitionCache::default(),
+            csharp_config,
+            csharp_frontend,
             documents: HashMap::new(),
             inspections: HashMap::new(),
         };
@@ -234,6 +291,16 @@ impl Workspace {
             }
         }
         let extension = path.extension().and_then(|value| value.to_str());
+        if self.csharp_config.as_ref().is_some_and(|config| {
+            extension.is_some_and(|extension| {
+                config
+                    .extensions
+                    .iter()
+                    .any(|candidate| candidate == extension)
+            })
+        }) {
+            return Some((CSHARP_LANGUAGE_ID.to_owned(), DocumentRole::Target));
+        }
         for (id, language) in &self.languages {
             if extension.is_some_and(|extension| {
                 language
@@ -541,6 +608,21 @@ impl Workspace {
         let Some(document) = self.documents.get(key) else {
             return Ok(());
         };
+        if document.language == CSHARP_LANGUAGE_ID {
+            let report = self
+                .csharp_frontend
+                .as_ref()
+                .expect("C# documents require an enabled frontend")
+                .parse(&document.text);
+            let diagnostics = csharp_lsp_diagnostics(&report, self.position_encoding);
+            publish_diagnostics(
+                connection,
+                document.uri.clone(),
+                Some(document.version),
+                diagnostics,
+            )?;
+            return Ok(());
+        }
         let is_description = document.language == self.description_languages.grammar
             || document.language == self.description_languages.lexer;
         let report = if is_description {
@@ -591,10 +673,19 @@ impl Workspace {
     }
 
     fn document_symbols(&self, uri: &str) -> Value {
-        let Some(report) = self.inspections.get(uri) else {
+        let Some(document) = self.documents.get(uri) else {
             return json!([]);
         };
-        let Some(document) = self.documents.get(uri) else {
+        if document.language == CSHARP_LANGUAGE_ID {
+            let frontend = self
+                .csharp_frontend
+                .as_ref()
+                .expect("C# documents require an enabled frontend");
+            let report = frontend.parse(&document.text);
+            let symbols = frontend.outline_symbols(&report);
+            return csharp_document_symbols(&symbols, &document.text, self.position_encoding);
+        }
+        let Some(report) = self.inspections.get(uri) else {
             return json!([]);
         };
         if !report.accepted {
@@ -610,10 +701,30 @@ impl Workspace {
     }
 
     fn semantic_tokens(&self, uri: &str) -> Value {
-        let Some(report) = self.inspections.get(uri) else {
+        let Some(document) = self.documents.get(uri) else {
             return json!({ "data": [] });
         };
-        let Some(document) = self.documents.get(uri) else {
+        if document.language == CSHARP_LANGUAGE_ID {
+            let frontend = self
+                .csharp_frontend
+                .as_ref()
+                .expect("C# documents require an enabled frontend");
+            let report = frontend.parse(&document.text);
+            let symbols = if report.status == CSharpParseStatus::AcceptedSubset {
+                frontend.outline_symbols(&report)
+            } else {
+                Vec::new()
+            };
+            return csharp_semantic_tokens(
+                &report,
+                &symbols,
+                &document.text,
+                self.position_encoding,
+                &self.token_types,
+                &self.token_modifiers,
+            );
+        }
+        let Some(report) = self.inspections.get(uri) else {
             return json!({ "data": [] });
         };
         let Some(language) = self.languages.get(&report.language) else {
@@ -672,6 +783,142 @@ impl Workspace {
         }
         json!({ "data": data })
     }
+
+    fn folding_ranges(&self, uri: &str) -> Value {
+        let Some(document) = self.documents.get(uri) else {
+            return json!([]);
+        };
+        if document.language == CSHARP_LANGUAGE_ID {
+            let frontend = self
+                .csharp_frontend
+                .as_ref()
+                .expect("C# documents require an enabled frontend");
+            let report = frontend.parse(&document.text);
+            let ranges = frontend.folding_ranges(&report);
+            return csharp_folding_ranges(&ranges, &document.text, self.position_encoding);
+        }
+        let Some(report) = self.inspections.get(uri) else {
+            return json!([]);
+        };
+        if !report.accepted {
+            return json!([]);
+        }
+        generic_folding_ranges(&report.structure, &document.text, self.position_encoding)
+    }
+
+    fn code_actions(&self, params: &Value) -> Value {
+        let Ok(uri) = request_uri(params) else {
+            return json!([]);
+        };
+        let Some(document) = self.documents.get(uri.as_str()) else {
+            return json!([]);
+        };
+        if document.language != CSHARP_LANGUAGE_ID {
+            return json!([]);
+        }
+        let Some(config) = self.csharp_config.as_ref() else {
+            return json!([]);
+        };
+        if config.language_version.is_some_and(|version| version < 9) {
+            return json!([]);
+        }
+        let Some(request_range) = params
+            .get("range")
+            .cloned()
+            .and_then(|value| serde_json::from_value::<Range>(value).ok())
+        else {
+            return json!([]);
+        };
+        let only = params
+            .pointer("/context/only")
+            .and_then(Value::as_array)
+            .map(|kinds| kinds.iter().filter_map(Value::as_str).collect::<Vec<_>>())
+            .unwrap_or_default();
+        let action_kind = "refactor.rewrite";
+        if !only.is_empty()
+            && !only
+                .iter()
+                .any(|kind| action_kind == *kind || action_kind.starts_with(&format!("{kind}.")))
+        {
+            return json!([]);
+        }
+        let frontend = self
+            .csharp_frontend
+            .as_ref()
+            .expect("C# documents require an enabled frontend");
+        let report = frontend.parse(&document.text);
+        let candidates = frontend.modernization_candidates(&report);
+        csharp_code_actions(
+            candidates,
+            &document.uri,
+            document.version,
+            &document.text,
+            self.position_encoding,
+            config.language_version,
+            &request_range,
+        )
+    }
+
+    fn csharp_status(&self, uri: &str) -> Value {
+        let Some(document) = self.documents.get(uri) else {
+            return Value::Null;
+        };
+        if document.language != CSHARP_LANGUAGE_ID {
+            return Value::Null;
+        }
+        let frontend = self
+            .csharp_frontend
+            .as_ref()
+            .expect("C# documents require an enabled frontend");
+        let report = frontend.parse(&document.text);
+        json!({
+            "uri": document.uri,
+            "documentVersion": document.version,
+            "lexStatus": csharp_lex_status_name(report.lex.status),
+            "parseStatus": csharp_parse_status_name(report.status),
+            "csharpSyntaxValidity": "not_checked",
+            "semanticAnalysis": "not_performed",
+            "diagnosticCodes": report.lex.diagnostics.iter().chain(&report.diagnostics)
+                .map(|diagnostic| diagnostic.code.as_str()).collect::<Vec<_>>(),
+            "coverageIssueCodes": report.coverage_issues.iter()
+                .map(|issue| issue.code.as_str()).collect::<Vec<_>>()
+        })
+    }
+
+    fn syntax_navigation(&self, params: &Value) -> Value {
+        let Ok(uri) = request_uri(params) else {
+            return Value::Null;
+        };
+        let Some(document) = self.documents.get(uri.as_str()) else {
+            return Value::Null;
+        };
+        if document.language != CSHARP_LANGUAGE_ID {
+            return Value::Null;
+        }
+        let Some(position) = params
+            .get("position")
+            .cloned()
+            .and_then(|value| serde_json::from_value::<Position>(value).ok())
+        else {
+            return Value::Null;
+        };
+        let frontend = self
+            .csharp_frontend
+            .as_ref()
+            .expect("C# documents require an enabled frontend");
+        let report = frontend.parse(&document.text);
+        let byte_offset =
+            byte_offset_for_position(&document.text, position, self.position_encoding);
+        let Some(target) = frontend.navigate_syntax(&report, byte_offset) else {
+            return Value::Null;
+        };
+        json!({
+            "uri": document.uri,
+            "documentVersion": document.version,
+            "component": target.component,
+            "range": range_for_csharp_span(&document.text, target.span, self.position_encoding)
+        })
+    }
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
@@ -702,6 +949,15 @@ fn run() -> Result<(), Box<dyn Error>> {
         "positionEncoding": position_encoding.name(),
         "textDocumentSync": { "openClose": true, "change": 1 },
         "documentSymbolProvider": true,
+        "foldingRangeProvider": true,
+        "codeActionProvider": {
+            "codeActionKinds": ["refactor.rewrite"],
+            "resolveProvider": false
+        },
+        "experimental": {
+            "pyglotCsharpStatus": true,
+            "pyglotSyntaxNavigation": true
+        },
         "semanticTokensProvider": {
             "legend": {
                 "tokenTypes": &workspace.token_types,
@@ -797,6 +1053,16 @@ fn handle_request(
             let uri = request_uri(&request.params)?;
             Some(workspace.semantic_tokens(uri.as_str()))
         }
+        "textDocument/foldingRange" => {
+            let uri = request_uri(&request.params)?;
+            Some(workspace.folding_ranges(uri.as_str()))
+        }
+        "textDocument/codeAction" => Some(workspace.code_actions(&request.params)),
+        "pyglot/csharpStatus" => {
+            let uri = request_uri(&request.params)?;
+            Some(workspace.csharp_status(uri.as_str()))
+        }
+        "pyglot/syntaxNavigation" => Some(workspace.syntax_navigation(&request.params)),
         _ => None,
     };
     match result {
@@ -949,6 +1215,503 @@ fn byte_position(text: &str, byte_offset: usize, encoding: PositionEncoding) -> 
     Position::new(line, encoding.column(current_line))
 }
 
+fn csharp_lsp_diagnostics(
+    report: &CSharpParseReport<'_>,
+    encoding: PositionEncoding,
+) -> Vec<Diagnostic> {
+    let mut diagnostics = report
+        .lex
+        .diagnostics
+        .iter()
+        .chain(&report.diagnostics)
+        .filter_map(|diagnostic| csharp_diagnostic_to_lsp(diagnostic, report.source, encoding))
+        .collect::<Vec<_>>();
+    diagnostics.extend(
+        report
+            .coverage_issues
+            .iter()
+            .filter_map(|issue| csharp_coverage_to_lsp(issue, report.source, encoding)),
+    );
+    diagnostics
+}
+
+fn csharp_severity(severity: CSharpDiagnosticSeverity) -> DiagnosticSeverity {
+    match severity {
+        CSharpDiagnosticSeverity::Error => DiagnosticSeverity::ERROR,
+        CSharpDiagnosticSeverity::Warning => DiagnosticSeverity::WARNING,
+        CSharpDiagnosticSeverity::Information => DiagnosticSeverity::INFORMATION,
+    }
+}
+
+fn csharp_diagnostic_to_lsp(
+    diagnostic: &CSharpDiagnostic,
+    source: &str,
+    encoding: PositionEncoding,
+) -> Option<Diagnostic> {
+    let span = diagnostic.span?;
+    Some(Diagnostic::new(
+        range_for_csharp_span(source, span, encoding),
+        Some(csharp_severity(diagnostic.severity)),
+        Some(lsp_types::NumberOrString::String(
+            diagnostic.code.as_str().to_owned(),
+        )),
+        Some("Pyglot C# subset".into()),
+        diagnostic.message.clone(),
+        None,
+        None,
+    ))
+}
+
+fn csharp_coverage_to_lsp(
+    issue: &CoverageIssue,
+    source: &str,
+    encoding: PositionEncoding,
+) -> Option<Diagnostic> {
+    let span = issue.span?;
+    let message = match issue.kind {
+        CoverageIssueKind::KnownUnsupportedSyntax => {
+            "recognized C# syntax is outside the current frontend coverage"
+        }
+        CoverageIssueKind::SubsetMismatch => {
+            "the current C# subset did not accept this input; C# syntax validity was not checked"
+        }
+    };
+    Some(Diagnostic::new(
+        range_for_csharp_span(source, span, encoding),
+        Some(csharp_severity(issue.severity)),
+        Some(lsp_types::NumberOrString::String(
+            issue.code.as_str().to_owned(),
+        )),
+        Some("Pyglot C# coverage".into()),
+        message.into(),
+        None,
+        None,
+    ))
+}
+
+fn csharp_lex_status_name(status: CSharpLexStatus) -> &'static str {
+    match status {
+        CSharpLexStatus::Complete => "Complete",
+        CSharpLexStatus::Partial => "Partial",
+    }
+}
+
+fn csharp_parse_status_name(status: CSharpParseStatus) -> &'static str {
+    match status {
+        CSharpParseStatus::AcceptedSubset => "AcceptedSubset",
+        CSharpParseStatus::NotAccepted => "NotAccepted",
+        CSharpParseStatus::NotAttempted => "NotAttempted",
+    }
+}
+
+fn csharp_document_symbols(
+    symbols: &[OutlineSymbol],
+    source: &str,
+    encoding: PositionEncoding,
+) -> Value {
+    let mut ordered = symbols.iter().collect::<Vec<_>>();
+    ordered.sort_by(|left, right| {
+        left.span
+            .start
+            .cmp(&right.span.start)
+            .then_with(|| right.span.end.cmp(&left.span.end))
+    });
+    let mut roots = Vec::new();
+    for symbol in ordered {
+        insert_csharp_symbol(&mut roots, symbol);
+    }
+    Value::Array(
+        roots
+            .iter()
+            .map(|symbol| csharp_symbol_value(symbol, source, encoding))
+            .collect(),
+    )
+}
+
+struct CSharpSymbolTree<'symbols> {
+    symbol: &'symbols OutlineSymbol,
+    children: Vec<CSharpSymbolTree<'symbols>>,
+}
+
+fn insert_csharp_symbol<'symbols>(
+    parents: &mut Vec<CSharpSymbolTree<'symbols>>,
+    symbol: &'symbols OutlineSymbol,
+) {
+    if let Some(parent) = parents.iter_mut().find(|parent| {
+        parent.symbol.span != symbol.span
+            && parent.symbol.span.start <= symbol.span.start
+            && symbol.span.end <= parent.symbol.span.end
+    }) {
+        insert_csharp_symbol(&mut parent.children, symbol);
+    } else {
+        parents.push(CSharpSymbolTree {
+            symbol,
+            children: Vec::new(),
+        });
+    }
+}
+
+fn csharp_symbol_value(
+    tree: &CSharpSymbolTree<'_>,
+    source: &str,
+    encoding: PositionEncoding,
+) -> Value {
+    let symbol = tree.symbol;
+    let children = tree
+        .children
+        .iter()
+        .map(|child| csharp_symbol_value(child, source, encoding))
+        .collect::<Vec<_>>();
+    let mut value = json!({
+        "name": symbol.name,
+        "kind": csharp_lsp_symbol_kind(symbol.kind),
+        "range": range_for_csharp_span(source, symbol.span, encoding),
+        "selectionRange": range_for_csharp_span(source, symbol.name_span, encoding)
+    });
+    if !children.is_empty() {
+        value["children"] = Value::Array(children);
+    }
+    value
+}
+
+fn csharp_lsp_symbol_kind(kind: CSharpSymbolKind) -> SymbolKind {
+    match kind {
+        CSharpSymbolKind::Namespace => SymbolKind::NAMESPACE,
+        CSharpSymbolKind::Type => SymbolKind::CLASS,
+        CSharpSymbolKind::Method => SymbolKind::METHOD,
+        CSharpSymbolKind::Property => SymbolKind::PROPERTY,
+        CSharpSymbolKind::Field => SymbolKind::FIELD,
+    }
+}
+
+fn csharp_semantic_tokens(
+    report: &CSharpParseReport<'_>,
+    symbols: &[OutlineSymbol],
+    source: &str,
+    encoding: PositionEncoding,
+    token_types: &[String],
+    token_modifiers: &[String],
+) -> Value {
+    let mut encoded_tokens = Vec::<(Position, u32, u32, u32)>::new();
+    for token in &report.lex.tokens {
+        let Some(lexical_type) = csharp_lexical_token_type(&token.terminal, token.class) else {
+            continue;
+        };
+        let structural = if report.status == CSharpParseStatus::AcceptedSubset {
+            symbols.iter().find(|symbol| {
+                symbol.name_span.start <= token.span.start && token.span.end <= symbol.name_span.end
+            })
+        } else {
+            None
+        };
+        let token_type_name = structural
+            .map(|symbol| csharp_symbol_token_type(symbol.kind))
+            .unwrap_or(lexical_type);
+        let Some(token_type) = token_types
+            .iter()
+            .position(|candidate| candidate == token_type_name)
+        else {
+            continue;
+        };
+        let modifier_bits = if structural.is_some() {
+            token_modifiers
+                .iter()
+                .position(|modifier| modifier == "declaration")
+                .map(|index| 1u32 << index)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        for span in single_line_segments(source, token.span) {
+            let start = byte_position(source, span.start, encoding);
+            let end = byte_position(source, span.end, encoding);
+            if start.line == end.line && end.character > start.character {
+                encoded_tokens.push((
+                    start,
+                    end.character - start.character,
+                    token_type as u32,
+                    modifier_bits,
+                ));
+            }
+        }
+    }
+    encoded_tokens.sort_by_key(|(start, _, _, _)| (start.line, start.character));
+    let mut data = Vec::with_capacity(encoded_tokens.len() * 5);
+    let mut previous_line = 0u32;
+    let mut previous_start = 0u32;
+    for (index, (start, length, token_type, modifier_bits)) in
+        encoded_tokens.into_iter().enumerate()
+    {
+        let delta_line = if index == 0 {
+            start.line
+        } else {
+            start.line - previous_line
+        };
+        let delta_start = if index == 0 || delta_line > 0 {
+            start.character
+        } else {
+            start.character - previous_start
+        };
+        data.extend([delta_line, delta_start, length, token_type, modifier_bits]);
+        previous_line = start.line;
+        previous_start = start.character;
+    }
+    json!({ "data": data })
+}
+
+fn csharp_symbol_token_type(kind: CSharpSymbolKind) -> &'static str {
+    match kind {
+        CSharpSymbolKind::Namespace => "namespace",
+        CSharpSymbolKind::Type => "type",
+        CSharpSymbolKind::Method => "method",
+        CSharpSymbolKind::Property => "property",
+        CSharpSymbolKind::Field => "variable",
+    }
+}
+
+fn csharp_lexical_token_type(terminal: &str, class: TokenClass) -> Option<&'static str> {
+    match terminal {
+        "WHITESPACE" => None,
+        "LINE_COMMENT" | "BLOCK_COMMENT" => Some("comment"),
+        "STRING_LITERAL"
+        | "CHARACTER_LITERAL"
+        | "INTERPOLATED_STRING"
+        | "RAW_STRING_UNSUPPORTED" => Some("string"),
+        "NUMBER" => Some("number"),
+        "IDENTIFIER" | "UNSUPPORTED_IDENTIFIER_ESCAPE" => Some("variable"),
+        "UNSUPPORTED_RESERVED_KEYWORD" => Some("keyword"),
+        "USING" | "NAMESPACE" | "CLASS" | "STRUCT" | "INTERFACE" | "RECORD" | "NEW" | "RETURN"
+        | "IF" | "ELSE" | "WHILE" | "TRUE" | "FALSE" | "NULL" | "PUBLIC" | "PRIVATE"
+        | "PROTECTED" | "INTERNAL" | "STATIC" | "READONLY" | "SEALED" | "VIRTUAL" | "OVERRIDE"
+        | "ABSTRACT" | "PARTIAL" | "ASYNC" | "CONST" | "VOID" | "BOOL" | "BYTE" | "CHAR"
+        | "DECIMAL" | "DOUBLE" | "FLOAT" | "INT" | "LONG" | "OBJECT" | "SBYTE" | "SHORT"
+        | "STRING" | "UINT" | "ULONG" | "USHORT" | "GET" | "SET" | "INIT" => Some("keyword"),
+        "HASH" => Some("macro"),
+        _ if class == TokenClass::Significant || class == TokenClass::Unsupported => {
+            Some("operator")
+        }
+        _ => None,
+    }
+}
+
+fn single_line_segments(source: &str, span: CSharpByteSpan) -> Vec<CSharpByteSpan> {
+    let mut segments = Vec::new();
+    let mut start = span.start;
+    while start < span.end {
+        let Some(relative_newline) = source[start..span.end].find('\n') else {
+            segments.push(CSharpByteSpan {
+                start,
+                end: span.end,
+            });
+            break;
+        };
+        let newline = start + relative_newline;
+        let end = if newline > start && source.as_bytes()[newline - 1] == b'\r' {
+            newline - 1
+        } else {
+            newline
+        };
+        if start < end {
+            segments.push(CSharpByteSpan { start, end });
+        }
+        start = newline + 1;
+    }
+    segments
+}
+
+fn csharp_folding_ranges(
+    ranges: &[csharp_modernize::FoldingRange],
+    source: &str,
+    encoding: PositionEncoding,
+) -> Value {
+    Value::Array(
+        ranges
+            .iter()
+            .filter_map(|range| {
+                let converted = range_for_csharp_span(source, range.span, encoding);
+                (converted.start.line < converted.end.line).then(|| {
+                    json!({
+                        "startLine": converted.start.line,
+                        "endLine": converted.end.line
+                    })
+                })
+            })
+            .collect(),
+    )
+}
+
+fn generic_folding_ranges(
+    structure: &[StructureNode],
+    source: &str,
+    encoding: PositionEncoding,
+) -> Value {
+    fn append(
+        node: &StructureNode,
+        source: &str,
+        encoding: PositionEncoding,
+        output: &mut Vec<Value>,
+    ) {
+        if let Some(span) = node.span {
+            let range = range_for_span(source, span, encoding);
+            if range.start.line < range.end.line {
+                output.push(json!({ "startLine": range.start.line, "endLine": range.end.line }));
+            }
+        }
+        for child in &node.children {
+            append(child, source, encoding, output);
+        }
+    }
+    let mut ranges = Vec::new();
+    for node in structure {
+        append(node, source, encoding, &mut ranges);
+    }
+    Value::Array(ranges)
+}
+
+fn csharp_code_actions<'source>(
+    candidates: Vec<csharp_modernize::TransformationCandidate<'source>>,
+    uri: &Uri,
+    version: i32,
+    source: &str,
+    encoding: PositionEncoding,
+    language_version: Option<u16>,
+    request_range: &Range,
+) -> Value {
+    // Conservative LangVersion gate: an applicable (executable) transformation
+    // is offered only when the configured language version is C# 9 or later.
+    // With an unknown version the candidate remains visible as a display-only
+    // preview without an editable change. The transformation is syntactic only
+    // in every tier: no semantic analysis is performed, so it is never marked
+    // preferred regardless of the configured version.
+    let executable = target_typed_new_executable(language_version);
+    let preview = target_typed_new_preview(language_version);
+    if !executable && !preview {
+        return json!([]);
+    }
+    let title = match language_version {
+        Some(version) => format!(
+            "Convert to target-typed new (syntax-only; configured C# {version}; no semantic verification)"
+        ),
+        None => "Preview target-typed new (syntax-only; requires C# 9+, project LangVersion unknown; no semantic verification)".to_owned(),
+    };
+    let actions = candidates
+        .into_iter()
+        .filter(|candidate| candidate.source() == source)
+        .filter_map(|candidate| {
+            let finding_range = range_for_csharp_span(source, candidate.finding_span, encoding);
+            if !request_intersects_finding(request_range, &finding_range) {
+                return None;
+            }
+            let edit_span = candidate.edit.span();
+            let edit_range = range_for_csharp_span(source, edit_span, encoding);
+            let captures = candidate
+                .captures
+                .iter()
+                .map(|capture| {
+                    json!({
+                        "name": capture.name,
+                        "range": range_for_csharp_span(source, capture.span, encoding)
+                    })
+                })
+                .collect::<Vec<_>>();
+            let mut action = json!({
+                "title": title,
+                "kind": "refactor.rewrite",
+                "isPreferred": false,
+                "data": {
+                    "rule": candidate.rule,
+                    "code": candidate.code,
+                    "findingRange": finding_range,
+                    "captures": captures,
+                    "editRange": edit_range,
+                    "evidence": "syntactic_pattern_only",
+                    "rationale": candidate.rationale,
+                    "documentVersion": version,
+                    "semanticAnalysis": "not_performed",
+                    "languageVersion": language_version
+                }
+            });
+            // Only an executable candidate carries an applicable edit; the
+            // unknown-version preview is display-only so a client cannot apply
+            // a transformation it cannot verify.
+            if executable {
+                action["edit"] = json!({
+                    "documentChanges": [{
+                        "textDocument": { "uri": uri.as_str(), "version": version },
+                        "edits": [{ "range": edit_range, "newText": candidate.edit.replacement }]
+                    }]
+                });
+            }
+            Some(action)
+        })
+        .collect::<Vec<_>>();
+    Value::Array(actions)
+}
+
+/// An executable target-typed-new candidate requires a configured language
+/// version of C# 9 or later; unknown or pre-9 versions never apply edits.
+fn target_typed_new_executable(language_version: Option<u16>) -> bool {
+    language_version.is_some_and(|version| version >= 9)
+}
+
+/// With no configured language version the candidate is offered as a
+/// display-only preview, not as an applicable transformation.
+fn target_typed_new_preview(language_version: Option<u16>) -> bool {
+    language_version.is_none()
+}
+
+fn request_intersects_finding(request: &Range, finding: &Range) -> bool {
+    let start = position_key(request.start);
+    let end = position_key(request.end);
+    let finding_start = position_key(finding.start);
+    let finding_end = position_key(finding.end);
+    if start == end {
+        finding_start <= start && start < finding_end
+    } else {
+        finding_start < end && start < finding_end
+    }
+}
+
+fn position_key(position: Position) -> (u32, u32) {
+    (position.line, position.character)
+}
+
+fn range_for_csharp_span(text: &str, span: CSharpByteSpan, encoding: PositionEncoding) -> Range {
+    Range::new(
+        byte_position(text, span.start, encoding),
+        byte_position(text, span.end, encoding),
+    )
+}
+
+fn byte_offset_for_position(text: &str, position: Position, encoding: PositionEncoding) -> usize {
+    let mut line_start = 0usize;
+    for _ in 0..position.line {
+        let Some(relative_newline) = text[line_start..].find('\n') else {
+            return text.len();
+        };
+        line_start += relative_newline + 1;
+    }
+    let mut line_end = text[line_start..]
+        .find('\n')
+        .map_or(text.len(), |relative| line_start + relative);
+    if line_end > line_start && text.as_bytes()[line_end - 1] == b'\r' {
+        line_end -= 1;
+    }
+    let line = &text[line_start..line_end];
+    let mut units = 0u32;
+    for (offset, character) in line.char_indices() {
+        if units == position.character {
+            return line_start + offset;
+        }
+        let next = units + encoding.character_width(character);
+        if next > position.character {
+            return line_start + offset;
+        }
+        units = next;
+    }
+    line_end
+}
+
 fn symbol_value(node: &StructureNode, text: &str, encoding: PositionEncoding) -> Option<Value> {
     let span = node.span?;
     let range = range_for_span(text, span, encoding);
@@ -970,6 +1733,107 @@ fn symbol_value(node: &StructureNode, text: &str, encoding: PositionEncoding) ->
         "selectionRange": range,
         "children": children
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        byte_offset_for_position, target_typed_new_executable, target_typed_new_preview,
+        PositionEncoding,
+    };
+    use lsp_types::Position;
+
+    #[test]
+    fn target_typed_new_executable_requires_configured_csharp9_or_later() {
+        assert!(target_typed_new_executable(Some(9)));
+        assert!(target_typed_new_executable(Some(12)));
+        assert!(!target_typed_new_executable(Some(8)));
+        assert!(!target_typed_new_executable(Some(3))); // stale, pre-feature version
+        assert!(!target_typed_new_executable(None)); // unknown version
+    }
+
+    #[test]
+    fn target_typed_new_preview_is_offered_only_for_an_unknown_version() {
+        assert!(target_typed_new_preview(None));
+        assert!(!target_typed_new_preview(Some(8)));
+        assert!(!target_typed_new_preview(Some(9)));
+    }
+
+    #[test]
+    fn byte_offsets_clamp_invalid_coordinates_and_treat_lone_cr_as_a_character() {
+        // LSP does not treat a lone CR as a line terminator, so the character
+        // after it stays on the same line and remains addressable.
+        let lone_cr = "ab\rcd";
+        assert_eq!(
+            byte_offset_for_position(lone_cr, Position::new(0, 0), PositionEncoding::Utf8),
+            0
+        );
+        assert_eq!(
+            byte_offset_for_position(lone_cr, Position::new(0, 2), PositionEncoding::Utf8),
+            2
+        );
+        assert_eq!(
+            byte_offset_for_position(lone_cr, Position::new(0, 3), PositionEncoding::Utf8),
+            3
+        );
+        assert_eq!(
+            byte_offset_for_position(lone_cr, Position::new(5, 0), PositionEncoding::Utf8),
+            lone_cr.len()
+        );
+        assert_eq!(
+            byte_offset_for_position(lone_cr, Position::new(0, 99), PositionEncoding::Utf8),
+            lone_cr.len()
+        );
+        // CRLF: the CR belongs to the line terminator and is not addressable.
+        let crlf = "ab\r\ncd";
+        assert_eq!(
+            byte_offset_for_position(crlf, Position::new(0, 2), PositionEncoding::Utf8),
+            2
+        );
+        assert_eq!(
+            byte_offset_for_position(crlf, Position::new(0, 9), PositionEncoding::Utf8),
+            2
+        );
+        assert_eq!(
+            byte_offset_for_position(crlf, Position::new(1, 0), PositionEncoding::Utf8),
+            4
+        );
+        assert_eq!(
+            byte_offset_for_position(crlf, Position::new(1, 1), PositionEncoding::Utf8),
+            5
+        );
+        assert_eq!(
+            byte_offset_for_position(crlf, Position::new(2, 0), PositionEncoding::Utf8),
+            crlf.len()
+        );
+        // Unicode width per encoding for the same source offset: the emoji is
+        // two UTF-16 units but a single UTF-32 unit.
+        let emoji = "a😀b";
+        assert_eq!(
+            byte_offset_for_position(emoji, Position::new(0, 1), PositionEncoding::Utf16),
+            1
+        );
+        assert_eq!(
+            byte_offset_for_position(emoji, Position::new(0, 2), PositionEncoding::Utf16),
+            1
+        );
+        assert_eq!(
+            byte_offset_for_position(emoji, Position::new(0, 3), PositionEncoding::Utf16),
+            5
+        );
+        assert_eq!(
+            byte_offset_for_position(emoji, Position::new(0, 1), PositionEncoding::Utf32),
+            1
+        );
+        assert_eq!(
+            byte_offset_for_position(emoji, Position::new(0, 2), PositionEncoding::Utf32),
+            5
+        );
+        assert_eq!(
+            byte_offset_for_position(emoji, Position::new(0, 3), PositionEncoding::Utf32),
+            6
+        );
+    }
 }
 
 fn main() {
