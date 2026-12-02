@@ -6,6 +6,7 @@ public sealed class Program
 {
     public Widget Create(string name)
     {
+        var x = 42;
         Widget item = new Widget();
         Widget configured = new Widget(1);
         if (name != null)
@@ -31,11 +32,17 @@ public sealed class Program
             return 0;
         }
     }
+
+    public int Add(int a, int b)
+    {
+        return a + b * 2;
+    }
 }
 
 public sealed class Widget
 {
     public string Name { get; set; }
+    public int P { get; set; }
     private int count;
 }
 

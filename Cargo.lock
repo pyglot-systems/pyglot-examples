@@ -415,6 +415,7 @@ name = "csharp-modernize"
 version = "0.1.0"
 dependencies = [
  "pyglot",
+ "serde_json",
 ]
 
 [[package]]

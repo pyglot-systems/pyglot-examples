@@ -287,7 +287,7 @@ pub struct TransformationCandidate<'source> {
     pub rule: &'static str,
     /// Stable machine-readable finding code.
     pub code: &'static str,
-    /// Selection/explanation extent; distinct from the edit range.
+    /// Selection/explanation extent; a separate role that currently equals this rule's edit span.
     pub finding_span: ByteSpan,
     /// Named spans for the syntax evidence supporting this finding.
     pub captures: Vec<NamedCapture>,
@@ -421,12 +421,17 @@ impl CSharpFrontend {
                     });
                     break;
                 }
-                "INTERPOLATED_STRING" | "HASH" => coverage_issues.push(CoverageIssue {
-                    code: CoverageIssueCode::UnsupportedConstruct,
-                    kind: CoverageIssueKind::KnownUnsupportedSyntax,
-                    severity: DiagnosticSeverity::Warning,
-                    span: Some(span),
-                }),
+                "INTERPOLATED_STRING"
+                | "HASH"
+                | "UNSUPPORTED_RESERVED_KEYWORD"
+                | "UNSUPPORTED_IDENTIFIER_ESCAPE" => {
+                    coverage_issues.push(CoverageIssue {
+                        code: CoverageIssueCode::UnsupportedConstruct,
+                        kind: CoverageIssueKind::KnownUnsupportedSyntax,
+                        severity: DiagnosticSeverity::Warning,
+                        span: Some(span),
+                    });
+                }
                 _ => {}
             }
         }
@@ -472,12 +477,14 @@ impl CSharpFrontend {
         if let Err(failure) = parse_result {
             let diagnostic = parse_diagnostic(&failure);
             let mut coverage_issues = lex.coverage_issues.clone();
-            coverage_issues.push(CoverageIssue {
-                code: CoverageIssueCode::SubsetMismatch,
-                kind: CoverageIssueKind::SubsetMismatch,
-                severity: DiagnosticSeverity::Information,
-                span: diagnostic.span,
-            });
+            if is_subset_mismatch_failure(&failure.kind) {
+                coverage_issues.push(CoverageIssue {
+                    code: CoverageIssueCode::SubsetMismatch,
+                    kind: CoverageIssueKind::SubsetMismatch,
+                    severity: DiagnosticSeverity::Information,
+                    span: diagnostic.span,
+                });
+            }
             return ParseReport {
                 source,
                 status: ParseStatus::NotAccepted,
@@ -507,12 +514,7 @@ impl CSharpFrontend {
                 source,
                 status: ParseStatus::NotAccepted,
                 root: None,
-                coverage_issues: vec![CoverageIssue {
-                    code: CoverageIssueCode::SubsetMismatch,
-                    kind: CoverageIssueKind::SubsetMismatch,
-                    severity: DiagnosticSeverity::Information,
-                    span: None,
-                }],
+                coverage_issues: lex.coverage_issues.clone(),
                 lex,
                 diagnostics: vec![internal_parse_diagnostic(
                     None,
@@ -615,7 +617,11 @@ pub fn modernize(source: &str) -> Result<RewriteResult, String> {
 fn token_class(terminal: &str) -> TokenClass {
     match terminal {
         "WHITESPACE" | "LINE_COMMENT" | "BLOCK_COMMENT" => TokenClass::Trivia,
-        "INTERPOLATED_STRING" | "RAW_STRING_UNSUPPORTED" | "HASH" => TokenClass::Unsupported,
+        "INTERPOLATED_STRING"
+        | "RAW_STRING_UNSUPPORTED"
+        | "HASH"
+        | "UNSUPPORTED_RESERVED_KEYWORD"
+        | "UNSUPPORTED_IDENTIFIER_ESCAPE" => TokenClass::Unsupported,
         _ => TokenClass::Significant,
     }
 }
@@ -631,6 +637,15 @@ fn internal_lex_diagnostic(span: Option<ByteSpan>, message: &str) -> Diagnostic 
         expected_terminals: Vec::new(),
         message: message.to_owned(),
     }
+}
+
+// Only ordinary grammar rejection is evidence about subset coverage; internal/parser-source
+// failures say nothing about whether the source belongs to the documented syntax subset.
+fn is_subset_mismatch_failure(kind: &ParseFailureKind) -> bool {
+    matches!(
+        kind,
+        ParseFailureKind::UnexpectedToken | ParseFailureKind::EarlyEof
+    )
 }
 
 fn parse_diagnostic(failure: &ParseFailure) -> Diagnostic {
@@ -927,6 +942,15 @@ fn push_symbol(
     });
 }
 
+fn contains_csharp_line_terminator(text: &str) -> bool {
+    text.chars().any(|character| {
+        matches!(
+            character,
+            '\r' | '\n' | '\u{0085}' | '\u{2028}' | '\u{2029}'
+        )
+    })
+}
+
 fn collect_folding_ranges(node: &SyntaxNode, source: &str, output: &mut Vec<FoldingRange>) {
     let foldable = matches!(
         node.kind.as_str(),
@@ -940,7 +964,7 @@ fn collect_folding_ranges(node: &SyntaxNode, source: &str, output: &mut Vec<Fold
         if let Some(span) = node.span {
             if source
                 .get(span.start..span.end)
-                .is_some_and(|text| text.contains('\n') || text.contains('\r'))
+                .is_some_and(contains_csharp_line_terminator)
             {
                 output.push(FoldingRange {
                     kind: node.kind.clone(),
@@ -1175,6 +1199,288 @@ mod tests {
     }
 
     #[test]
+    fn folding_ranges_recognize_all_csharp_line_terminators() {
+        let frontend = frontend();
+        for terminator in ["\r", "\n", "\r\n", "\u{0085}", "\u{2028}", "\u{2029}"] {
+            let source = format!("class C {{{terminator} int value;{terminator}}}");
+            let report = frontend.parse(&source);
+            assert_eq!(report.status, ParseStatus::AcceptedSubset, "{terminator:?}");
+            assert!(frontend
+                .folding_ranges(&report)
+                .iter()
+                .any(|range| range.kind == "TypeDeclaration"));
+        }
+    }
+
+    #[test]
+    fn unsupported_reserved_keywords_are_not_reclassified_as_identifiers() {
+        let frontend = frontend();
+        let omitted_reserved = [
+            "as",
+            "base",
+            "break",
+            "case",
+            "catch",
+            "checked",
+            "continue",
+            "default",
+            "delegate",
+            "do",
+            "enum",
+            "event",
+            "explicit",
+            "extern",
+            "finally",
+            "fixed",
+            "for",
+            "foreach",
+            "goto",
+            "implicit",
+            "in",
+            "is",
+            "lock",
+            "operator",
+            "out",
+            "params",
+            "ref",
+            "sizeof",
+            "stackalloc",
+            "switch",
+            "this",
+            "throw",
+            "try",
+            "typeof",
+            "unchecked",
+            "unsafe",
+            "volatile",
+        ];
+        let source = omitted_reserved.join(" ");
+        let lex = frontend.lex(&source);
+        assert_eq!(lex.status, LexStatus::Complete);
+        let found = lex
+            .tokens
+            .iter()
+            .filter(|token| token.terminal == "UNSUPPORTED_RESERVED_KEYWORD")
+            .map(|token| token.lexeme)
+            .collect::<Vec<_>>();
+        assert_eq!(found, omitted_reserved.to_vec());
+
+        for source in [
+            "class C { void M() { goto(1); } }",
+            "class C { void M() { goto label; label: return; } }",
+        ] {
+            let report = frontend.parse(source);
+            assert_eq!(report.lex.status, LexStatus::Complete);
+            assert_eq!(report.status, ParseStatus::NotAccepted);
+            assert!(report.root.is_none());
+            assert!(report.lex.tokens.iter().any(|token| {
+                token.terminal == "UNSUPPORTED_RESERVED_KEYWORD" && token.lexeme == "goto"
+            }));
+            assert!(report
+                .coverage_issues
+                .iter()
+                .any(|issue| { issue.kind == super::CoverageIssueKind::KnownUnsupportedSyntax }));
+        }
+
+        let escaped = frontend.parse("class C { int @goto; }");
+        assert_eq!(escaped.status, ParseStatus::AcceptedSubset);
+        assert!(escaped
+            .lex
+            .tokens
+            .iter()
+            .any(|token| token.terminal == "IDENTIFIER" && token.lexeme == "@goto"));
+    }
+
+    #[test]
+    fn every_csharp_reserved_keyword_has_a_non_identifier_terminal() {
+        let reserved = [
+            ("abstract", "ABSTRACT"),
+            ("as", "UNSUPPORTED_RESERVED_KEYWORD"),
+            ("base", "UNSUPPORTED_RESERVED_KEYWORD"),
+            ("bool", "BOOL"),
+            ("break", "UNSUPPORTED_RESERVED_KEYWORD"),
+            ("byte", "BYTE"),
+            ("case", "UNSUPPORTED_RESERVED_KEYWORD"),
+            ("catch", "UNSUPPORTED_RESERVED_KEYWORD"),
+            ("char", "CHAR"),
+            ("checked", "UNSUPPORTED_RESERVED_KEYWORD"),
+            ("class", "CLASS"),
+            ("const", "CONST"),
+            ("continue", "UNSUPPORTED_RESERVED_KEYWORD"),
+            ("decimal", "DECIMAL"),
+            ("default", "UNSUPPORTED_RESERVED_KEYWORD"),
+            ("delegate", "UNSUPPORTED_RESERVED_KEYWORD"),
+            ("do", "UNSUPPORTED_RESERVED_KEYWORD"),
+            ("double", "DOUBLE"),
+            ("else", "ELSE"),
+            ("enum", "UNSUPPORTED_RESERVED_KEYWORD"),
+            ("event", "UNSUPPORTED_RESERVED_KEYWORD"),
+            ("explicit", "UNSUPPORTED_RESERVED_KEYWORD"),
+            ("extern", "UNSUPPORTED_RESERVED_KEYWORD"),
+            ("false", "FALSE"),
+            ("finally", "UNSUPPORTED_RESERVED_KEYWORD"),
+            ("fixed", "UNSUPPORTED_RESERVED_KEYWORD"),
+            ("float", "FLOAT"),
+            ("for", "UNSUPPORTED_RESERVED_KEYWORD"),
+            ("foreach", "UNSUPPORTED_RESERVED_KEYWORD"),
+            ("goto", "UNSUPPORTED_RESERVED_KEYWORD"),
+            ("if", "IF"),
+            ("implicit", "UNSUPPORTED_RESERVED_KEYWORD"),
+            ("in", "UNSUPPORTED_RESERVED_KEYWORD"),
+            ("int", "INT"),
+            ("interface", "INTERFACE"),
+            ("internal", "INTERNAL"),
+            ("is", "UNSUPPORTED_RESERVED_KEYWORD"),
+            ("lock", "UNSUPPORTED_RESERVED_KEYWORD"),
+            ("long", "LONG"),
+            ("namespace", "NAMESPACE"),
+            ("new", "NEW"),
+            ("null", "NULL"),
+            ("object", "OBJECT"),
+            ("operator", "UNSUPPORTED_RESERVED_KEYWORD"),
+            ("out", "UNSUPPORTED_RESERVED_KEYWORD"),
+            ("override", "OVERRIDE"),
+            ("params", "UNSUPPORTED_RESERVED_KEYWORD"),
+            ("private", "PRIVATE"),
+            ("protected", "PROTECTED"),
+            ("public", "PUBLIC"),
+            ("readonly", "READONLY"),
+            ("ref", "UNSUPPORTED_RESERVED_KEYWORD"),
+            ("return", "RETURN"),
+            ("sbyte", "SBYTE"),
+            ("sealed", "SEALED"),
+            ("short", "SHORT"),
+            ("sizeof", "UNSUPPORTED_RESERVED_KEYWORD"),
+            ("stackalloc", "UNSUPPORTED_RESERVED_KEYWORD"),
+            ("static", "STATIC"),
+            ("string", "STRING"),
+            ("struct", "STRUCT"),
+            ("switch", "UNSUPPORTED_RESERVED_KEYWORD"),
+            ("this", "UNSUPPORTED_RESERVED_KEYWORD"),
+            ("throw", "UNSUPPORTED_RESERVED_KEYWORD"),
+            ("true", "TRUE"),
+            ("try", "UNSUPPORTED_RESERVED_KEYWORD"),
+            ("typeof", "UNSUPPORTED_RESERVED_KEYWORD"),
+            ("uint", "UINT"),
+            ("ulong", "ULONG"),
+            ("unchecked", "UNSUPPORTED_RESERVED_KEYWORD"),
+            ("unsafe", "UNSUPPORTED_RESERVED_KEYWORD"),
+            ("ushort", "USHORT"),
+            ("using", "USING"),
+            ("virtual", "VIRTUAL"),
+            ("void", "VOID"),
+            ("volatile", "UNSUPPORTED_RESERVED_KEYWORD"),
+            ("while", "WHILE"),
+        ];
+        let source = reserved
+            .iter()
+            .map(|(keyword, _)| *keyword)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let report = frontend().lex(&source);
+        assert_eq!(report.status, LexStatus::Complete);
+        let found = report
+            .tokens
+            .iter()
+            .filter(|token| token.class != TokenClass::Trivia)
+            .map(|token| (token.lexeme, token.terminal.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(found, reserved.to_vec());
+    }
+
+    #[test]
+    fn quoted_literals_reject_non_csharp_escapes_but_accept_legal_forms() {
+        let frontend = frontend();
+        for source in [
+            r#"class C { string M() { return "\q"; } }"#,
+            r#"class C { char M() { return '\q'; } }"#,
+        ] {
+            let report = frontend.parse(source);
+            assert_eq!(report.lex.status, LexStatus::Partial, "{source:?}");
+            assert_eq!(report.status, ParseStatus::NotAttempted, "{source:?}");
+            assert!(report.root.is_none());
+        }
+
+        let legal = frontend
+            .parse(r#"class C { string S() { return "\n"; } char C1() { return '\u0061'; } }"#);
+        assert_eq!(
+            legal.status,
+            ParseStatus::AcceptedSubset,
+            "{:#?}",
+            legal.diagnostics
+        );
+    }
+
+    #[test]
+    fn numeric_suffix_forms_are_bounded_and_invalid_suffixes_are_rejected() {
+        let frontend = frontend();
+        for (return_type, literal) in [("ulong", "1UL"), ("float", "1.2f"), ("decimal", "1.2m")] {
+            let source = format!("class C {{ {return_type} M() {{ return {literal}; }} }}");
+            let report = frontend.parse(&source);
+            assert_eq!(
+                report.status,
+                ParseStatus::AcceptedSubset,
+                "valid numeric form {literal}: {:#?}",
+                report.diagnostics
+            );
+            assert!(report
+                .lex
+                .tokens
+                .iter()
+                .any(|token| token.terminal == "NUMBER" && token.lexeme == literal));
+        }
+
+        for literal in ["1uu", "1.2U"] {
+            let source = format!("class C {{ decimal M() {{ return {literal}; }} }}");
+            let report = frontend.parse(&source);
+            assert_eq!(report.lex.status, LexStatus::Complete, "{literal}");
+            assert_eq!(report.status, ParseStatus::NotAccepted, "{literal}");
+            assert!(report.root.is_none());
+            assert!(!report
+                .lex
+                .tokens
+                .iter()
+                .any(|token| token.terminal == "NUMBER" && token.lexeme == literal));
+        }
+    }
+
+    #[test]
+    fn unicode_escape_identifiers_are_covered_not_misclassified() {
+        let frontend = frontend();
+        for source in [r"class C { int \u0061; }", r"class C { int \u0031; }"] {
+            let report = frontend.parse(source);
+            assert_eq!(report.lex.status, LexStatus::Complete, "{source:?}");
+            assert_eq!(report.status, ParseStatus::NotAccepted, "{source:?}");
+            assert!(report.root.is_none());
+            assert!(report.lex.tokens.iter().any(|token| {
+                token.terminal == "UNSUPPORTED_IDENTIFIER_ESCAPE"
+                    && (token.lexeme == r"\u0061" || token.lexeme == r"\u0031")
+            }));
+            assert!(report
+                .coverage_issues
+                .iter()
+                .any(|issue| { issue.kind == super::CoverageIssueKind::KnownUnsupportedSyntax }));
+        }
+    }
+
+    #[test]
+    fn subset_mismatch_coverage_excludes_internal_parser_failures() {
+        use super::{is_subset_mismatch_failure, ParseFailureKind};
+
+        assert!(is_subset_mismatch_failure(
+            &ParseFailureKind::UnexpectedToken
+        ));
+        assert!(is_subset_mismatch_failure(&ParseFailureKind::EarlyEof));
+        assert!(!is_subset_mismatch_failure(
+            &ParseFailureKind::LexicalFailure
+        ));
+        assert!(!is_subset_mismatch_failure(&ParseFailureKind::Conflict));
+        assert!(!is_subset_mismatch_failure(&ParseFailureKind::Internal(
+            "projection invariant".to_owned()
+        )));
+    }
+
+    #[test]
     fn parser_accepts_complete_source_and_exposes_a_component_root() {
         let source = "namespace Demo; class Widget { public int Value { get; set; } public int Twice(int n) { return n * 2; } }";
         let report = frontend().parse(source);
@@ -1242,8 +1548,20 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(names.iter().any(|name| name == "Program"));
         assert!(names.iter().any(|name| name == "Create"));
+        assert!(names.iter().any(|name| name == "Add"));
         assert!(names.iter().any(|name| name == "Name"));
+        assert!(names.iter().any(|name| name == "P"));
         assert!(names.iter().any(|name| name == "Pair"));
+        assert!(report
+            .lex
+            .tokens
+            .iter()
+            .any(|token| token.terminal == "IDENTIFIER" && token.lexeme == "var"));
+        assert!(report
+            .lex
+            .tokens
+            .iter()
+            .any(|token| token.terminal == "NUMBER" && token.lexeme == "42"));
         assert!(!frontend.folding_ranges(&report).is_empty());
         let focus = source.find("new Widget()").unwrap();
         assert_eq!(
