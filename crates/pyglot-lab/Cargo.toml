@@ -10,10 +10,11 @@ repository.workspace = true
 crate-type = ["rlib", "cdylib"]
 
 [features]
-lsp = ["dep:lsp-server", "dep:lsp-types", "dep:url"]
+lsp = ["dep:csharp-modernize", "dep:lsp-server", "dep:lsp-types", "dep:url"]
 native-nvim = ["dep:nvim-oxi"]
 
 [dependencies]
+csharp-modernize = { path = "../csharp-modernize", optional = true }
 pyglot.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

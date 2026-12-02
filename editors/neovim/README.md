@@ -5,7 +5,7 @@ This experiment exposes one shared analysis engine through two Neovim backends:
 - **LSP**: a persistent Rust `pyglot-lsp` process attached with Neovim's built-in client. It publishes syntax diagnostics and standard `textDocument/semanticTokens/full` and `textDocument/documentSymbol` results.
 - **Native**: an optional `nvim-oxi` Rust shared library called synchronously from a thin Lua buffer/presentation wrapper.
 
-Both backends use `pyglot-lab::analysis::DefinitionCache` and authored `.pyglot` grammar plus `.lex` source to generate scanners and ELR parsers. The catalog at `crates/pyglot-lab/languages.json` includes JSON, balanced parentheses, and the two meta-languages that parse Pyglot's own grammar/lexer descriptions. Language ids and target-file extensions are unique. The workbench opens the grammar, lexer, and example input in synchronized buffers and shows token spans plus component-collapsed structure.
+Both backends use `pyglot-lab::analysis::DefinitionCache` and authored `.pyglot` grammar plus `.lex` source to generate scanners and ELR parsers. The catalog at `crates/pyglot-lab/languages.json` includes JSON, balanced parentheses, the two meta-languages that parse Pyglot's own grammar/lexer descriptions, and a C# frontend entry (`.cs` buffers; see the C# section below). Language ids and target-file extensions are unique. The workbench opens the grammar, lexer, and example input in synchronized buffers and shows token spans plus component-collapsed structure.
 
 ## Implementation boundary and authored descriptions
 
@@ -59,6 +59,33 @@ require('pyglot-lsp').setup({
 ```
 
 `definition_root` is separate from the edited file's directory: it supplies the manifest and grammar/lexer definitions and is used as the server workspace root. Filetypes/extensions from the manifest plus `.pyglot` and `.lex` are registered, and matching `FileType` buffers attach automatically. Multiple buffers share a server for the same definition root; Neovim detaches wiped buffers and a reopened buffer attaches again. To use definitions from another project, call `setup` with that project's root. Setup only changes the current Neovim runtime state; it does not edit personal configuration. If the executable is absent, the adapter reports its path and the build command rather than silently failing.
+
+## C# through ordinary buffers
+
+C# is an ordinary-buffer language: it is not a synchronized workbench language. The manifest's `csharp` object registers the `cs` filetype and example, and `.cs` buffers attach to the same persistent `pyglot-lsp` process automatically.
+
+From the examples workspace root:
+
+```sh
+cargo build --locked -p pyglot-lab --features lsp --bin pyglot-lsp
+nvim -u NONE -i NONE
+```
+
+Then in Neovim, once and only once:
+
+```vim
+:lua dofile(vim.fn.getcwd() .. '/editors/neovim/pyglot-lsp.lua').setup({})
+```
+
+Open any `.cs` file (for example `crates/csharp-modernize/fixtures/sample.cs`) and the buffer attaches; Pyglot-generated lexical highlighting appears even when the C# subset parser rejects the input, and document symbols, folding ranges, and syntax-only navigation appear only for strictly accepted source. A `textDocument/codeAction` request over the whole document returns the current modernization candidate as a standard `refactor.rewrite` action with a versioned `documentChanges` edit. Apply it only after you choose it:
+
+```vim
+:lua vim.lsp.buf.code_action()
+```
+
+The action is not applied until you select it from the list, and it is applied only to the exact document version it was computed for; stale or edited documents are rejected. The `:PyglotCSharpStatus` command reports the shared frontend's parse status for the current buffer.
+
+Statuses stay distinct and are reported as-is: `AcceptedSubset` means the current C# subset grammar accepted the complete input; it is not a C# syntax-validity claim. `NotAccepted` means only that the current subset did not accept the input. Modernization candidates are syntax-pattern evidence: matching a type spelling never establishes semantic type identity or proves equivalence. Target-typed `new` requires C#9 and later; the C#12 grammar baseline is not proof of a project's configured `LangVersion`. When the manifest's `csharp.language_version` is below 9 (for example `8`), modernization actions are suppressed for that document. The executable candidate is offered only when the configured version is 9 or later; with an unknown version the candidate is labeled `LangVersion unknown` and appears as a display-only preview with no editable change, so a client cannot apply a transformation it cannot verify. The transformation is syntactic-only: no semantic analysis is performed, so it is never marked preferred.
 
 ## Native `nvim-oxi` backend
 
