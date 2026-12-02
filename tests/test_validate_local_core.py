@@ -148,6 +148,17 @@ class LocalCoreValidationTests(unittest.TestCase):
             core_path=self.core, action="test", cargo=str(self.fake_cargo), timeout=5,
             **kwargs)
 
+    def test_draft_compatibility_workflow_covers_all_direct_core_consumers(self):
+        workflow = (ROOT / ".github" / "workflows" / "core-compat.yml").read_text(encoding="utf-8")
+        for package in ("calculator", "convergence", "pyglot-lab", "pyglot-visualizer",
+                        "token-source", "kaleidoscope"):
+            with self.subTest(package=package):
+                self.assertIn(f"--package {package}", workflow)
+        self.assertIn("ref: draft", workflow)
+        self.assertIn("  push:", workflow)
+        self.assertIn("  pull_request:", workflow)
+        self.assertIn("  schedule:", workflow)
+
     def test_command_line_reports_verified_package(self):
         source, manifest, package = self.standalone_consumer()
         env = os.environ.copy()
