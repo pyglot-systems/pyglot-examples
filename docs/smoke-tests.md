@@ -14,6 +14,31 @@ cargo run --locked -p pyglot-lab -- parse crates/pyglot-lab/grammars/lua54-subse
 Expected: 14, ready grammar, accepted JSON and accepted Lua subset input.
 The lab reports recognition and observations, not Lua execution or JSON values.
 
+## Structural search
+
+```sh
+cargo run --locked -p pyglot-lab -- search \
+  --grammar crates/pyglot-lab/grammars/json.pyglot \
+  --lexer crates/pyglot-lab/grammars/json.lex \
+  --query '(component:Member (terminal:STRING) @key (component:Value) @value)' \
+  --input crates/pyglot-lab/fixtures/editor-example.json
+cargo run --locked -p pyglot-lab -- search \
+  --grammar experiments/csharp-1.x/csharp1-core.pyglot \
+  --lexer experiments/csharp-1.x/csharp1.lex \
+  --query '(component:ClassDeclaration (terminal:IDENTIFIER) @name)' \
+  --input experiments/csharp-1.x/fixtures/valid-simple.cs
+cargo run --locked -p pyglot-lab -- search \
+  --grammar crates/pyglot-lab/grammars/lua54-subset.pyglot \
+  --lexer crates/pyglot-lab/grammars/lua54-subset.lex \
+  --query '(component:LocalDecl (terminal:NAME) @name)' \
+  --input crates/pyglot-lab/fixtures/lua54-valid.lua --captures-only
+```
+
+Expected: JSON member keys and values remain grouped with byte spans; the
+historical C# 1.x core query captures `Calculator`; Lua extraction begins with
+`total`, `hex_fraction`, `quotient`. The C# and Lua queries use their supplied
+subset grammars and make no claim of complete language support.
+
 ## Visualizer
 
 ```sh
