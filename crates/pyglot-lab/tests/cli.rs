@@ -28,6 +28,83 @@ const JSON_GRAMMAR: &str = "grammars/json.pyglot";
 const JSON_LEXER: &str = "grammars/json.lex";
 const LUA54_GRAMMAR: &str = "grammars/lua54-subset.pyglot";
 const LUA54_LEXER: &str = "grammars/lua54-subset.lex";
+const SEARCH_QUERY: &str = "(component:Member (terminal:STRING) @key (component:Value))";
+
+#[test]
+fn search_returns_grouped_captures_spans_and_distinct_duplicate_keys() {
+    let output = run(
+        &[
+            "search",
+            "--grammar",
+            JSON_GRAMMAR,
+            "--lexer",
+            JSON_LEXER,
+            "--query",
+            SEARCH_QUERY,
+            "--input",
+            "fixtures/editor-example.json",
+            "--format",
+            "json",
+        ],
+        None,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["mode"], "search");
+    assert_eq!(report["match_count"], 3);
+    let captures = report["matches"][0]["captures"].as_array().unwrap();
+    assert_eq!(captures.len(), 1);
+    assert_eq!(captures[0]["name"], "key");
+    assert_eq!(captures[0]["node"]["text"], "\"name\"");
+    assert!(
+        captures[0]["node"]["span"]["end"].as_u64().unwrap()
+            > captures[0]["node"]["span"]["start"].as_u64().unwrap()
+    );
+}
+
+#[test]
+fn search_distinguishes_no_match_from_invalid_query() {
+    let no_match = run(
+        &[
+            "search",
+            "--grammar",
+            JSON_GRAMMAR,
+            "--lexer",
+            JSON_LEXER,
+            "--query",
+            "(component:Member (terminal:STRING) @key (component:Member))",
+            "--input",
+            "fixtures/editor-example.json",
+            "--format",
+            "json",
+        ],
+        None,
+    );
+    assert_eq!(no_match.status.code(), Some(1));
+    let invalid = run(
+        &[
+            "search",
+            "--grammar",
+            JSON_GRAMMAR,
+            "--lexer",
+            JSON_LEXER,
+            "--query",
+            "(component:NotAJsonNode)",
+            "--input",
+            "fixtures/editor-example.json",
+            "--format",
+            "json",
+        ],
+        None,
+    );
+    assert_eq!(invalid.status.code(), Some(2));
+    let report: serde_json::Value = serde_json::from_slice(&invalid.stdout).unwrap();
+    assert_eq!(report["kind"], "query_schema");
+}
 
 #[test]
 fn help_and_check_report_ready_grammar() {

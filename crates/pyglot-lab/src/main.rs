@@ -11,11 +11,14 @@ use pyglot::parser::{
 };
 use pyglot::pilot::token::TargetSpan;
 use pyglot::pilot::types::{NoTokenCause, TokenSource};
+use pyglot::structural::{
+    compile_query, query, StructuralDocument, StructuralError, StructuralPlan,
+};
 use serde_json::{json, Value};
 
 mod corpus;
 
-const USAGE: &str = "Usage:\n  pyglot-lab check GRAMMAR.pyglot [--format text|json]\n  pyglot-lab scan LEXER_SOURCE --input FILE|- [--format text|json]\n  pyglot-lab parse GRAMMAR.pyglot --lexer LEXER_SOURCE --input FILE|- [--format text|json]\n  pyglot-lab corpus CORPUS.json [--format text|json]\n\nGrammar and lexer descriptions are read from files. Target input is read from FILE,\nor from stdin only when --input - is explicit. JSON output uses protocol version 1.\n";
+const USAGE: &str = "Usage:\n  pyglot-lab check GRAMMAR.pyglot [--format text|json]\n  pyglot-lab scan LEXER_SOURCE --input FILE|- [--format text|json]\n  pyglot-lab parse GRAMMAR.pyglot --lexer LEXER_SOURCE --input FILE|- [--format text|json]\n  pyglot-lab search --grammar FILE --lexer FILE (--query EXPR|--query-file FILE) --input FILE [--input FILE ...] [--format text|json]\n  pyglot-lab corpus CORPUS.json [--format text|json]\n\nGrammar and lexer descriptions are read from files. Search processes each input with the same\nuser-supplied language descriptions and emits grouped captures with checked byte spans. Use\n--input - for stdin. JSON output uses protocol version 1. Search exits 0 on matches, 1 on no\nmatches, and 2 on query, grammar, lexical, or input errors.\n";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OutputFormat {
@@ -44,6 +47,14 @@ enum Command {
         manifest: String,
         format: OutputFormat,
     },
+    Search {
+        grammar: String,
+        lexer: String,
+        query: Option<String>,
+        query_file: Option<String>,
+        inputs: Vec<String>,
+        format: OutputFormat,
+    },
 }
 
 impl Command {
@@ -53,6 +64,7 @@ impl Command {
             Self::Scan { .. } => "scan",
             Self::Parse { .. } => "parse",
             Self::Corpus { .. } => "corpus",
+            Self::Search { .. } => "search",
         }
     }
 
@@ -61,9 +73,58 @@ impl Command {
             Self::Check { format, .. }
             | Self::Scan { format, .. }
             | Self::Parse { format, .. }
-            | Self::Corpus { format, .. } => *format,
+            | Self::Corpus { format, .. }
+            | Self::Search { format, .. } => *format,
         }
     }
+}
+
+fn parse_search_arguments(arguments: &[String], format: OutputFormat) -> Result<Command, String> {
+    let mut grammar = None;
+    let mut lexer = None;
+    let mut query = None;
+    let mut query_file = None;
+    let mut inputs = Vec::new();
+    let mut index = 0;
+    while index < arguments.len() {
+        let option = arguments[index].as_str();
+        let value = arguments
+            .get(index + 1)
+            .ok_or_else(|| format!("missing value for {option}"))?;
+        match option {
+            "--grammar" if grammar.replace(value.clone()).is_none() => {}
+            "--lexer" if lexer.replace(value.clone()).is_none() => {}
+            "--query" if query.replace(value.clone()).is_none() => {}
+            "--query-file" if query_file.replace(value.clone()).is_none() => {}
+            "--input" => inputs.push(value.clone()),
+            "--grammar" | "--lexer" | "--query" | "--query-file" => {
+                return Err(format!("{option} may be specified once"))
+            }
+            _ => return Err(format!("unknown search option {option:?}")),
+        }
+        index += 2;
+    }
+    let grammar = grammar.ok_or_else(|| "search requires --grammar FILE".to_owned())?;
+    let lexer = lexer.ok_or_else(|| "search requires --lexer FILE".to_owned())?;
+    if query.is_some() == query_file.is_some() {
+        return Err("search requires exactly one of --query or --query-file".to_owned());
+    }
+    if inputs.is_empty() {
+        return Err("search requires at least one --input".to_owned());
+    }
+    if inputs.iter().filter(|input| input.as_str() == "-").count() > 1
+        || (inputs.contains(&"-".to_owned()) && inputs.len() > 1)
+    {
+        return Err("stdin (-) must be the only search input".to_owned());
+    }
+    Ok(Command::Search {
+        grammar,
+        lexer,
+        query,
+        query_file,
+        inputs,
+        format,
+    })
 }
 
 fn parse_arguments(arguments: &[String]) -> Result<Option<Command>, String> {
@@ -108,6 +169,7 @@ fn parse_arguments(arguments: &[String]) -> Result<Option<Command>, String> {
             manifest: arguments[1].clone(),
             format,
         })),
+        Some("search") => parse_search_arguments(&arguments[1..], format).map(Some),
         Some("check" | "scan" | "parse" | "corpus") => Err(USAGE.trim_end().to_owned()),
         Some(command) => Err(format!("unknown command {command:?}\n\n{USAGE}")),
         None => Ok(None),
@@ -359,6 +421,7 @@ enum Report {
     Scan(Vec<TokenRecord>),
     Parse(Vec<Observation>),
     Corpus(Value),
+    Search(Vec<Value>),
 }
 
 impl Report {
@@ -383,6 +446,13 @@ impl Report {
                 "events": events.iter().map(observation_json).collect::<Vec<_>>(),
             }),
             Self::Corpus(value) => value.clone(),
+            Self::Search(matches) => json!({
+                "protocol": 1,
+                "ok": true,
+                "mode": "search",
+                "match_count": matches.len(),
+                "matches": matches,
+            }),
         }
     }
 
@@ -399,6 +469,38 @@ impl Report {
                 })
                 .collect(),
             Self::Corpus(value) => corpus::text(value),
+            Self::Search(matches) => {
+                if matches.is_empty() {
+                    return "no matches\n".to_owned();
+                }
+                matches
+                    .iter()
+                    .map(|value| {
+                        let path = value["source"].as_str().unwrap_or("<input>");
+                        let start = value["root"]["span"]["start"].as_u64();
+                        let end = value["root"]["span"]["end"].as_u64();
+                        let location = match (start, end) {
+                            (Some(start), Some(end)) => format!("{path}:{start}..{end}"),
+                            _ => format!("{path}:(span unavailable)"),
+                        };
+                        let root = value["root"]["kind"].as_str().unwrap_or("?");
+                        let captures = value["captures"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .map(|capture| {
+                                format!(
+                                    "@{}={:?}",
+                                    capture["name"].as_str().unwrap_or("?"),
+                                    capture["node"]["text"]
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        format!("{location} {root} {captures}\n")
+                    })
+                    .collect()
+            }
             Self::Parse(events) => events
                 .iter()
                 .map(|event| match event {
@@ -438,9 +540,93 @@ fn observation_json(event: &Observation) -> Value {
     }
 }
 
+fn structural_node_json(document: &StructuralDocument, id: usize) -> Value {
+    let tree = document.tree();
+    let node = tree.node(id).expect("query node belongs to this tree");
+    let span = node
+        .span()
+        .map(|span| json!({"start": span.start, "end": span.end}));
+    json!({
+        "id": id,
+        "kind": tree.kind(id),
+        "category": if tree.is_terminal(id) == Some(true) { "terminal" } else { "component" },
+        "span": span,
+        "text": document.text(id),
+    })
+}
+
+fn search_inputs(
+    grammar_path: &str,
+    lexer_path: &str,
+    query_text: &str,
+    inputs: &[String],
+) -> Result<Vec<Value>, ToolError> {
+    let grammar_source = read_file(grammar_path, "grammar")?;
+    let lexer_source_text = read_file(lexer_path, "lexer source")?;
+    let parser = ParserPlan::build(&grammar_source).map_err(build_error)?;
+    let structural = StructuralPlan::new(&parser);
+    let syntax = compile_query(query_text)
+        .map_err(|error| ToolError::new("query_syntax", error.to_string()))?;
+    let pattern = structural
+        .prepare_query(&syntax)
+        .map_err(|error| ToolError::new("query_schema", error.to_string()))?;
+    let scanner = scanner_plan(&lexer_source_text)?;
+    let mut records = Vec::new();
+    for path in inputs {
+        let source = read_input(path)?;
+        let document = StructuralDocument::parse(&structural, &scanner, source).map_err(
+            |error| match error {
+                StructuralError::Parse(failure) => parse_failure(failure),
+                other => ToolError::new("structural_view", other.to_string()),
+            },
+        )?;
+        for matched in query(document.tree(), &pattern)
+            .map_err(|error| ToolError::new("query_match", error.to_string()))?
+        {
+            let captures = matched
+                .captures
+                .iter()
+                .map(|(name, id)| {
+                    json!({
+                        "name": name,
+                        "node": structural_node_json(&document, *id),
+                    })
+                })
+                .collect::<Vec<_>>();
+            let matched_nodes = matched
+                .matched_nodes
+                .iter()
+                .map(|id| structural_node_json(&document, *id))
+                .collect::<Vec<_>>();
+            records.push(json!({
+                "source": path,
+                "root": structural_node_json(&document, matched.root),
+                "matched_nodes": matched_nodes,
+                "captures": captures,
+            }));
+        }
+    }
+    Ok(records)
+}
+
 fn execute(command: &Command) -> Result<Report, ToolError> {
     match command {
         Command::Corpus { manifest, .. } => corpus::run(manifest).map(Report::Corpus),
+        Command::Search {
+            grammar,
+            lexer,
+            query,
+            query_file,
+            inputs,
+            ..
+        } => {
+            let query_text = match (query, query_file) {
+                (Some(text), None) => text.clone(),
+                (None, Some(path)) => read_file(path, "query")?,
+                _ => return Err(ToolError::new("internal", "invalid search query source")),
+            };
+            search_inputs(grammar, lexer, &query_text, inputs).map(Report::Search)
+        }
         Command::Check { grammar, .. } => {
             let source = read_file(grammar, "grammar")?;
             ParserPlan::build(&source).map_err(build_error)?;
@@ -487,6 +673,7 @@ fn main() -> ExitCode {
                     print!("{}", report.to_text());
                 }
                 if matches!(&report, Report::Corpus(value) if value["failed"].as_u64().unwrap_or(1) > 0)
+                    || matches!(&report, Report::Search(matches) if matches.is_empty())
                 {
                     ExitCode::FAILURE
                 } else {
@@ -499,12 +686,23 @@ fn main() -> ExitCode {
                 } else {
                     eprintln!("pyglot-lab: {}", error.to_text());
                 }
-                ExitCode::FAILURE
+                if matches!(command, Command::Search { .. }) {
+                    ExitCode::from(2)
+                } else {
+                    ExitCode::FAILURE
+                }
             }
         },
         Err(error) => {
             eprintln!("pyglot-lab: {error}");
-            ExitCode::FAILURE
+            if arguments
+                .first()
+                .is_some_and(|argument| argument == "search")
+            {
+                ExitCode::from(2)
+            } else {
+                ExitCode::FAILURE
+            }
         }
     }
 }
@@ -512,6 +710,51 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::{parse_arguments, Command, OutputFormat};
+
+    #[test]
+    fn search_requires_one_query_source_and_supports_multiple_files() {
+        let parsed = parse_arguments(&[
+            "search".into(),
+            "--grammar".into(),
+            "g.pyglot".into(),
+            "--lexer".into(),
+            "l.pyglot".into(),
+            "--query".into(),
+            "(Member) @m".into(),
+            "--input".into(),
+            "a.json".into(),
+            "--input".into(),
+            "b.json".into(),
+            "--format".into(),
+            "json".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed,
+            Some(Command::Search {
+                grammar: "g.pyglot".into(),
+                lexer: "l.pyglot".into(),
+                query: Some("(Member) @m".into()),
+                query_file: None,
+                inputs: vec!["a.json".into(), "b.json".into()],
+                format: OutputFormat::Json,
+            })
+        );
+        assert!(parse_arguments(&[
+            "search".into(),
+            "--grammar".into(),
+            "g".into(),
+            "--lexer".into(),
+            "l".into(),
+            "--query".into(),
+            "(X)".into(),
+            "--query-file".into(),
+            "q".into(),
+            "--input".into(),
+            "x".into(),
+        ])
+        .is_err());
+    }
 
     #[test]
     fn file_and_stdin_channels_and_output_format_are_explicit() {
