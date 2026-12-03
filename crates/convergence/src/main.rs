@@ -1,3 +1,13 @@
+//! Reports whether a public EBNF source can be turned into a deterministic
+//! ELR(1) plan, without evaluating any input.
+//!
+//! The distinction that matters for users of this tool is that a reported
+//! conflict is a *completed* analysis: generation proved the authored grammar
+//! ambiguous for the parser class and handed back diagnostics naming the
+//! offending lookahead. A non-zero exit then means "this grammar is not
+//! accepted by the generator", not "the check broke". Anything else is a genuine
+//! preparation failure and is reported separately.
+
 use std::fs;
 use std::io::{self, Read};
 use std::process::ExitCode;
@@ -20,6 +30,13 @@ fn read_grammar() -> Result<String, String> {
     }
 }
 
+/// Renders one conflict in the words an author can act on.
+///
+/// The participating symbol is optional because not every conflict class is
+/// attributable to a single lookahead symbol; printing a placeholder instead of
+/// omitting the field keeps each line comparable while making clear that the
+/// absence is a limitation of the report, not a claim that no symbol is
+/// involved.
 fn describe_conflict(conflict: &ParserConflict) -> String {
     let category = match conflict.kind {
         ParserConflictKind::ShiftReduce => "shift/reduce",
