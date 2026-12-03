@@ -439,52 +439,40 @@ enum Report {
     },
 }
 
-/// Keep source text and paths on one output line. Safe fragments remain raw;
-/// line breaks and control separators trigger a quoted, reversible escape form.
+/// Keep source text and paths on one output line without hiding characters a
+/// reader cannot see.
+///
+/// Text in which every character survives unchanged is emitted verbatim, so the
+/// ordinary case stays copy-pasteable and carries no quoting noise. Any character
+/// that could move a cursor, end the line, or be invisible on screen is escaped with
+/// the standard Rust escape, which covers the C0 and C1 controls, the line and
+/// paragraph separators, and the format characters, so a zero width space, a soft
+/// hyphen, a word joiner or a byte order mark stays visible rather than silently
+/// joining the text. The previous rule escaped only the control categories, which
+/// kept the one-line guarantee but let an invisible character pass through raw, and
+/// a hand-written escape table was the reason the two properties drifted apart.
+///
+/// Quoting is triggered by line-breaking and invisible characters only. A quotation
+/// mark and a backslash do not trigger it, because captured source text legitimately
+/// contains them: a string literal token captures its own delimiters, so forcing
+/// quoting there would double-escape every string in the output and make the common
+/// line harder to read. The consequence is stated rather than hidden: this form keeps
+/// one fragment on one line and keeps invisible characters visible, it is not a
+/// lossless encoding, and a bare output may itself contain quotation marks. Machine
+/// consumers read the JSON report, which carries text verbatim; the error channel and
+/// scan mode use Rust debug formatting, which quotes unconditionally.
 fn display_line_safe_text(source_text: &str) -> String {
-    let needs_quoting = source_text.chars().any(|character| {
-        character.is_control() || matches!(character, '\u{0085}' | '\u{2028}' | '\u{2029}')
-    });
-    if !needs_quoting {
+    let needs_escaping = source_text
+        .chars()
+        .any(|character| character.escape_debug().count() != 1 && !matches!(character, '"' | '\\'));
+    if !needs_escaping {
         return source_text.to_owned();
     }
 
-    let mut output = String::new();
+    let mut output = String::with_capacity(source_text.len() + 2);
     output.push('"');
     for character in source_text.chars() {
-        match character {
-            '"' => {
-                output.push('\\');
-                output.push('"');
-            }
-            '\\' => {
-                output.push('\\');
-                output.push('\\');
-            }
-            '\n' => {
-                output.push('\\');
-                output.push('n');
-            }
-            '\r' => {
-                output.push('\\');
-                output.push('r');
-            }
-            '\t' => {
-                output.push('\\');
-                output.push('t');
-            }
-            character
-                if character.is_control()
-                    || matches!(character, '\u{0085}' | '\u{2028}' | '\u{2029}') =>
-            {
-                output.push('\\');
-                output.push('u');
-                output.push('{');
-                output.push_str(&format!("{:x}", character as u32));
-                output.push('}');
-            }
-            character => output.push(character),
-        }
+        output.extend(character.escape_debug());
     }
     output.push('"');
     output
@@ -921,6 +909,34 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    /// Captured source text that already looks quoted stays raw. Triggering quoting
+    /// on quotation marks would escape every string literal token in the output, and
+    /// the cost of the resulting rawness is that the form cannot be decoded from its
+    /// own delimiters; the JSON report is the machine readable channel.
+    #[test]
+    fn captured_text_that_already_looks_quoted_stays_raw() {
+        assert_eq!(display_line_safe_text("\"one\""), "\"one\"");
+        let literal = "\"\\n\"";
+        assert_eq!(display_line_safe_text(literal), literal);
+        let real_break = "\"\n\"";
+        assert_eq!(display_line_safe_text(real_break), "\"\\\"\\n\\\"\"");
+        assert_eq!(display_line_safe_text(real_break).lines().count(), 1);
+    }
+
+    /// Anti-spoofing is part of the contract: characters that occupy no visible cell
+    /// are reported visibly, while an ordinary character outside the basic multilingual
+    /// plane stays raw because it cannot spoof anything.
+    #[test]
+    fn invisible_format_characters_stay_visible() {
+        for character in ['\u{200b}', '\u{00ad}', '\u{2060}', '\u{feff}'] {
+            let rendered = display_line_safe_text(&format!("a{character}b"));
+            assert!(rendered.starts_with('"'), "{rendered}");
+            assert!(!rendered.contains(character), "{rendered}");
+            assert_eq!(rendered.lines().count(), 1);
+        }
+        assert_eq!(display_line_safe_text("a\u{1f600}b"), "a\u{1f600}b");
+    }
+
     use super::{
         display_line_safe_text, parse_arguments, strip_query_file_comments, Command, OutputFormat,
     };
