@@ -21,6 +21,22 @@ The checked-in JSON grammar and lexer are authored descriptions for the generate
 
 Try the cases in `fixtures/`: the nested balanced-parentheses sample is valid; the incomplete sample reaches EOF before a closing group; and the invalid sample contains an unrecognized multibyte scalar. `tests/cli.rs` checks process status and standard streams, including structured-output behavior and the generated JSON differential corpus.
 
+## Structural search
+
+`search` reuses one compiled parser, scanner, structural plan and schema-prepared query across all inputs. It accepts repeated `--input FILE_OR_DIR` arguments; directories recurse through ordinary files in deterministic full-path order, while explicit argument order is retained. Symlink entries discovered inside a directory are skipped to avoid cycles; a symlink explicitly supplied as a file is read through the normal file path. No extension filter is applied, so every expanded file must parse under the one selected grammar and lexer.
+
+```sh
+cargo run --locked -p pyglot-lab -- search \
+  --grammar crates/pyglot-lab/grammars/json.pyglot \
+  --lexer crates/pyglot-lab/grammars/json.lex \
+  --query '(component:Member (terminal:STRING) @key (component:Value) @value)' \
+  --input crates/pyglot-lab/fixtures/editor-example.json
+```
+
+Nested query forms constrain an ordered subsequence of immediate children of each node; omitted punctuation may intervene, but a nested form does not mean “any descendant.” Component and terminal prefixes are explicit schema checks. Matches retain root, matched-node sequence, ordered capture groups, and each node's checked UTF-8 byte span/source text. The CLI orders results per file by root start byte, then end byte (shorter overlapping/nested roots first), then kind; stable ties retain the core matcher's deterministic order. This is CLI presentation only—the core query API continues to return its documented tree traversal order.
+
+Use `--query-file FILE` to maintain a query separately; `#` starts a line comment in query files. `--captures-only` emits only captured source fragments, one per output line, for piping. Safe single-line text is raw; captures containing line breaks or control separators use a quoted escaped representation so one capture cannot inject output lines. Text output includes spans and grouped names. `--format json` keeps the existing protocol-1 schema regardless of text presentation flags. Search exits 0 when matches exist, 1 when there are no matches, and 2 for grammar, query, lexical, parse, or input errors. `--input -` reads stdin and must be the sole input. Empty directories produce the ordinary no-match result. See the [eight-stage search tutorial](../../docs/tutorial/structural-search.md) for executable JSON, C# 1.x, Lua, query-file, multi-input, and Rust examples.
+
 ## Reproducible corpus runner
 
 A corpus is a JSON manifest with grammar and lexer paths relative to the manifest, plus ordered cases. Every referenced file must remain inside the manifest directory: absolute paths, `..` traversal, and symlinks resolving outside are rejected before referenced files are read. Each case has a nonempty unique name and an input path relative to the manifest; accepted cases cannot include failure expectations, while rejected cases require a supported `failure_kind` (`unexpected_token`, `early_eof`, `lexical_failure`, `parse_conflict`, or `internal`). The optional `span` is a half-open UTF-8 byte range; endpoints must be ordered, in range, and on UTF-8 boundaries. Extra observed tree/structure assertions are intentionally not offered: the public source parse observer reports terminal/reduction events, not a constructed syntax tree.

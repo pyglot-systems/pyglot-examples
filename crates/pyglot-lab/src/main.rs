@@ -1,6 +1,7 @@
 use std::env;
 use std::fs;
 use std::io::{self, Read};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use pyglot::lex::{GlobalScanner, GlobalScannerPlan};
@@ -18,7 +19,7 @@ use serde_json::{json, Value};
 
 mod corpus;
 
-const USAGE: &str = "Usage:\n  pyglot-lab check GRAMMAR.pyglot [--format text|json]\n  pyglot-lab scan LEXER_SOURCE --input FILE|- [--format text|json]\n  pyglot-lab parse GRAMMAR.pyglot --lexer LEXER_SOURCE --input FILE|- [--format text|json]\n  pyglot-lab search --grammar FILE --lexer FILE (--query EXPR|--query-file FILE) --input FILE [--input FILE ...] [--format text|json]\n  pyglot-lab corpus CORPUS.json [--format text|json]\n\nGrammar and lexer descriptions are read from files. Search processes each input with the same\nuser-supplied language descriptions and emits grouped captures with checked byte spans. Use\n--input - for stdin. JSON output uses protocol version 1. Search exits 0 on matches, 1 on no\nmatches, and 2 on query, grammar, lexical, or input errors.\n";
+const USAGE: &str = "Usage:\n  pyglot-lab check GRAMMAR.pyglot [--format text|json]\n  pyglot-lab scan LEXER_SOURCE --input FILE|- [--format text|json]\n  pyglot-lab parse GRAMMAR.pyglot --lexer LEXER_SOURCE --input FILE|- [--format text|json]\n  pyglot-lab search --grammar FILE --lexer FILE (--query EXPR|--query-file FILE) --input FILE_OR_DIR [--input FILE_OR_DIR ...] [--captures-only] [--format text|json]\n  pyglot-lab corpus CORPUS.json [--format text|json]\n\nGrammar and lexer descriptions are read from files. Search recursively expands input directories\nin deterministic path order and reuses one language plan and prepared query across the inputs.\nQuery files allow # line comments. Text output preserves ordered match/capture groups;\n--captures-only emits capture text for piping. Use --input - for stdin (alone). JSON output uses\nprotocol version 1. Search exits 0 on matches, 1 on no matches, and 2 on query, grammar, lexical,\nor input errors.\n";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OutputFormat {
@@ -53,6 +54,7 @@ enum Command {
         query: Option<String>,
         query_file: Option<String>,
         inputs: Vec<String>,
+        captures_only: bool,
         format: OutputFormat,
     },
 }
@@ -85,9 +87,18 @@ fn parse_search_arguments(arguments: &[String], format: OutputFormat) -> Result<
     let mut query = None;
     let mut query_file = None;
     let mut inputs = Vec::new();
+    let mut captures_only = false;
     let mut index = 0;
     while index < arguments.len() {
         let option = arguments[index].as_str();
+        if option == "--captures-only" {
+            if captures_only {
+                return Err("--captures-only may be specified once".to_owned());
+            }
+            captures_only = true;
+            index += 1;
+            continue;
+        }
         let value = arguments
             .get(index + 1)
             .ok_or_else(|| format!("missing value for {option}"))?;
@@ -123,6 +134,7 @@ fn parse_search_arguments(arguments: &[String], format: OutputFormat) -> Result<
         query,
         query_file,
         inputs,
+        captures_only,
         format,
     })
 }
@@ -421,7 +433,106 @@ enum Report {
     Scan(Vec<TokenRecord>),
     Parse(Vec<Observation>),
     Corpus(Value),
-    Search(Vec<Value>),
+    Search {
+        matches: Vec<Value>,
+        captures_only: bool,
+    },
+}
+
+/// Keep source text and paths on one output line. Safe fragments remain raw;
+/// line breaks and control separators trigger a quoted, reversible escape form.
+fn display_line_safe_text(source_text: &str) -> String {
+    let needs_quoting = source_text.chars().any(|character| {
+        character.is_control() || matches!(character, '\u{0085}' | '\u{2028}' | '\u{2029}')
+    });
+    if !needs_quoting {
+        return source_text.to_owned();
+    }
+
+    let mut output = String::new();
+    output.push('"');
+    for character in source_text.chars() {
+        match character {
+            '"' => {
+                output.push('\\');
+                output.push('"');
+            }
+            '\\' => {
+                output.push('\\');
+                output.push('\\');
+            }
+            '\n' => {
+                output.push('\\');
+                output.push('n');
+            }
+            '\r' => {
+                output.push('\\');
+                output.push('r');
+            }
+            '\t' => {
+                output.push('\\');
+                output.push('t');
+            }
+            character
+                if character.is_control()
+                    || matches!(character, '\u{0085}' | '\u{2028}' | '\u{2029}') =>
+            {
+                output.push('\\');
+                output.push('u');
+                output.push('{');
+                output.push_str(&format!("{:x}", character as u32));
+                output.push('}');
+            }
+            character => output.push(character),
+        }
+    }
+    output.push('"');
+    output
+}
+
+fn capture_span_text(node: &Value) -> String {
+    match (node["span"]["start"].as_u64(), node["span"]["end"].as_u64()) {
+        (Some(start), Some(end)) => format!("bytes {start}..{end}"),
+        _ => "span unavailable".to_owned(),
+    }
+}
+
+fn search_text(matches: &[Value], captures_only: bool) -> String {
+    if matches.is_empty() {
+        return "no matches\n".to_owned();
+    }
+    let mut output = String::new();
+    for value in matches {
+        if !captures_only {
+            let path = value["source"].as_str().unwrap_or("<input>");
+            let display_path = display_line_safe_text(path);
+            let root = &value["root"];
+            let location = match (root["span"]["start"].as_u64(), root["span"]["end"].as_u64()) {
+                (Some(start), Some(end)) => format!("{display_path}:{start}..{end}"),
+                _ => format!("{display_path}:(span unavailable)"),
+            };
+            output.push_str(&format!(
+                "{location} {}\n",
+                root["kind"].as_str().unwrap_or("?")
+            ));
+        }
+        for capture in value["captures"].as_array().into_iter().flatten() {
+            let node = &capture["node"];
+            let text = node["text"].as_str().unwrap_or("");
+            if captures_only {
+                output.push_str(&display_line_safe_text(text));
+                output.push('\n');
+            } else {
+                output.push_str(&format!(
+                    "  @{} {} = {}\n",
+                    capture["name"].as_str().unwrap_or("?"),
+                    capture_span_text(node),
+                    display_line_safe_text(text),
+                ));
+            }
+        }
+    }
+    output
 }
 
 impl Report {
@@ -446,7 +557,7 @@ impl Report {
                 "events": events.iter().map(observation_json).collect::<Vec<_>>(),
             }),
             Self::Corpus(value) => value.clone(),
-            Self::Search(matches) => json!({
+            Self::Search { matches, .. } => json!({
                 "protocol": 1,
                 "ok": true,
                 "mode": "search",
@@ -469,38 +580,10 @@ impl Report {
                 })
                 .collect(),
             Self::Corpus(value) => corpus::text(value),
-            Self::Search(matches) => {
-                if matches.is_empty() {
-                    return "no matches\n".to_owned();
-                }
-                matches
-                    .iter()
-                    .map(|value| {
-                        let path = value["source"].as_str().unwrap_or("<input>");
-                        let start = value["root"]["span"]["start"].as_u64();
-                        let end = value["root"]["span"]["end"].as_u64();
-                        let location = match (start, end) {
-                            (Some(start), Some(end)) => format!("{path}:{start}..{end}"),
-                            _ => format!("{path}:(span unavailable)"),
-                        };
-                        let root = value["root"]["kind"].as_str().unwrap_or("?");
-                        let captures = value["captures"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .map(|capture| {
-                                format!(
-                                    "@{}={:?}",
-                                    capture["name"].as_str().unwrap_or("?"),
-                                    capture["node"]["text"]
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        format!("{location} {root} {captures}\n")
-                    })
-                    .collect()
-            }
+            Self::Search {
+                matches,
+                captures_only,
+            } => search_text(matches, *captures_only),
             Self::Parse(events) => events
                 .iter()
                 .map(|event| match event {
@@ -555,12 +638,125 @@ fn structural_node_json(document: &StructuralDocument, id: usize) -> Value {
     })
 }
 
+/// Query files use `#` to end-of-line comments, while inline `--query` stays exact.
+/// The query language has no string literals, so this marker cannot ambiguously
+/// begin data; preserving line breaks keeps error context readable to the compiler.
+fn strip_query_file_comments(source: &str) -> String {
+    let mut output = String::with_capacity(source.len());
+    let mut in_comment = false;
+    for character in source.chars() {
+        if matches!(character, '\r' | '\n') {
+            in_comment = false;
+            output.push(character);
+        } else if character == '#' && !in_comment {
+            in_comment = true;
+        } else if !in_comment {
+            output.push(character);
+        }
+    }
+    output
+}
+
+fn path_to_input(path: PathBuf) -> Result<String, ToolError> {
+    path.into_os_string().into_string().map_err(|_| {
+        ToolError::new(
+            "io",
+            "search input path contains non-UTF-8 text and cannot be reported safely",
+        )
+    })
+}
+
+/// Expand each argument in place: explicit files retain argument order, while
+/// files beneath a directory are sorted by complete path before any source is read.
+fn expand_search_inputs(inputs: &[String]) -> Result<Vec<String>, ToolError> {
+    let mut expanded = Vec::new();
+    for input in inputs {
+        if input == "-" {
+            expanded.push(input.clone());
+            continue;
+        }
+        let path = Path::new(input);
+        let metadata = fs::metadata(path).map_err(|error| {
+            ToolError::new(
+                "io",
+                format!("could not inspect search input {input:?}: {error}"),
+            )
+        })?;
+        if metadata.is_file() {
+            expanded.push(input.clone());
+        } else if metadata.is_dir() {
+            let mut files = Vec::new();
+            collect_directory_files(path, &mut files)?;
+            files.sort_by(|left, right| left.as_os_str().cmp(right.as_os_str()));
+            expanded.extend(
+                files
+                    .into_iter()
+                    .map(path_to_input)
+                    .collect::<Result<Vec<_>, _>>()?,
+            );
+        } else {
+            return Err(ToolError::new(
+                "io",
+                format!("search input {input:?} is neither a regular file nor a directory"),
+            ));
+        }
+    }
+    Ok(expanded)
+}
+
+/// Walk only ordinary files and directories. Ignoring symlink entries prevents
+/// recursive cycles and keeps directory expansion within the requested tree.
+fn collect_directory_files(directory: &Path, output: &mut Vec<PathBuf>) -> Result<(), ToolError> {
+    let entries = fs::read_dir(directory).map_err(|error| {
+        ToolError::new(
+            "io",
+            format!("could not read input directory {directory:?}: {error}"),
+        )
+    })?;
+    let mut entries = entries
+        .map(|entry| {
+            entry.map_err(|error| {
+                ToolError::new(
+                    "io",
+                    format!("could not read an entry in {directory:?}: {error}"),
+                )
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let entry_type = entry.file_type().map_err(|error| {
+            ToolError::new(
+                "io",
+                format!("could not inspect search entry {:?}: {error}", entry.path()),
+            )
+        })?;
+        if entry_type.is_dir() {
+            collect_directory_files(&entry.path(), output)?;
+        } else if entry_type.is_file() {
+            output.push(entry.path());
+        }
+    }
+    Ok(())
+}
+
+fn query_source(query: &Option<String>, query_file: &Option<String>) -> Result<String, ToolError> {
+    match (query, query_file) {
+        (Some(text), None) => Ok(text.clone()),
+        (None, Some(path)) => {
+            read_file(path, "query file").map(|text| strip_query_file_comments(&text))
+        }
+        _ => Err(ToolError::new("internal", "invalid search query source")),
+    }
+}
+
 fn search_inputs(
     grammar_path: &str,
     lexer_path: &str,
     query_text: &str,
     inputs: &[String],
 ) -> Result<Vec<Value>, ToolError> {
+    let expanded_inputs = expand_search_inputs(inputs)?;
     let grammar_source = read_file(grammar_path, "grammar")?;
     let lexer_source_text = read_file(lexer_path, "lexer source")?;
     let parser = ParserPlan::build(&grammar_source).map_err(build_error)?;
@@ -572,7 +768,7 @@ fn search_inputs(
         .map_err(|error| ToolError::new("query_schema", error.to_string()))?;
     let scanner = scanner_plan(&lexer_source_text)?;
     let mut records = Vec::new();
-    for path in inputs {
+    for path in &expanded_inputs {
         let source = read_input(path)?;
         let document = StructuralDocument::parse(&structural, &scanner, source).map_err(
             |error| match error {
@@ -580,9 +776,24 @@ fn search_inputs(
                 other => ToolError::new("structural_view", other.to_string()),
             },
         )?;
-        for matched in query(document.tree(), &pattern)
-            .map_err(|error| ToolError::new("query_match", error.to_string()))?
-        {
+        let mut input_matches = query(document.tree(), &pattern)
+            .map_err(|error| ToolError::new("query_match", error.to_string()))?;
+        // Core query order is deterministic tree traversal, useful to API callers.
+        // The CLI instead presents roots by source byte, then shorter span, then
+        // kind; stable ties retain the core order for equal-span embeddings.
+        input_matches.sort_by(|left, right| {
+            let tree = document.tree();
+            let left_node = tree.node(left.root);
+            let right_node = tree.node(right.root);
+            let left_span = left_node.and_then(|node| node.span());
+            let right_span = right_node.and_then(|node| node.span());
+            let left_key = left_span.map_or((1, 0, 0), |span| (0, span.start, span.end));
+            let right_key = right_span.map_or((1, 0, 0), |span| (0, span.start, span.end));
+            left_key
+                .cmp(&right_key)
+                .then_with(|| tree.kind(left.root).cmp(&tree.kind(right.root)))
+        });
+        for matched in input_matches {
             let captures = matched
                 .captures
                 .iter()
@@ -618,14 +829,15 @@ fn execute(command: &Command) -> Result<Report, ToolError> {
             query,
             query_file,
             inputs,
+            captures_only,
             ..
         } => {
-            let query_text = match (query, query_file) {
-                (Some(text), None) => text.clone(),
-                (None, Some(path)) => read_file(path, "query")?,
-                _ => return Err(ToolError::new("internal", "invalid search query source")),
-            };
-            search_inputs(grammar, lexer, &query_text, inputs).map(Report::Search)
+            let query_text = query_source(query, query_file)?;
+            let matches = search_inputs(grammar, lexer, &query_text, inputs)?;
+            Ok(Report::Search {
+                matches,
+                captures_only: *captures_only,
+            })
         }
         Command::Check { grammar, .. } => {
             let source = read_file(grammar, "grammar")?;
@@ -673,7 +885,7 @@ fn main() -> ExitCode {
                     print!("{}", report.to_text());
                 }
                 if matches!(&report, Report::Corpus(value) if value["failed"].as_u64().unwrap_or(1) > 0)
-                    || matches!(&report, Report::Search(matches) if matches.is_empty())
+                    || matches!(&report, Report::Search { matches, .. } if matches.is_empty())
                 {
                     ExitCode::FAILURE
                 } else {
@@ -709,7 +921,9 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_arguments, Command, OutputFormat};
+    use super::{
+        display_line_safe_text, parse_arguments, strip_query_file_comments, Command, OutputFormat,
+    };
 
     #[test]
     fn search_requires_one_query_source_and_supports_multiple_files() {
@@ -737,6 +951,7 @@ mod tests {
                 query: Some("(Member) @m".into()),
                 query_file: None,
                 inputs: vec!["a.json".into(), "b.json".into()],
+                captures_only: false,
                 format: OutputFormat::Json,
             })
         );
@@ -783,5 +998,39 @@ mod tests {
             "extra".into(),
         ])
         .is_err());
+    }
+
+    #[test]
+    fn query_file_comments_preserve_line_endings_and_capture_text_is_safe() {
+        let crlf = format!("{}{}", char::from(13), char::from(10));
+        let source =
+            format!("# heading{crlf}(component:Member # inline{crlf} (terminal:STRING) @key)");
+        let cleaned = strip_query_file_comments(&source);
+        assert!(cleaned.starts_with(&crlf));
+        assert!(cleaned.contains(" (terminal:STRING) @key)"));
+        assert!(!cleaned.contains('#'));
+        assert_eq!(display_line_safe_text("plain λ"), "plain λ");
+        let multiline = display_line_safe_text(&format!("line 1{}line 2", char::from(10)));
+        assert!(multiline.starts_with('"') && multiline.ends_with('"'));
+        let escaped_newline = format!("{}n", char::from(92));
+        assert!(multiline.contains(&escaped_newline));
+        assert!(!multiline.contains(char::from(10)));
+        let control = display_line_safe_text(&format!("a{}b", char::from(0x1b)));
+        assert!(!control.contains(char::from(0x1b)));
+        assert!(control.contains("1b"));
+
+        let separators = [10, 0x1b, 0x85, 0x2028, 0x2029];
+        let unsafe_path: String = separators
+            .iter()
+            .map(|codepoint| char::from_u32(*codepoint).unwrap())
+            .collect();
+        let safe_path = display_line_safe_text(&unsafe_path);
+        assert!(safe_path.starts_with('"') && safe_path.ends_with('"'));
+        for codepoint in separators {
+            assert!(!safe_path.contains(char::from_u32(codepoint).unwrap()));
+        }
+        for escaped in [r"\u{1b}", r"\u{85}", r"\u{2028}", r"\u{2029}"] {
+            assert!(safe_path.contains(escaped));
+        }
     }
 }
