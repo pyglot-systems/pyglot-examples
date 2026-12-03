@@ -66,6 +66,8 @@ fn incomplete_projection_recovers_frames_but_is_not_executable() {
     assert!(analysis.bracket_facts[1].matching.is_some());
 }
 
+// Exhaustively compare short mixtures of delimiters, qualifiers, captures, whitespace and Unicode
+// atoms: tolerant recovery may add editor facts, but its strict-validity bit must track the compiler.
 #[test]
 fn editor_projection_and_strict_compiler_agree_on_syntax_validity() {
     let atoms = ["(", ")", "@", "A", ":", " ", "λ", "terminal:", "component:"];
@@ -211,6 +213,8 @@ fn schema_completion_replaces_only_the_name_fragment() {
     );
 }
 
+// Exercise the adapter's actual splice contract, including the point where replacing text before
+// `@` would produce the wrong token order; a selected candidate must yield compilable query bytes.
 #[test]
 fn capture_completion_respects_marker_boundaries_and_selected_edit_compiles() {
     let mut cache = DefinitionCache::default();
