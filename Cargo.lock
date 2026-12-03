@@ -2089,7 +2089,7 @@ checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 [[package]]
 name = "pyglot"
 version = "0.1.0"
-source = "git+https://github.com/pyglot-systems/pyglot?rev=9c3206c508e11d0427f1ed8073f0898d19245fe3#9c3206c508e11d0427f1ed8073f0898d19245fe3"
+source = "git+https://github.com/pyglot-systems/pyglot?rev=82aacb37da824cf79b41f6d155412b2a76275781#82aacb37da824cf79b41f6d155412b2a76275781"
 dependencies = [
  "regex-automata",
  "regex-syntax",
