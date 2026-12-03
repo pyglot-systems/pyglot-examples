@@ -43,7 +43,7 @@ é = "é"
 name = "👩🏽‍💻 🇩🇪 x̄"
 ```
 
-The parser reports `terminal IDENT bytes 0..6` for `变量`: the two ideographs occupy six UTF-8 bytes. The last string token is `bytes 91..121`, exactly 30 bytes including its quotes. Its content contains ten Unicode scalar values and occupies fifteen UTF-16 code units: `👩🏽‍💻` is four scalars/seven UTF-16 units, `🇩🇪` is two scalars/four UTF-16 units, and `x̄` is two scalars/two UTF-16 units; the two spaces make twelve scalars/seventeen units, and the quotes add two scalars/two units. These are different coordinate systems, not interchangeable offsets.
+The parser reports `terminal IDENT bytes 0..6` for `变量`: the two ideographs occupy six UTF-8 bytes. The last string token is `bytes 91..121`, exactly 30 bytes including its quotes. Its content contains ten Unicode scalar values and occupies fifteen UTF-16 code units: `👩🏽‍💻` is four scalars/seven UTF-16 units, `🇩🇪` is two scalars/four UTF-16 units, and `x̄` is two scalars/two UTF-16 units; the two spaces make ten scalars/fifteen units, and the quotes add two scalars/two units. These are different coordinate systems, not interchangeable offsets.
 
 Precomposed `é` and decomposed `é` are both accepted as identifiers, with spans `62..64` and `72..75` respectively. They may look alike, but their UTF-8 spellings differ (two versus three bytes) and Pyglot does not normalize them. The test independently slices the original UTF-8 source at those byte spans. A combining mark is allowed after an identifier-start character by XID_Continue, but the separate `invalid-leading-combining.pg` fixture begins with that mark and is rejected at bytes `0..2`.
 
