@@ -762,6 +762,55 @@ mod tests {
         parse_source(&source).expect("fixture parses")
     }
 
+    /// Repetition around an annotated role means the source never singled out
+    /// one value for that role. The DSL defines no selection among repeated
+    /// occurrences, so reading one of them would invent a distinction the
+    /// author never made; the document is refused instead.
+    #[test]
+    fn required_role_bound_inside_repetition_is_reported_as_repeating() {
+        // The shipped `.sm` fixtures cannot reach this contract: the state
+        // machine grammar declares no authored role at all, and the checked
+        // positional roles the reader installs resolve to at most one child,
+        // so `required_field_text` can only see Present, Absent or Unavailable.
+        // An authored grammar whose repeated atom carries the role is the only shape this crate
+        // can construct to reach the outcome. Whether other inputs reach it is core behaviour in
+        // the pinned dependency and is not claimed here.
+        let grammar = concat!(
+            "axiom Bag;\n",
+            "terminal LBRACE;\n",
+            "terminal RBRACE;\n",
+            "Bag = LBRACE @name Item* RBRACE;\n",
+            "Item = \"a\" | \"b\";\n",
+        );
+        let parser = pyglot::parser::ParserPlan::build_with_roles(grammar)
+            .expect("grammar with a role inside repetition compiles");
+        let mut lexical = pyglot::lex::LexicalSpec::builder();
+        lexical.emit_literal("{", "LBRACE");
+        lexical.emit_literal("}", "RBRACE");
+        lexical.emit_literal("a", "a");
+        lexical.emit_literal("b", "b");
+        lexical.skip_regex(r"\s+");
+        let scanner = pyglot::lex::GlobalScannerPlan::build_default(&lexical.build())
+            .expect("scanner for the authored grammar compiles");
+        let structural = pyglot::structural::StructuralPlan::with_authored_roles(&parser);
+        let document =
+            pyglot::structural::StructuralDocument::parse(&structural, &scanner, "{ a b }")
+                .expect("source repeating the annotated role parses");
+
+        // The structure variant is shared with the absent and unavailable outcomes, so the wording
+        // is the only discriminator available to this crate: there is no stable diagnostic code to
+        // assert on. The coupling to prose is deliberate and scoped to this test.
+        let error = required_field_text(&document.root_node(), "name")
+            .expect_err("a repeating role has no single text value");
+        let SourceDiagnostic::Structure(message) = &error else {
+            panic!("expected a structure diagnostic, observed {error:?}");
+        };
+        assert!(
+            message.contains("repeats"),
+            "unexpected diagnostic: {message}"
+        );
+    }
+
     #[test]
     fn structural_queries_extract_roles_without_resolving_names() {
         let machine = spec(concat!(
