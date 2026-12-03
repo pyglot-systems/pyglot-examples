@@ -30,6 +30,41 @@ const LUA54_GRAMMAR: &str = "grammars/lua54-subset.pyglot";
 const LUA54_LEXER: &str = "grammars/lua54-subset.lex";
 const SEARCH_QUERY: &str = "(component:Member (terminal:STRING) @key (component:Value))";
 
+struct TestDirectory(std::path::PathBuf);
+
+impl TestDirectory {
+    fn new(label: &str) -> Self {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock after epoch")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "pyglot-search-test-{}-{nonce}-{label}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&path).expect("create unique test directory");
+        Self(path)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TestDirectory {
+    fn drop(&mut self) {
+        let expected_parent = std::env::temp_dir();
+        let safe_name = self
+            .0
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with("pyglot-search-test-"));
+        if self.0.parent() == Some(expected_parent.as_path()) && safe_name {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
 #[test]
 fn search_returns_grouped_captures_spans_and_distinct_duplicate_keys() {
     let output = run(
@@ -64,6 +99,596 @@ fn search_returns_grouped_captures_spans_and_distinct_duplicate_keys() {
         captures[0]["node"]["span"]["end"].as_u64().unwrap()
             > captures[0]["node"]["span"]["start"].as_u64().unwrap()
     );
+}
+
+#[test]
+fn progressive_json_queries_preserve_grouped_captures_spans_and_schema() {
+    let queries = [
+        ("(component:Member) @member", vec!["member"]),
+        ("(component:Member (terminal:STRING) @key)", vec!["key"]),
+        (
+            "(component:Member (terminal:STRING) @key (component:Value) @value)",
+            vec!["key", "value"],
+        ),
+    ];
+    for (query, expected_captures) in queries {
+        let output = run(
+            &[
+                "search",
+                "--grammar",
+                JSON_GRAMMAR,
+                "--lexer",
+                JSON_LEXER,
+                "--query",
+                query,
+                "--input",
+                "fixtures/editor-example.json",
+                "--format",
+                "json",
+            ],
+            None,
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["protocol"], 1);
+        assert_eq!(report["match_count"], 3);
+        assert_eq!(report["matches"].as_array().unwrap().len(), 3);
+        let mut keys = report
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        keys.sort();
+        assert_eq!(keys, ["match_count", "matches", "mode", "ok", "protocol"]);
+        let first = report["matches"][0]["captures"].as_array().unwrap();
+        assert_eq!(
+            first
+                .iter()
+                .map(|capture| capture["name"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            expected_captures
+        );
+        let starts = report["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|matched| matched["root"]["span"]["start"].as_u64().unwrap())
+            .collect::<Vec<_>>();
+        assert!(starts.windows(2).all(|pair| pair[0] <= pair[1]));
+
+        let mut text_args = vec![
+            "search",
+            "--grammar",
+            JSON_GRAMMAR,
+            "--lexer",
+            JSON_LEXER,
+            "--query",
+            query,
+            "--input",
+            "fixtures/editor-example.json",
+        ];
+        if expected_captures.len() == 1 {
+            text_args.push("--captures-only");
+        }
+        let text_output = run(&text_args, None);
+        assert!(text_output.status.success());
+        let text = String::from_utf8(text_output.stdout).unwrap();
+        match expected_captures.as_slice() {
+            ["member"] => {
+                assert_eq!(text.lines().count(), 3);
+                assert!(
+                    text.contains("Pyglot")
+                        && text.contains("parentheses")
+                        && text.contains("true")
+                );
+            }
+            ["key"] => {
+                assert_eq!(text.lines().count(), 3);
+                assert!(
+                    text.contains("name") && text.contains("languages") && text.contains("valid")
+                );
+            }
+            ["key", "value"] => {
+                assert_eq!(
+                    text.lines().next(),
+                    Some("fixtures/editor-example.json:4..20 Member")
+                );
+                assert!(text.contains("@key bytes 4..10"));
+                assert!(text.contains("@value bytes 12..20"));
+                assert!(text.contains("Pyglot"));
+            }
+            _ => unreachable!("all tutorial stages provide their expected capture labels"),
+        }
+    }
+}
+
+#[test]
+fn cli_orders_nested_members_by_span_without_changing_core_postorder() {
+    use pyglot::lex::GlobalScannerPlan;
+    use pyglot::parser::ParserPlan;
+    use pyglot::structural::{compile_query, query, StructuralDocument, StructuralPlan};
+
+    let source = include_str!("fixtures/nested-members.json");
+    let parser = ParserPlan::build(include_str!("../grammars/json.pyglot")).unwrap();
+    let lexer = pyglot::lexer_source::parse(include_str!("../grammars/json.lex")).unwrap();
+    let scanner = GlobalScannerPlan::build_default(&lexer).unwrap();
+    let structural = StructuralPlan::new(&parser);
+    let syntax = compile_query("(component:Member)").unwrap();
+    let prepared = structural.prepare_query(&syntax).unwrap();
+    let document = StructuralDocument::parse(&structural, &scanner, source).unwrap();
+    let tree = document.tree();
+    // The core query follows node-construction postorder; the CLI sorts roots by source span.
+    let core_starts = query(tree, &prepared)
+        .unwrap()
+        .iter()
+        .map(|matched| tree.node(matched.root).unwrap().span().unwrap().start)
+        .collect::<Vec<_>>();
+    assert_eq!(core_starts.len(), 3);
+    assert!(core_starts[0] > core_starts[1]);
+
+    let output = run(
+        &[
+            "search",
+            "--grammar",
+            JSON_GRAMMAR,
+            "--lexer",
+            JSON_LEXER,
+            "--query",
+            "(component:Member)",
+            "--input",
+            "tests/fixtures/nested-members.json",
+            "--format",
+            "json",
+        ],
+        None,
+    );
+    assert_eq!(output.status.code(), Some(0));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["match_count"], 3);
+    let cli_starts = report["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|matched| matched["root"]["span"]["start"].as_u64().unwrap() as usize)
+        .collect::<Vec<_>>();
+    assert_eq!(cli_starts, [1, 10, 21]);
+    assert_ne!(core_starts, cli_starts);
+}
+
+#[test]
+fn search_returns_complete_immediate_child_embeddings_only() {
+    let repeated = run(
+        &[
+            "search",
+            "--grammar",
+            JSON_GRAMMAR,
+            "--lexer",
+            JSON_LEXER,
+            "--query",
+            "(component:Elements (component:Value) @first (component:Value) @second)",
+            "--input",
+            "-",
+            "--format",
+            "json",
+        ],
+        Some("[true,false,null]"),
+    );
+    assert_eq!(repeated.status.code(), Some(0));
+    let report: serde_json::Value = serde_json::from_slice(&repeated.stdout).unwrap();
+    assert_eq!(report["match_count"], 3);
+    let pairs = report["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|matched| {
+            matched["captures"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|capture| capture["node"]["text"].as_str().unwrap())
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        pairs,
+        [
+            vec!["true", "false"],
+            vec!["true", "null"],
+            vec!["false", "null"]
+        ]
+    );
+
+    let impossible_suffix = run(
+        &[
+            "search",
+            "--grammar",
+            JSON_GRAMMAR,
+            "--lexer",
+            JSON_LEXER,
+            "--query",
+            "(component:Elements (component:Value) @prefix (terminal:STRING))",
+            "--input",
+            "-",
+            "--format",
+            "json",
+        ],
+        Some("[true,false,null]"),
+    );
+    assert_eq!(impossible_suffix.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&impossible_suffix.stdout).unwrap();
+    assert_eq!(report["match_count"], 0);
+    assert!(report["matches"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn search_expands_directories_and_mixed_inputs_deterministically() {
+    use std::fs;
+
+    let temporary = TestDirectory::new("inputs");
+    let root = temporary.path().join("sources");
+    fs::create_dir_all(root.join("nested")).unwrap();
+    let json = include_str!("../fixtures/editor-example.json");
+    let a = root.join("a.json");
+    let nested = root.join("nested/c.json");
+    let z = root.join("z.json");
+    for path in [&a, &nested, &z] {
+        fs::write(path, json).unwrap();
+    }
+    let root_text = root.to_str().unwrap();
+
+    let run_directory = || {
+        run(
+            &[
+                "search",
+                "--grammar",
+                JSON_GRAMMAR,
+                "--lexer",
+                JSON_LEXER,
+                "--query",
+                SEARCH_QUERY,
+                "--input",
+                root_text,
+                "--format",
+                "json",
+            ],
+            None,
+        )
+    };
+    let output = run_directory();
+    assert!(output.status.success());
+    let first: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let repeated: serde_json::Value = serde_json::from_slice(&run_directory().stdout).unwrap();
+    assert_eq!(first["matches"], repeated["matches"]);
+    let sources = first["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|matched| matched["source"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    let expected = [&a, &nested, &z]
+        .into_iter()
+        .flat_map(|path| std::iter::repeat_n(path.to_str().unwrap().to_owned(), 3))
+        .collect::<Vec<_>>();
+    assert_eq!(sources, expected);
+
+    let mixed = run(
+        &[
+            "search",
+            "--grammar",
+            JSON_GRAMMAR,
+            "--lexer",
+            JSON_LEXER,
+            "--query",
+            SEARCH_QUERY,
+            "--input",
+            z.to_str().unwrap(),
+            "--input",
+            root_text,
+            "--format",
+            "json",
+        ],
+        None,
+    );
+    assert!(mixed.status.success());
+    let mixed: serde_json::Value = serde_json::from_slice(&mixed.stdout).unwrap();
+    let sources = mixed["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|matched| matched["source"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        sources,
+        [
+            z.to_str().unwrap(),
+            z.to_str().unwrap(),
+            z.to_str().unwrap(),
+            a.to_str().unwrap(),
+            a.to_str().unwrap(),
+            a.to_str().unwrap(),
+            nested.to_str().unwrap(),
+            nested.to_str().unwrap(),
+            nested.to_str().unwrap(),
+            z.to_str().unwrap(),
+            z.to_str().unwrap(),
+            z.to_str().unwrap(),
+        ]
+    );
+}
+
+#[test]
+fn tutorial_query_file_and_recursive_input_directory_are_executable() {
+    let output = run(
+        &[
+            "search",
+            "--grammar",
+            JSON_GRAMMAR,
+            "--lexer",
+            JSON_LEXER,
+            "--query-file",
+            "../../docs/tutorial/structural-search/member-query.scm",
+            "--input",
+            "../../docs/tutorial/structural-search/inputs",
+            "--format",
+            "json",
+        ],
+        None,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["protocol"], 1);
+    assert_eq!(report["match_count"], 4);
+    assert_eq!(
+        report["matches"][0]["source"],
+        "../../docs/tutorial/structural-search/inputs/basic.json"
+    );
+    assert_eq!(
+        report["matches"][2]["source"],
+        "../../docs/tutorial/structural-search/inputs/nested/settings.json"
+    );
+    assert_eq!(report["matches"][0]["captures"][0]["name"], "key");
+    assert_eq!(report["matches"][0]["captures"][1]["name"], "value");
+}
+
+#[test]
+fn search_query_file_comments_and_capture_extraction_are_safe() {
+    use std::fs;
+
+    let temporary = TestDirectory::new("capture");
+    let root = temporary.path().join("inputs");
+    fs::create_dir_all(root.join("sub")).unwrap();
+    let input = root.join("sub/value.json");
+    fs::write(&input, "{\n  \"one\":\n    1\n}\n").unwrap();
+    let query_file = temporary.path().join("members.scm");
+    fs::write(
+        &query_file,
+        "# query files permit comments\n(component:Member # root\n (terminal:STRING) @key # key\n (component:Value) @value)\n",
+    )
+    .unwrap();
+
+    let output = run(
+        &[
+            "search",
+            "--grammar",
+            JSON_GRAMMAR,
+            "--lexer",
+            JSON_LEXER,
+            "--query-file",
+            query_file.to_str().unwrap(),
+            "--input",
+            root.to_str().unwrap(),
+            "--format",
+            "json",
+        ],
+        None,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["protocol"], 1);
+    assert_eq!(report["match_count"], 1);
+    let captures = report["matches"][0]["captures"].as_array().unwrap();
+    assert_eq!(captures[0]["name"], "key");
+    assert_eq!(captures[1]["name"], "value");
+
+    let text = run(
+        &[
+            "search",
+            "--grammar",
+            JSON_GRAMMAR,
+            "--lexer",
+            JSON_LEXER,
+            "--query",
+            "(component:Member (terminal:STRING) @key (component:Value) @value)",
+            "--input",
+            input.to_str().unwrap(),
+        ],
+        None,
+    );
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("@key bytes "));
+    assert!(text.contains("= \"one\""));
+    assert!(text.contains("@value bytes "));
+    assert!(!text.contains("String(\""));
+
+    let captures_only = run(
+        &[
+            "search",
+            "--grammar",
+            JSON_GRAMMAR,
+            "--lexer",
+            JSON_LEXER,
+            "--query",
+            "(component:Member) @member",
+            "--input",
+            input.to_str().unwrap(),
+            "--captures-only",
+        ],
+        None,
+    );
+    assert_eq!(captures_only.status.code(), Some(0));
+    let captured = "\"one\":\n    1";
+    assert_eq!(
+        String::from_utf8(captures_only.stdout).unwrap(),
+        format!("{captured:?}\n")
+    );
+
+    let captures_json = run(
+        &[
+            "search",
+            "--grammar",
+            JSON_GRAMMAR,
+            "--lexer",
+            JSON_LEXER,
+            "--query",
+            "(component:Member) @member",
+            "--input",
+            input.to_str().unwrap(),
+            "--captures-only",
+            "--format",
+            "json",
+        ],
+        None,
+    );
+    assert_eq!(captures_json.status.code(), Some(0));
+    let json: serde_json::Value = serde_json::from_slice(&captures_json.stdout).unwrap();
+    assert_eq!(json.as_object().unwrap().len(), 5);
+    assert_eq!(json["mode"], "search");
+    assert_eq!(json["match_count"], 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn search_text_escapes_untrusted_paths_but_json_preserves_them() {
+    use std::fs;
+
+    let temporary = TestDirectory::new("unsafe-path");
+    let mut filename = String::from("unsafe");
+    for codepoint in [10, 0x1b, 0x85, 0x2028, 0x2029] {
+        filename.push(char::from_u32(codepoint).unwrap());
+    }
+    filename.push_str(".json");
+    let input = temporary.path().join(filename);
+    fs::write(&input, r#"{"key":1}"#).unwrap();
+    let input_path = input.to_str().unwrap();
+
+    let text_output = run(
+        &[
+            "search",
+            "--grammar",
+            JSON_GRAMMAR,
+            "--lexer",
+            JSON_LEXER,
+            "--query",
+            "(component:Member)",
+            "--input",
+            input_path,
+        ],
+        None,
+    );
+    assert_eq!(text_output.status.code(), Some(0));
+    let text = String::from_utf8(text_output.stdout).unwrap();
+    assert_eq!(text.lines().count(), 1);
+    assert!(text.starts_with('"'));
+    assert!(text.contains(r"\n"));
+    let header = text.strip_suffix('\n').unwrap();
+    for codepoint in [10, 0x1b, 0x85, 0x2028, 0x2029] {
+        assert!(
+            !header.contains(char::from_u32(codepoint).unwrap()),
+            "text header contains U+{codepoint:04X}: {header:?}"
+        );
+    }
+    for escaped in [r"\u{1b}", r"\u{85}", r"\u{2028}", r"\u{2029}"] {
+        assert!(text.contains(escaped));
+    }
+
+    let json_output = run(
+        &[
+            "search",
+            "--grammar",
+            JSON_GRAMMAR,
+            "--lexer",
+            JSON_LEXER,
+            "--query",
+            "(component:Member)",
+            "--input",
+            input_path,
+            "--format",
+            "json",
+        ],
+        None,
+    );
+    assert_eq!(json_output.status.code(), Some(0));
+    let report: serde_json::Value = serde_json::from_slice(&json_output.stdout).unwrap();
+    assert_eq!(report.as_object().unwrap().len(), 5);
+    assert_eq!(report["protocol"], 1);
+    assert_eq!(report["matches"][0]["source"], input_path);
+}
+
+#[test]
+fn search_reuses_shared_csharp1x_and_lua_grammars() {
+    let csharp = run(
+        &[
+            "search",
+            "--grammar",
+            "../../experiments/csharp-1.x/csharp1-core.pyglot",
+            "--lexer",
+            "../../experiments/csharp-1.x/csharp1.lex",
+            "--query",
+            "(component:ClassDeclaration (terminal:IDENTIFIER) @name)",
+            "--input",
+            "../../experiments/csharp-1.x/fixtures/valid-simple.cs",
+        ],
+        None,
+    );
+    assert!(
+        csharp.status.success(),
+        "{}",
+        String::from_utf8_lossy(&csharp.stderr)
+    );
+    let csharp_text = String::from_utf8(csharp.stdout).unwrap();
+    assert_eq!(csharp_text.lines().count(), 2);
+    assert!(csharp_text.starts_with(
+        "../../experiments/csharp-1.x/fixtures/valid-simple.cs:33..155 ClassDeclaration"
+    ));
+    assert!(csharp_text.contains("@name bytes 39..49 = Calculator"));
+
+    let lua = run(
+        &[
+            "search",
+            "--grammar",
+            LUA54_GRAMMAR,
+            "--lexer",
+            LUA54_LEXER,
+            "--query",
+            "(component:LocalDecl (terminal:NAME) @name)",
+            "--input",
+            "fixtures/lua54-valid.lua",
+            "--captures-only",
+        ],
+        None,
+    );
+    assert!(
+        lua.status.success(),
+        "{}",
+        String::from_utf8_lossy(&lua.stderr)
+    );
+    let lua = String::from_utf8(lua.stdout).unwrap();
+    let names = lua.lines().collect::<Vec<_>>();
+    assert_eq!(&names[..3], ["total", "hex_fraction", "quotient"]);
+    assert_eq!(names.len(), 9);
 }
 
 #[test]
