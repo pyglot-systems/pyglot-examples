@@ -1,0 +1,6 @@
+machine multiple_initial {
+  state idle;
+  state busy;
+  initial idle;
+  initial busy;
+}

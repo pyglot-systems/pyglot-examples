@@ -1,0 +1,6 @@
+stateDiagram-v2
+    state "locked" as locked
+    state "unlocked" as unlocked
+    [*] --> locked
+    locked --> unlocked : coin
+    unlocked --> locked : push

@@ -1,0 +1,8 @@
+machine turnstile {
+  state locked;
+  state unlocked;
+  initial locked;
+
+  transition locked -> unlocked on coin;
+  transition unlocked -> locked on push;
+}

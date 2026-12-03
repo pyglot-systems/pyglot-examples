@@ -1,0 +1,3 @@
+machine missing_initial {
+  state idle;
+}
