@@ -17,4 +17,4 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/pyglot-systems/pyglot-examples"
 
 [workspace.dependencies]
-pyglot = { git = "https://github.com/pyglot-systems/pyglot", package = "pyglot", rev = "5dfe3c4079d1bb28204ade40815be846ffe4dc80" }
+pyglot = { git = "https://github.com/pyglot-systems/pyglot", package = "pyglot", rev = "ac4a402b8eaa2581b36df00971e61526c698c431" }

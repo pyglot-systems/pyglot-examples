@@ -5,7 +5,8 @@ use pyglot::{
     parser::ParserPlan,
     pilot::token::TargetSpan,
     structural::{
-        compile_query, query_with_budgets, QueryError, StructuralDocument, StructuralPlan,
+        compile_query, query_with_budgets, QueryError, QueryFailureCause, StructuralDocument,
+        StructuralPlan,
     },
 };
 
@@ -260,11 +261,18 @@ impl<'parser> StructuralQuerySession<'parser> {
         let matches =
             match query_with_budgets(self.document.tree(), &query, result_limit, work_limit) {
                 Ok(matches) => matches,
+                // Only the typed cause decides the branch here. The interim measure
+                // this replaces matched the failure message against two engine
+                // literals, so an upstream reword silently turned a budget exhaustion
+                // into an evaluation failure with nothing failing at runtime. The
+                // pinned core revision carries the cause across the public boundary
+                // unchanged and never recomputes it from the message, which is what
+                // makes this branch safe; the message below is presentation only.
                 Err(error) if is_budget_failure(&error) => {
                     return StructuralQueryViewModel {
                         document_revision: self.document_revision,
                         query_revision,
-                        status: StructuralQueryStatus::BudgetFailure(error.to_string()),
+                        status: StructuralQueryStatus::BudgetFailure(error.message().to_owned()),
                         embeddings: Vec::new(),
                         display_order: Vec::new(),
                     }
@@ -273,7 +281,9 @@ impl<'parser> StructuralQuerySession<'parser> {
                     return StructuralQueryViewModel {
                         document_revision: self.document_revision,
                         query_revision,
-                        status: StructuralQueryStatus::EvaluationFailure(error.to_string()),
+                        status: StructuralQueryStatus::EvaluationFailure(
+                            error.message().to_owned(),
+                        ),
                         embeddings: Vec::new(),
                         display_order: Vec::new(),
                     }
@@ -430,23 +440,17 @@ fn occurrence_by_target(
     occurrences
 }
 
-/// Classifies an engine error as a budget exhaustion rather than a generic
-/// evaluation failure, so the interface can offer to raise the budgets instead
-/// of reporting an internal error.
-///
-/// The coupling below is deliberate and pinned, not an accident of convenience:
-/// the engine exposes only a message on `QueryError`, with no error kind, so the
-/// two literals `"query search-work budget exceeded"` and
-/// `"query completed-match limit exceeded"` are the only signal available. An
-/// upstream reword silently reclassifies budget exhaustion as an evaluation
-/// failure, which is invisible at runtime. The unit test
-/// `budget_exhaustion_message_is_pinned_to_the_engine_contract` is the alarm for
-/// that: it drives a real `query_with_budgets` exhaustion through the public API
-/// and asserts this exact message text, so a reword fails the test loudly.
+/// Reports whether the engine stopped because a caller-selected limit ran out, so
+/// the interface can offer to raise the budgets instead of reporting an internal
+/// error. `QueryFailureCause::Other` deliberately falls through to the generic
+/// evaluation failure: it means only "not a limit", so a new engine failure mode
+/// arriving there cannot be shown as an exhaustion of budgets the caller never
+/// spent.
 fn is_budget_failure(error: &QueryError) -> bool {
     matches!(
-        error.0.as_str(),
-        "query search-work budget exceeded" | "query completed-match limit exceeded"
+        error.cause(),
+        QueryFailureCause::SearchWorkBudgetExhausted
+            | QueryFailureCause::CompletedMatchLimitExceeded
     )
 }
 
@@ -510,14 +514,13 @@ mod tests {
         ));
     }
 
-    /// Alarm for the string coupling in `is_budget_failure`. The engine reports
-    /// budget exhaustion through a message only, so the two literals there are the
-    /// whole signal. This test drives the public `query_with_budgets` API into each
-    /// real exhaustion through the session and asserts the exact text: an upstream
-    /// reword fails here loudly instead of silently reclassifying budget exhaustion
-    /// as a generic evaluation failure.
+    /// Budget exhaustion is recognised through the typed cause the engine publishes,
+    /// for both exhaustion paths, while every other rejection keeps the cause `Other`
+    /// so it reaches the evaluation-failure presentation instead of the offer to raise
+    /// budgets that were never spent. The message assertion at the end is presentation
+    /// only: the interface renders this text verbatim and no branch depends on it.
     #[test]
-    fn budget_exhaustion_messages_are_pinned_to_the_engine_contract() {
+    fn budget_exhaustion_is_classified_by_the_typed_cause() {
         let parser = ParserPlan::build(GROUP_GRAMMAR).unwrap();
         let source = lexer_source::parse(GROUP_LEXER).unwrap();
         let scanner = GlobalScannerPlan::build_default(&source).unwrap();
@@ -527,32 +530,32 @@ mod tests {
 
         let work_exhaustion = query_with_budgets(session.document.tree(), &prepared, 10, 0)
             .expect_err("a zero work budget cannot complete a search");
-        assert!(is_budget_failure(&work_exhaustion));
         assert_eq!(
-            work_exhaustion.to_string(),
-            "query search-work budget exceeded",
-            "the engine reworded its search-work budget message; update is_budget_failure"
+            work_exhaustion.cause(),
+            QueryFailureCause::SearchWorkBudgetExhausted
         );
+        assert!(is_budget_failure(&work_exhaustion));
 
         let result_exhaustion =
             query_with_budgets(session.document.tree(), &prepared, 1, usize::MAX)
                 .expect_err("one completed match cannot hold every node match");
-        assert!(is_budget_failure(&result_exhaustion));
         assert_eq!(
-            result_exhaustion.to_string(),
-            "query completed-match limit exceeded",
-            "the engine reworded its completed-match limit message; update is_budget_failure"
+            result_exhaustion.cause(),
+            QueryFailureCause::CompletedMatchLimitExceeded
         );
+        assert!(is_budget_failure(&result_exhaustion));
 
-        // Negative half of the classifier contract. The assertions above only prove
-        // the two budget messages map to BudgetFailure, so a mutation making
-        // `is_budget_failure` return true for every error still passes them. These
-        // two fail that mutation: an error the engine raises for another reason must
-        // stay a diagnostic or an evaluation failure, never a budget exhaustion that
-        // offers to raise budgets that were never spent. Both errors come from the
-        // engine itself rather than from a hand-built value, so the classification is
-        // pinned against real engine output.
+        // The engine documents the two exhaustion causes as mutually exclusive: the
+        // result cap is consulted only after a match completes and work exhaustion is
+        // reported by the search itself. No call can carry both, so there is no
+        // combined case to assert here.
+
+        // Negative half of the contract: a failure that is not a limit exhaustion
+        // stays outside the budget branch. These come from the engine itself rather
+        // than from a hand-built value, so the classification is pinned against real
+        // engine output.
         let invalid_pattern = compile_query("(").expect_err("an unclosed pattern cannot compile");
+        assert_eq!(invalid_pattern.cause(), QueryFailureCause::Other);
         assert!(
             !is_budget_failure(&invalid_pattern),
             "a syntax error was classified as budget exhaustion"
@@ -563,17 +566,44 @@ mod tests {
             .plan
             .prepare_query(&unknown_component)
             .expect_err("the schema rejects a component it does not define");
+        assert_eq!(schema_error.cause(), QueryFailureCause::Other);
         assert!(
             !is_budget_failure(&schema_error),
             "an unknown component was classified as budget exhaustion"
         );
 
+        let exhaustion = session
+            .evaluate_with_budgets("(component:Node)", 5, 10, 0)
+            .status;
         assert!(matches!(
-            session
-                .evaluate_with_budgets("(component:Node)", 5, 10, 0)
-                .status,
+            exhaustion,
             StructuralQueryStatus::BudgetFailure(_)
         ));
+
+        // Presentation only, never classification: the status payload is the engine
+        // message verbatim because the interface renders it to the reader.
+        let StructuralQueryStatus::BudgetFailure(message) = exhaustion else {
+            unreachable!("the assertion above established the budget status")
+        };
+        assert_eq!(message, work_exhaustion.message());
+
+        // A non-budget failure that reaches the same call must not be shown as a
+        // budget exhaustion: a query prepared for one schema is rejected on a tree
+        // from another schema and the engine reports that rejection as `Other`.
+        let foreign_grammar = "axiom Document\nterminal WORD\nDocument = WORD*\n";
+        let foreign_lexer = "WORD = [\"a\"]+ -> WORD\n";
+        let foreign_parser = ParserPlan::build(foreign_grammar).unwrap();
+        let foreign_source = lexer_source::parse(foreign_lexer).unwrap();
+        let foreign_scanner = GlobalScannerPlan::build_default(&foreign_source).unwrap();
+        let foreign =
+            StructuralQuerySession::new(&foreign_parser, &foreign_scanner, "a".into(), 6).unwrap();
+        let cross_schema = query_with_budgets(foreign.document.tree(), &prepared, 10, usize::MAX)
+            .expect_err("a query from another schema cannot run on this tree");
+        assert_eq!(cross_schema.cause(), QueryFailureCause::Other);
+        assert!(
+            !is_budget_failure(&cross_schema),
+            "a cross-schema rejection was shown as budget exhaustion"
+        );
     }
 
     #[test]

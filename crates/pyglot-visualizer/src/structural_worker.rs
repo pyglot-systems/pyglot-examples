@@ -492,12 +492,7 @@ impl<'a> WorkerCapacity<'a> {
             if held >= limit {
                 return None;
             }
-            match live.compare_exchange_weak(
-                held,
-                held + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
+            match live.compare_exchange_weak(held, held + 1, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => {
                     return Some(Self {
                         live,
@@ -1245,5 +1240,82 @@ mod tests {
             "the entry point and the guard destructor must retire one worker once, so a \
              dropped guard after an explicit release cannot return a slot twice"
         );
+    }
+
+    /// The ceiling must hold under real contention, not only under the sequential
+    /// probe above. Claims run on the UI thread and releases on detached worker
+    /// threads, so the racing pair this test reproduces is a refused claim and a
+    /// release landing while it is being refused. Every successful claim below
+    /// checks that the counter still covers it, because a guard handed out after a
+    /// decrement leaves the counter under-counting, and each such guard later
+    /// releases a slot it does not own: the unsigned counter wraps to usize::MAX
+    /// and refuses every activation for the rest of the session with zero live
+    /// workers. The final zero check is the one that fires first on that defect;
+    /// the per-claim ceiling check fires on any transient overshoot.
+    #[test]
+    fn contended_claims_never_exceed_the_ceiling_and_all_slots_return() {
+        const LIMIT: usize = 3;
+        const THREADS: usize = 8;
+        const ROUNDS: usize = 4000;
+        let live = AtomicUsize::new(0);
+        let start = std::sync::Barrier::new(THREADS);
+        std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                let live = &live;
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    for round in 0..ROUNDS {
+                        if let Some(mut slot) = WorkerCapacity::claim(LIMIT, live) {
+                            assert!(
+                                live.load(Ordering::Acquire) <= LIMIT,
+                                "a live guard is always counted, so the population \
+                                 never exceeds its ceiling"
+                            );
+                            if round % 3 == 0 {
+                                slot.release();
+                            }
+                        } else if round % 5 == 0 {
+                            thread::yield_now();
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(
+            live.load(Ordering::Acquire),
+            0,
+            "every guard released exactly the slot it counted, so the population is \
+             empty after the last thread joins and never wrapped below zero"
+        );
+    }
+
+    /// A release that lands while a claim is being refused must be seen as a free
+    /// slot by a later claim, and the guard that later claim hands out must be
+    /// counted by the counter at once. A claim loop that hands the slot back and
+    /// then returns a guard passes the refusal and the later success but leaves the
+    /// counter at zero while the guard is held. Observed under the reintroduced
+    /// give-back loop: this test passed there, because that loop only miscounts when
+    /// a release lands inside a single claim, so the contended test above carries
+    /// the detection and this one pins the handoff the ceiling relies on.
+    #[test]
+    fn a_release_during_a_refused_claim_leaves_a_counted_slot_for_the_next_claim() {
+        let live = AtomicUsize::new(0);
+        let holder = WorkerCapacity::claim(1, &live).expect("an empty population claims");
+        assert!(
+            WorkerCapacity::claim(1, &live).is_none(),
+            "the population is at its ceiling before the release"
+        );
+        drop(holder);
+        let mut reclaimer = WorkerCapacity::claim(1, &live)
+            .expect("a release that landed during the refusal frees the slot");
+        assert_eq!(
+            live.load(Ordering::Acquire),
+            1,
+            "the guard handed out after a refused claim is counted by the counter, \
+             not claimed after its own give-back"
+        );
+        reclaimer.release();
+        assert_eq!(live.load(Ordering::Acquire), 0);
     }
 }

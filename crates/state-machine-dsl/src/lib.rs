@@ -306,6 +306,15 @@ fn required_field_text(
                 node.kind()
             ))
         }),
+        // The advanced core reports a role bound inside repetition as Many rather
+        // than as a single view. This reader needs one text value per required role
+        // and the DSL defines no selection among repeated children, so the rejected
+        // alternative of taking the first child would fabricate a value the source
+        // never singled out; a repeating field is reported instead.
+        FieldOutcome::Many(_) => Err(SourceDiagnostic::Structure(format!(
+            "required role {field:?} on {:?} repeats and has no single value",
+            node.kind()
+        ))),
         FieldOutcome::Absent => Err(SourceDiagnostic::Structure(format!(
             "required role {field:?} on {:?} was absent",
             node.kind()
