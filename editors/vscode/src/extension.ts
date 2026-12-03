@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as vscode from "vscode";
 import { LanguageClient, LanguageClientOptions, ServerOptions } from "vscode-languageclient/node";
+import { selectorsFromManifest } from "./manifest";
 
 const DEFAULT_MANIFEST = "crates/pyglot-lab/languages.json";
 const SERVER_BUILD_HINT = "cargo build --locked -p pyglot-lab --features lsp --bin pyglot-lsp";
@@ -48,6 +49,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     return;
   }
 
+  let manifestSelectors;
+  try {
+    manifestSelectors = selectorsFromManifest(JSON.parse(fs.readFileSync(manifest, "utf8")) as unknown, manifest);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    await vscode.window.showErrorMessage(detail.startsWith("Invalid Pyglot") ? detail : `Cannot read Pyglot language manifest ${manifest}: ${detail}`);
+    return;
+  }
+
   const serverOptions: ServerOptions = {
     run: {
       command: serverPath,
@@ -61,14 +71,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }
   };
   const clientOptions: LanguageClientOptions = {
+    // Dynamic selectors mirror the server's URI-extension routing; they are
+    // independent of VS Code's languageId and static language contributions.
     documentSelector: [
       { scheme: "file", language: "json" },
       { scheme: "file", language: "parentheses" },
       { scheme: "file", language: "pyglot-grammar" },
       { scheme: "file", language: "pyglot-lexer" },
-      // The server identifies C# by the .cs path extension, so this selector
-      // also works when no other extension has assigned a VS Code language ID.
-      { scheme: "file", pattern: "**/*.cs" }
+      ...manifestSelectors.selectors
     ],
     outputChannelName: "Pyglot Language Server"
   };

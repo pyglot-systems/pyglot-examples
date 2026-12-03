@@ -26,7 +26,11 @@ If the Extension Development Host is already open and you change extension setti
 }
 ```
 
-`server.path` may be left empty to use `<definitionRoot>/target/debug/pyglot-lsp`. `server.manifest` is resolved relative to the definition root unless given as an absolute path. The selectors cover the checked-in manifest's `.json`, `.paren`, `.pyglot`, and `.lex` languages plus `.cs`; arbitrary new manifest extensions are not discovered dynamically. The `.cs` selector uses the file path extension because the server maps C# by `.cs`; the extension does not replace VS Code's C# language implementation.
+`server.path` may be left empty to use `<definitionRoot>/target/debug/pyglot-lsp`. `server.manifest` is resolved relative to the definition root unless given as an absolute path. At startup, the client validates the selected manifest and derives `file` pattern selectors from each `languages[].extensions` and optional `csharp.extensions` entry. A new manifest extension is therefore routed without a Rust change; the LSP chooses roles from the document URI's file extension, not `languageId`, so a generic or unknown VS Code language ID is sufficient. Invalid shapes, unsafe extensions, repeated IDs, or extension conflicts stop startup with a manifest-path diagnostic rather than registering partial selectors.
+
+VS Code must also activate the extension before it can read a workspace-specific manifest. `onStartupFinished` covers that case, while the existing static language activations remain useful. Dynamic selectors do not dynamically contribute language IDs, native language configurations, or grammar support. `files.associations` is an optional way to choose editor presentation for an extension, not an LSP routing prerequisite. The `.cs` selector likewise follows file extension; this client does not replace VS Code's C# implementation.
+
+There is one language-client process and one definition root per window. The first workspace folder is the default definition root and document workspace; explicitly setting `pyglot.server.definitionRoot` to an external checkout is supported. A multi-root workspace does not select a separate manifest per folder. Changing the manifest or server settings requires reloading the window; restart the window after manifest edits so selectors and server arguments are rebuilt.
 
 ## What the server actually provides
 
