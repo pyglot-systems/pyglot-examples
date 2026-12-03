@@ -208,6 +208,59 @@ fn progressive_json_queries_preserve_grouped_captures_spans_and_schema() {
 }
 
 #[test]
+fn cli_orders_nested_members_by_span_without_changing_core_postorder() {
+    use pyglot::lex::GlobalScannerPlan;
+    use pyglot::parser::ParserPlan;
+    use pyglot::structural::{compile_query, query, StructuralDocument, StructuralPlan};
+
+    let source = include_str!("fixtures/nested-members.json");
+    let parser = ParserPlan::build(include_str!("../grammars/json.pyglot")).unwrap();
+    let lexer = pyglot::lexer_source::parse(include_str!("../grammars/json.lex")).unwrap();
+    let scanner = GlobalScannerPlan::build_default(&lexer).unwrap();
+    let structural = StructuralPlan::new(&parser);
+    let syntax = compile_query("(component:Member)").unwrap();
+    let prepared = structural.prepare_query(&syntax).unwrap();
+    let document = StructuralDocument::parse(&structural, &scanner, source).unwrap();
+    let tree = document.tree();
+    // The core query follows node-construction postorder; the CLI sorts roots by source span.
+    let core_starts = query(tree, &prepared)
+        .unwrap()
+        .iter()
+        .map(|matched| tree.node(matched.root).unwrap().span().unwrap().start)
+        .collect::<Vec<_>>();
+    assert_eq!(core_starts.len(), 3);
+    assert!(core_starts[0] > core_starts[1]);
+
+    let output = run(
+        &[
+            "search",
+            "--grammar",
+            JSON_GRAMMAR,
+            "--lexer",
+            JSON_LEXER,
+            "--query",
+            "(component:Member)",
+            "--input",
+            "tests/fixtures/nested-members.json",
+            "--format",
+            "json",
+        ],
+        None,
+    );
+    assert_eq!(output.status.code(), Some(0));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["match_count"], 3);
+    let cli_starts = report["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|matched| matched["root"]["span"]["start"].as_u64().unwrap() as usize)
+        .collect::<Vec<_>>();
+    assert_eq!(cli_starts, [1, 10, 21]);
+    assert_ne!(core_starts, cli_starts);
+}
+
+#[test]
 fn search_returns_complete_immediate_child_embeddings_only() {
     let repeated = run(
         &[
@@ -514,6 +567,74 @@ fn search_query_file_comments_and_capture_extraction_are_safe() {
     assert_eq!(json.as_object().unwrap().len(), 5);
     assert_eq!(json["mode"], "search");
     assert_eq!(json["match_count"], 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn search_text_escapes_untrusted_paths_but_json_preserves_them() {
+    use std::fs;
+
+    let temporary = TestDirectory::new("unsafe-path");
+    let mut filename = String::from("unsafe");
+    for codepoint in [10, 0x1b, 0x85, 0x2028, 0x2029] {
+        filename.push(char::from_u32(codepoint).unwrap());
+    }
+    filename.push_str(".json");
+    let input = temporary.path().join(filename);
+    fs::write(&input, r#"{"key":1}"#).unwrap();
+    let input_path = input.to_str().unwrap();
+
+    let text_output = run(
+        &[
+            "search",
+            "--grammar",
+            JSON_GRAMMAR,
+            "--lexer",
+            JSON_LEXER,
+            "--query",
+            "(component:Member)",
+            "--input",
+            input_path,
+        ],
+        None,
+    );
+    assert_eq!(text_output.status.code(), Some(0));
+    let text = String::from_utf8(text_output.stdout).unwrap();
+    assert_eq!(text.lines().count(), 1);
+    assert!(text.starts_with('"'));
+    assert!(text.contains(r"\n"));
+    let header = text.strip_suffix('\n').unwrap();
+    for codepoint in [10, 0x1b, 0x85, 0x2028, 0x2029] {
+        assert!(
+            !header.contains(char::from_u32(codepoint).unwrap()),
+            "text header contains U+{codepoint:04X}: {header:?}"
+        );
+    }
+    for escaped in [r"\u{1b}", r"\u{85}", r"\u{2028}", r"\u{2029}"] {
+        assert!(text.contains(escaped));
+    }
+
+    let json_output = run(
+        &[
+            "search",
+            "--grammar",
+            JSON_GRAMMAR,
+            "--lexer",
+            JSON_LEXER,
+            "--query",
+            "(component:Member)",
+            "--input",
+            input_path,
+            "--format",
+            "json",
+        ],
+        None,
+    );
+    assert_eq!(json_output.status.code(), Some(0));
+    let report: serde_json::Value = serde_json::from_slice(&json_output.stdout).unwrap();
+    assert_eq!(report.as_object().unwrap().len(), 5);
+    assert_eq!(report["protocol"], 1);
+    assert_eq!(report["matches"][0]["source"], input_path);
 }
 
 #[test]

@@ -439,10 +439,9 @@ enum Report {
     },
 }
 
-/// Keep one safe source fragment on one output line. Ordinary captures remain raw;
-/// only text containing line breaks or control separators receives an explicit,
-/// reversible Rust-style quoted representation.
-fn display_capture_text(source_text: &str) -> String {
+/// Keep source text and paths on one output line. Safe fragments remain raw;
+/// line breaks and control separators trigger a quoted, reversible escape form.
+fn display_line_safe_text(source_text: &str) -> String {
     let needs_quoting = source_text.chars().any(|character| {
         character.is_control() || matches!(character, '\u{0085}' | '\u{2028}' | '\u{2029}')
     });
@@ -450,7 +449,45 @@ fn display_capture_text(source_text: &str) -> String {
         return source_text.to_owned();
     }
 
-    format!("{source_text:?}")
+    let mut output = String::new();
+    output.push('"');
+    for character in source_text.chars() {
+        match character {
+            '"' => {
+                output.push('\\');
+                output.push('"');
+            }
+            '\\' => {
+                output.push('\\');
+                output.push('\\');
+            }
+            '\n' => {
+                output.push('\\');
+                output.push('n');
+            }
+            '\r' => {
+                output.push('\\');
+                output.push('r');
+            }
+            '\t' => {
+                output.push('\\');
+                output.push('t');
+            }
+            character
+                if character.is_control()
+                    || matches!(character, '\u{0085}' | '\u{2028}' | '\u{2029}') =>
+            {
+                output.push('\\');
+                output.push('u');
+                output.push('{');
+                output.push_str(&format!("{:x}", character as u32));
+                output.push('}');
+            }
+            character => output.push(character),
+        }
+    }
+    output.push('"');
+    output
 }
 
 fn capture_span_text(node: &Value) -> String {
@@ -468,10 +505,11 @@ fn search_text(matches: &[Value], captures_only: bool) -> String {
     for value in matches {
         if !captures_only {
             let path = value["source"].as_str().unwrap_or("<input>");
+            let display_path = display_line_safe_text(path);
             let root = &value["root"];
             let location = match (root["span"]["start"].as_u64(), root["span"]["end"].as_u64()) {
-                (Some(start), Some(end)) => format!("{path}:{start}..{end}"),
-                _ => format!("{path}:(span unavailable)"),
+                (Some(start), Some(end)) => format!("{display_path}:{start}..{end}"),
+                _ => format!("{display_path}:(span unavailable)"),
             };
             output.push_str(&format!(
                 "{location} {}\n",
@@ -482,14 +520,14 @@ fn search_text(matches: &[Value], captures_only: bool) -> String {
             let node = &capture["node"];
             let text = node["text"].as_str().unwrap_or("");
             if captures_only {
-                output.push_str(&display_capture_text(text));
+                output.push_str(&display_line_safe_text(text));
                 output.push('\n');
             } else {
                 output.push_str(&format!(
                     "  @{} {} = {}\n",
                     capture["name"].as_str().unwrap_or("?"),
                     capture_span_text(node),
-                    display_capture_text(text),
+                    display_line_safe_text(text),
                 ));
             }
         }
@@ -884,7 +922,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::{
-        display_capture_text, parse_arguments, strip_query_file_comments, Command, OutputFormat,
+        display_line_safe_text, parse_arguments, strip_query_file_comments, Command, OutputFormat,
     };
 
     #[test]
@@ -971,14 +1009,28 @@ mod tests {
         assert!(cleaned.starts_with(&crlf));
         assert!(cleaned.contains(" (terminal:STRING) @key)"));
         assert!(!cleaned.contains('#'));
-        assert_eq!(display_capture_text("plain λ"), "plain λ");
-        let multiline = display_capture_text(&format!("line 1{}line 2", char::from(10)));
+        assert_eq!(display_line_safe_text("plain λ"), "plain λ");
+        let multiline = display_line_safe_text(&format!("line 1{}line 2", char::from(10)));
         assert!(multiline.starts_with('"') && multiline.ends_with('"'));
         let escaped_newline = format!("{}n", char::from(92));
         assert!(multiline.contains(&escaped_newline));
         assert!(!multiline.contains(char::from(10)));
-        let control = display_capture_text(&format!("a{}b", char::from(0x1b)));
+        let control = display_line_safe_text(&format!("a{}b", char::from(0x1b)));
         assert!(!control.contains(char::from(0x1b)));
         assert!(control.contains("1b"));
+
+        let separators = [10, 0x1b, 0x85, 0x2028, 0x2029];
+        let unsafe_path: String = separators
+            .iter()
+            .map(|codepoint| char::from_u32(*codepoint).unwrap())
+            .collect();
+        let safe_path = display_line_safe_text(&unsafe_path);
+        assert!(safe_path.starts_with('"') && safe_path.ends_with('"'));
+        for codepoint in separators {
+            assert!(!safe_path.contains(char::from_u32(codepoint).unwrap()));
+        }
+        for escaped in [r"\u{1b}", r"\u{85}", r"\u{2028}", r"\u{2029}"] {
+            assert!(safe_path.contains(escaped));
+        }
     }
 }
