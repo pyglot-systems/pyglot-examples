@@ -1,6 +1,7 @@
 use std::{
+    error::Error,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc, Condvar, Mutex,
     },
     thread::{self, JoinHandle},
@@ -341,7 +342,7 @@ impl WorkerShared {
     /// revision the mailbox has moved past could only be followed by another
     /// rebuild or by shutdown, which made an evaluation arm look unreachable. That
     /// invariant describes the current call sites, not a property the mailbox
-    /// enforces, and this thread belongs to a library: a panic on a worker thread
+    /// enforces, and this thread belongs to a host process: a panic on a worker thread
     /// aborts the host process over work that merely became stale, so the
     /// unexpected arm now degrades into the failure outcome the surrounding code
     /// already uses for work it could not evaluate.
@@ -428,16 +429,166 @@ enum WorkerExit {
     Shutdown,
 }
 
+/// Ceiling on structurally live query workers for this process.
+///
+/// One worker serves the pane the user is looking at. The remaining slots absorb
+/// activations whose thread had not left its engine call yet when the host dropped
+/// that worker; see `WorkerCapacity`. An activation rate above what that covers
+/// reaches the ceiling, which is the designed outcome rather than a defect: a
+/// further activation is refused and says so instead of adding a thread this
+/// process cannot stop. A larger ceiling only raises how many abandoned engine
+/// calls may run at once, which is the cost the bound exists to cap.
+const MAX_LIVE_WORKERS: usize = 4;
+
+/// The population of live workers for this process. Kept as a plain counter rather
+/// than a registry of worker identities: nothing in the host has to address a
+/// specific live worker, it only has to know whether another one may start, so the
+/// counter has no lock to hold while a worker is inside an engine call and no
+/// entries left behind by a thread that unwound.
+static LIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+/// A claimed slot in that population, released when `release` is called or when the
+/// guard is dropped.
+///
+/// Invariant: a slot covers a worker from the moment `StructuralQueryWorker::new`
+/// decides to start its thread until that thread's entry point has run to
+/// completion or unwound. It is deliberately *not* released by
+/// `StructuralQueryWorker::drop`, which detaches the thread precisely because its
+/// engine call cannot be interrupted. A worker still inside `ParserPlan::build` or
+/// inside a query evaluation is alive and holds a thread, a parser plan and a
+/// structural document, so it still holds its slot. Releasing in the destructor was
+/// rejected because the ceiling would then count how many workers were started
+/// recently instead of how many are live, and rapid activations would leak threads
+/// while the counter read as free.
+///
+/// A panic is the reason the release is the guard destructor and not a statement
+/// after the engine call: an unwinding worker thread would retire no slot, so a few
+/// failures would spend the whole population for the rest of the session. The guard
+/// lives on the worker thread alone and the destructor of the handle never touches
+/// it, so one path retires one slot, and `release` is idempotent so a thread that
+/// knows it is finished can retire early without its guard counting it a second
+/// time.
+struct WorkerCapacity<'a> {
+    live: &'a AtomicUsize,
+    released: bool,
+}
+
+impl<'a> WorkerCapacity<'a> {
+    /// Claim one of `limit` slots without blocking, or report that the ceiling is
+    /// reached. Only the counter is touched here, so a caller can hold the slot
+    /// before attempting anything that could fail.
+    fn claim(limit: usize, live: &'a AtomicUsize) -> Option<Self> {
+        // The guard is handed out only when the compare-exchange itself moved the
+        // counter from a value below the limit to that value plus one, so the
+        // counter always counts every live guard and no release can drive it below
+        // zero. A provisional fetch_add given back on refusal was rejected: a
+        // release racing the give-back let this loop hand out a guard after a
+        // decrement, so the counter under-counted that worker, the ceiling was
+        // exceeded, and the guard later released a slot it did not own. The
+        // unsigned counter wrapped to usize::MAX and refused every activation for
+        // the rest of the session with zero live workers.
+        let mut held = live.load(Ordering::Acquire);
+        loop {
+            if held >= limit {
+                return None;
+            }
+            match live.compare_exchange_weak(
+                held,
+                held + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(Self {
+                        live,
+                        released: false,
+                    })
+                }
+                Err(current) => held = current,
+            }
+        }
+    }
+
+    /// Retire this slot early, so the only owner of the guard can be the thread
+    /// entry point that is about to return. Idempotent, because a release from a
+    /// panic unwinding and a release from the normal path must count once.
+    fn release(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        self.live.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl Drop for WorkerCapacity<'_> {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Why an activation was refused.
+#[derive(Debug)]
+pub(crate) struct WorkerActivationRefused {
+    live_limit: usize,
+}
+
+impl WorkerActivationRefused {
+    /// The text the host publishes for a refused activation. It names the ceiling
+    /// and the action that frees a slot, because the host cannot read the
+    /// population and has no other way to tell its user what to do next.
+    pub(crate) fn message(&self) -> String {
+        format!(
+            "structural-query worker limit reached: {limit} structural query workers are \
+             still running their engine calls; wait for one to finish, or switch to \
+             another pane and back, and send the query again",
+            limit = self.live_limit
+        )
+    }
+}
+
+impl core::fmt::Display for WorkerActivationRefused {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter.write_str(&self.message())
+    }
+}
+
+impl Error for WorkerActivationRefused {}
+
 /// One opt-in worker owns the borrowed plan and its document on the same thread.
 /// Its mailbox coalesces pending edits, and no UI callback waits for parser
 /// construction, document parsing, query execution, or worker shutdown.
+///
+/// Population invariant: at most `MAX_LIVE_WORKERS` workers of this process are live
+/// at once, where live means its thread has not finished running. An activation
+/// that finds the ceiling reached is refused without starting a thread, and it
+/// leaves the worker the pane already has untouched; the refusal is published as
+/// `StructuralQueryStatus::DocumentUnavailable`, so the user reads why this
+/// activation has no result instead of watching a pane wait forever, and every
+/// other pane and selection the workbench holds stays as it was. Refusing is better
+/// than an unbounded population because each live worker holds an OS thread, a
+/// parser plan and a structural document that nothing can interrupt or free early:
+/// unbounded growth trades the whole process, and every other pane in it, for
+/// activations the user already abandoned. The ceiling cannot stall an activation,
+/// because a refusal returns immediately and a worker finishing its engine call
+/// retires its slot, so a later activation succeeds as soon as the population
+/// shrinks.
 pub(crate) struct StructuralQueryWorker {
     shared: Arc<WorkerShared>,
     _thread: Option<JoinHandle<()>>,
 }
 
 impl StructuralQueryWorker {
-    pub(crate) fn new() -> Result<Self, String> {
+    /// Start a worker, or refuse the activation because the live population already
+    /// stands at `MAX_LIVE_WORKERS`; see the type invariant. A refusal is an error
+    /// and not a wait, and hosts already publish errors as an unavailable document,
+    /// so the calling frame returns with its state intact either way.
+    pub(crate) fn new() -> Result<Self, Box<dyn Error + Send + Sync>> {
+        let Some(slot) = WorkerCapacity::claim(MAX_LIVE_WORKERS, &LIVE_WORKERS) else {
+            return Err(Box::new(WorkerActivationRefused {
+                live_limit: MAX_LIVE_WORKERS,
+            }));
+        };
         let shared = Arc::new(WorkerShared {
             pending: Mutex::new(PendingWork::default()),
             work_ready: Condvar::new(),
@@ -451,8 +602,13 @@ impl StructuralQueryWorker {
         let worker_shared = Arc::clone(&shared);
         let thread = thread::Builder::new()
             .name("pyglot-structural-query".into())
-            .spawn(move || run_worker(worker_shared))
-            .map_err(|error| format!("could not start structural-query worker: {error}"))?;
+            .spawn(move || run_worker(worker_shared, slot))
+            .map_err(|error| -> Box<dyn Error + Send + Sync> {
+                // The slot is retired here and not by unwinding: `slot` moved into
+                // the closure that never ran, so dropping it in this frame is the
+                // only release this failed start can have.
+                format!("could not start structural-query worker: {error}").into()
+            })?;
         Ok(Self {
             shared,
             _thread: Some(thread),
@@ -501,14 +657,26 @@ impl StructuralQueryWorker {
 
 impl Drop for StructuralQueryWorker {
     fn drop(&mut self) {
+        // Releasing the slot here was rejected twice over: the thread is still
+        // running, so the population would be under-counted for exactly the window
+        // the bound exists to cover, and the release would then be the only owner of
+        // a guard the worker thread also retires, which is a double decrement
+        // waiting for a worker that unwinds instead of returning.
         self.shared.shutdown();
         // Dropping the handle detaches; the UI never joins behind in-flight
-        // bounded query work or a source rebuild.
+        // bounded query work or a source rebuild. The detached thread retires its
+        // own slot from its capacity guard once its engine call returns or unwinds,
+        // so detaching releases capacity without the UI waiting for it.
         self._thread.take();
     }
 }
 
-fn run_worker(shared: Arc<WorkerShared>) {
+fn run_worker(shared: Arc<WorkerShared>, _capacity: WorkerCapacity<'_>) {
+    // The capacity guard is owned by this entry point, not by the handle the host
+    // drops, so the live population covers the engine work this thread may still be
+    // doing after its host let it go. It retires as this frame ends, which is the
+    // one moment that is both immediately after the last engine call and reached by
+    // an unwind as well as by a return.
     let mut next_rebuild = None;
     loop {
         let request = match next_rebuild.take() {
@@ -639,6 +807,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
 
     fn shared() -> WorkerShared {
         WorkerShared {
@@ -951,6 +1120,130 @@ mod tests {
             "a rejected invalidation must not advance the newest query revision, \
              because a published snapshot could otherwise be attributed to a query \
              revision nobody supplied"
+        );
+    }
+
+    /// Pinned property: the population of live workers is bounded, and the slot an
+    /// activation claimed comes back when that worker's thread finishes, not when
+    /// its host drops the handle.
+    ///
+    /// Workers are real ones and are parked, never dropped, so each holds a slot and
+    /// the ceiling is reached by activations alone rather than by poking a counter.
+    /// This is the only test in this binary that constructs a real worker, and a
+    /// worker retires its slot on its own thread, so reaching the ceiling with fewer
+    /// than `MAX_LIVE_WORKERS` workers held here would mean slots leaked by an
+    /// earlier exit, not a bound.
+    #[test]
+    fn live_workers_are_bounded_and_a_finished_worker_frees_capacity() {
+        let mut held: Vec<StructuralQueryWorker> = Vec::new();
+        let mut refused = None;
+        for _ in 0..MAX_LIVE_WORKERS + 1 {
+            match StructuralQueryWorker::new() {
+                Ok(worker) => held.push(worker),
+                Err(error) => {
+                    refused = Some(error);
+                    break;
+                }
+            }
+        }
+        let refused = refused.expect(
+            "an activation past the ceiling is refused; this expect is the assertion that \
+             fails when the ceiling is removed, because every activation then starts \
+             another thread and none is refused",
+        );
+        assert!(
+            held.len() <= MAX_LIVE_WORKERS,
+            "the constructor accepted {} activations while the ceiling is {MAX_LIVE_WORKERS}",
+            held.len()
+        );
+        assert_eq!(
+            held.len(),
+            MAX_LIVE_WORKERS,
+            "the population has to fill to the ceiling before an activation is refused"
+        );
+        let message = refused.to_string();
+        assert!(
+            message.contains(&MAX_LIVE_WORKERS.to_string()),
+            "a refusal publishes the ceiling it hit, so the user learns to wait for a \
+             worker instead of retrying blindly; got {message}"
+        );
+
+        // A refusal degrades one activation only. The worker that serves the pane
+        // keeps its mailbox, still accepts work, and is not shut down by an
+        // activation that never started a thread.
+        let serving = held.pop().expect("the first slot is claimed");
+        serving.rebuild(
+            1,
+            1,
+            "grammar".into(),
+            "lexer".into(),
+            "input".into(),
+            "query".into(),
+        );
+        assert!(
+            serving.shared.is_current(1, 1),
+            "a refused activation must not disturb the worker the pane is using"
+        );
+        serving.invalidate_query(1, 2);
+        assert!(serving.shared.is_current(1, 2));
+
+        // Release the handle without joining, the way the host does when the pane
+        // changes. The thread wakes from its parked wait, returns, and retires its
+        // slot from the capacity guard it owns, so capacity comes back on its own.
+        held.pop().expect("a second slot is claimed");
+        let mut revived = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            match StructuralQueryWorker::new() {
+                Ok(worker) => {
+                    revived = Some(worker);
+                    break;
+                }
+                Err(_) => thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        let revived = revived
+            .expect("a worker whose engine call finished releases capacity for a later activation");
+        revived.rebuild(
+            7,
+            1,
+            "grammar".into(),
+            "lexer".into(),
+            "input".into(),
+            "query".into(),
+        );
+        assert!(
+            revived.shared.is_current(7, 1),
+            "an activation that got capacity back has to be usable, not merely constructed"
+        );
+        drop(held);
+        drop(revived);
+    }
+
+    /// Pinned property of the mechanism the bound rests on: a claim is refused once
+    /// the ceiling is reached, a release makes the slot claimable again, and one
+    /// worker retires exactly one slot however many paths reach the release. With
+    /// the ceiling removed the first refusal below never happens and that assertion
+    /// fails; with a release in the worker destructor instead of on the worker
+    /// thread, the population would count starts rather than live workers.
+    #[test]
+    fn a_capacity_slot_is_refused_at_the_ceiling_and_reclaimed_once() {
+        let live = AtomicUsize::new(0);
+        let mut first = WorkerCapacity::claim(1, &live).expect("an empty population claims");
+        assert!(
+            WorkerCapacity::claim(1, &live).is_none(),
+            "a population at its ceiling is detected, not exceeded"
+        );
+        first.release();
+        let mut second = WorkerCapacity::claim(1, &live).expect("a released slot is claimable");
+        assert_eq!(live.load(Ordering::Acquire), 1);
+        second.release();
+        drop(second);
+        assert_eq!(
+            live.load(Ordering::Acquire),
+            0,
+            "the entry point and the guard destructor must retire one worker once, so a \
+             dropped guard after an explicit release cannot return a slot twice"
         );
     }
 }
