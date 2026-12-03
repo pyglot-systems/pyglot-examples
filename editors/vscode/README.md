@@ -71,10 +71,10 @@ The smoke uses an intentionally invalid JSON document to demonstrate push diagno
 After `npm install`, package the extension locally with:
 
 ```sh
-npm exec --yes --package=@vscode/vsce@4.1.1 -- vsce package
+bash scripts/package.sh
 ```
 
-The `vscode:prepublish` hook compiles the client. `.vscodeignore` keeps the production `vscode-languageclient` dependency closure and excludes development-only packages; update that allowlist if the runtime dependency tree changes. This creates a local VSIX only and does not publish it.
+The packaging script temporarily includes the canonical repository license texts and NOTICE in the VSIX. The `vscode:prepublish` hook compiles the client. `.vscodeignore` keeps the production `vscode-languageclient` dependency closure and excludes development-only packages; update that allowlist if the runtime dependency tree changes. This creates a local VSIX only and does not publish it.
 
 ## Shared server with Neovim
 
