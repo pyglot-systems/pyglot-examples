@@ -1,12 +1,11 @@
 //! Shows the parser boundary without a scanner at all.
 //!
 //! A `TokenSource` is the narrowest contract the parser needs: it can be asked
-//! what terminal comes next and told that one was consumed. Everything usually
-//! associated with lexing — reading characters, applying a lexer specification,
-//! producing source spans — belongs to a different layer and simply does not
-//! exist here. That is what this example is demonstrating: recognition can be
-//! driven by caller-owned terminal identities, and consumers that need spans or
-//! text must choose a token source that actually provides them.
+//! what terminal comes next and told that one was consumed. This example's
+//! `PairTokens` supplies only terminal identities; it leaves the trait's optional
+//! token spans and EOF location absent and uses the default end-of-input cause.
+//! Other token sources can provide locations and distinguish lexical failure from
+//! genuine EOF, so a consumer's location needs depend on its chosen implementation.
 
 use std::process::ExitCode;
 

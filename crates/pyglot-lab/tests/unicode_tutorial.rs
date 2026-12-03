@@ -9,9 +9,9 @@ const GRAMMAR: &str = "grammars/unicode-assignment.pyglot";
 const LEXER: &str = "grammars/unicode-assignment.lex";
 const VALID: &str = "fixtures/unicode/valid-source.pg";
 const INVALID_START: &str = "fixtures/unicode/invalid-leading-combining.pg";
-// The captures name the two Unicode-bearing positions separately on purpose: a
-// capture is a query-level binding, distinct from the authored grammar role of
-// the same child, and both are distinct from the physical byte span it points at.
+// The captures name the two Unicode-bearing positions separately on purpose:
+// these are query-level bindings, not authored grammar roles (this grammar has no
+// role annotations), and their names remain distinct from the nodes' byte spans.
 const QUERY: &str = "(component:Assignment (terminal:IDENT) @name (terminal:STRING) @value)";
 
 fn run(args: &[&str]) -> Output {
@@ -74,6 +74,56 @@ fn structural_search_returns_exact_utf8_capture_spans() {
         stdout.contains("valid-source.pg:84..121 Assignment"),
         "{stdout}"
     );
+    assert!(stdout.contains("@name bytes 0..6 = 变量"), "{stdout}");
+    assert!(stdout.contains("@value bytes 9..17 = \"你好\""), "{stdout}");
+    assert!(
+        stdout.contains("@name bytes 72..75 = \"e\\u{301}\""),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("@value bytes 78..83 = \"\\\"e\\u{301}\\\"\""),
+        "{stdout}"
+    );
+    assert!(stdout.contains("@name bytes 84..88 = name"), "{stdout}");
+    assert!(
+        stdout.contains("@value bytes 91..121 = \"\\\"👩🏽\\u{200d}💻 🇩🇪 x\\u{304}\\\"\""),
+        "{stdout}"
+    );
+
+    let json_output = run(&[
+        "search",
+        "--grammar",
+        GRAMMAR,
+        "--lexer",
+        LEXER,
+        "--query",
+        QUERY,
+        "--input",
+        VALID,
+        "--format",
+        "json",
+    ]);
+    assert!(
+        json_output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&json_output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&json_output.stdout).unwrap();
+    assert_eq!(report["protocol"], 1);
+    assert_eq!(report["matches"][0]["captures"][0]["node"]["text"], "变量");
+    assert_eq!(
+        report["matches"][0]["captures"][1]["node"]["text"],
+        "\"你好\""
+    );
+    assert_eq!(
+        report["matches"][4]["captures"][0]["node"]["text"],
+        "e\u{0301}"
+    );
+    assert_eq!(
+        report["matches"][4]["captures"][1]["node"]["text"],
+        "\"e\u{0301}\""
+    );
+
     // The byte spans intentionally overlap and count bytes, not Unicode scalar
     // values, grapheme clusters, UTF-16 code units, or display columns.
     let source = include_str!("../fixtures/unicode/valid-source.pg");

@@ -95,10 +95,9 @@ impl<'source> Evaluator<'source> {
 
     /// Collapses the trailing `arity` stack entries into one value.
     ///
-    /// Arity comes from the parser's own reduction event, never from the
-    /// application guessing how many children a component should have; the stack
-    /// is trusted to hold exactly the children of the component being reduced,
-    /// because reductions arrive in the order recognition completed them.
+    /// Arity comes from the parser's reduction event. Earlier entries remain for
+    /// unfinished enclosing reductions; only this event-sized suffix is folded,
+    /// directly and without materializing a tree.
     fn reduce(&mut self, component: &str, arity: usize) {
         if self.error.is_some() {
             return;

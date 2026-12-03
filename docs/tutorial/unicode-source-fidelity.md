@@ -70,15 +70,22 @@ cargo run --locked -p pyglot-lab -- search \
   --format text
 ```
 
-The query asks for an `Assignment` whose ordered immediate-child subsequence includes an `IDENT` and then a `STRING`; `EQUALS` may remain between them. The captures refer to exact source-bound nodes, not to decoded identifiers or values. The observed first and last roots are `0..17` and `84..121`, and the decomposed identifier's root is `72..83`. The command's observed text includes:
+The query asks for an `Assignment` whose ordered immediate-child subsequence includes an `IDENT` and then a `STRING`; `EQUALS` may remain between them. The captures refer to exact source-bound nodes, not to decoded identifiers or values. Observed root ranges include `0..17`, `72..83` and `84..121`. Selected groups from the exact command are:
 
 ```text
-valid-source.pg:0..17 Assignment @name=String("变量") @value=String("\"你好\"")
-valid-source.pg:72..83 Assignment @name=String("e\u{301}") @value=String("\"e\u{301}\"")
-valid-source.pg:84..121 Assignment @name=String("name") @value=String("\"👩🏽‍💻 🇩🇪 x\u{304}\"")
+crates/pyglot-lab/fixtures/unicode/valid-source.pg:0..17 Assignment
+  @name bytes 0..6 = 变量
+  @value bytes 9..17 = "你好"
+…
+crates/pyglot-lab/fixtures/unicode/valid-source.pg:72..83 Assignment
+  @name bytes 72..75 = "e\u{301}"
+  @value bytes 78..83 = "\"e\u{301}\""
+crates/pyglot-lab/fixtures/unicode/valid-source.pg:84..121 Assignment
+  @name bytes 84..88 = name
+  @value bytes 91..121 = "\"👩🏽\u{200d}💻 🇩🇪 x\u{304}\""
 ```
 
-The CLI's human output currently renders captured values with Rust debug escaping; that is intentional for unusual/control-containing text and remains distinct from structural identity. Protocol JSON retains the raw captured text plus checked span. Run the test target for asserted output and byte boundaries:
+The `…` is an excerpt marker, not CLI output; it stands for three omitted complete assignment groups (`مجموع`, `αβγ`, and precomposed `é`). The command returns all six groups. Text mode keeps ordinary printable captures raw and quotes/escapes line-breaking or invisible characters so each capture stays on one physical output line; here the decomposed accent and emoji joiner are shown as `\u{301}` and `\u{200d}`. This is a line-safe presentation, not a lossless serialization. Protocol JSON retains raw captured text and checked spans for machine consumers; text presentation does not change the protocol-1 schema. Run the test target for asserted output and byte boundaries:
 
 ```sh
 cargo test --locked -p pyglot-lab --test unicode_tutorial

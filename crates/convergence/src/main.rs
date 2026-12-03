@@ -1,12 +1,11 @@
 //! Reports whether a public EBNF source can be turned into a deterministic
 //! ELR(1) plan, without evaluating any input.
 //!
-//! The distinction that matters for users of this tool is that a reported
-//! conflict is a *completed* analysis: generation proved the authored grammar
-//! ambiguous for the parser class and handed back diagnostics naming the
-//! offending lookahead. A non-zero exit then means "this grammar is not
-//! accepted by the generator", not "the check broke". Anything else is a genuine
-//! preparation failure and is reported separately.
+//! A reported conflict is a completed diagnostic from this deterministic
+//! parser-generation attempt: the builder found a conflict and did not produce
+//! a plan. The non-zero exit records that result; it is not proof that the source
+//! grammar is ambiguous or a general classification of the grammar. Other
+//! preparation failures are reported separately.
 
 use std::fs;
 use std::io::{self, Read};
@@ -55,7 +54,7 @@ fn describe_conflict(conflict: &ParserConflict) -> String {
 }
 
 /// Reports whether public EBNF source can produce a deterministic ELR(1) plan.
-/// A diagnosed conflict is a completed check, but the grammar itself is rejected.
+/// A conflict completes this generator's attempt without producing a plan.
 fn check_grammar(source: &str) -> Result<bool, String> {
     match ParserPlan::build(source) {
         Ok(_) => {
