@@ -164,8 +164,10 @@ physical newlines, and a return in a nested block followed by another outer-bloc
 statement. The malformed cases are rejected by both parsers. The long-bracket
 string witness is valid Lua but generated scanning fails at `[` (bytes 97..98).
 The long-bracket comment is also valid Lua; the simple `--` line-comment rule
-skips only its opener line, so the lab reports a syntax rejection at comment-body
-bytes 82..89. These are separate scanner-state limitations, not full-language
+skips only its opener line, so the lab reports a syntax rejection inside the comment body,
+at bytes 82..89 as recorded by that run. Unlike the spans elsewhere in this section, no
+test in this repository pins that offset, so treat it as the observed outcome of the
+recorded run rather than a contract. These are separate scanner-state limitations, not full-language
 syntax claims.
 
 A minimized grammar that models `return` as a repeatable ordinary statement
