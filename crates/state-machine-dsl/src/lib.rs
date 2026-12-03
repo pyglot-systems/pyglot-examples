@@ -457,8 +457,10 @@ pub fn validate(spec: &MachineSpec) -> Result<StateMachine, Vec<ValidationIssue>
         [_] => {}
         many => issues.push(ValidationIssue::MultipleInitialStates {
             count: many.len(),
-            // Blame the second declaration: the first is the one execution would
-            // use, so pointing at it would send the author to the correct line.
+            // The second declaration is the first point where the source
+            // establishes multiplicity, so its span is the earliest valid blame
+            // site. Validation rejects this specification before constructing an
+            // executable StateMachine; it does not execute any initial state.
             span: many.get(1).and_then(|initial| initial.span),
         }),
     }
@@ -743,8 +745,9 @@ fn unique_start_id(machine: &StateMachine) -> String {
 }
 
 fn dot_quote(value: &str) -> String {
-    // State and event identifiers come from user-authored source, and an
-    // unescaped quote would let that text forge extra nodes or edges.
+    // Current ASCII IDENTIFIER syntax excludes quotes, backslashes, and line
+    // breaks. Escaping at this DOT output boundary keeps serialization safe if
+    // the source language later admits those characters.
     let escaped = value
         .replace('\\', "\\\\")
         .replace('"', "\\\"")

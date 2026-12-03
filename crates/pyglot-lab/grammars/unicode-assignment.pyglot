@@ -1,8 +1,8 @@
 # This grammar recognizes structure only. It never inspects or rewrites the
-# characters inside a token, so an assignment whose name or string is Greek,
-# Han, decomposed accented Latin or emoji-prefixed follows one identical
-# recognition path. That neutrality is the point: Unicode behavior under test
-# belongs to the scanner's byte/scalar handling, not to special grammar rules.
+# characters inside a token, so names in Greek, Han or decomposed accented Latin,
+# and STRING values containing emoji, follow the same recognition path. Unicode
+# behavior under test belongs to the scanner's byte/scalar handling, not to
+# special grammar rules.
 axiom Document
 terminal IDENT
 terminal EQUALS
