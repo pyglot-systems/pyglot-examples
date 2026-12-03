@@ -11,5 +11,5 @@ default = []
 llvm = ["dep:inkwell"]
 
 [dependencies]
-pyglot = { git = "https://github.com/pyglot-systems/pyglot", package = "pyglot", rev = "ac4a402b8eaa2581b36df00971e61526c698c431" }
+pyglot = { git = "https://github.com/pyglot-systems/pyglot", package = "pyglot", rev = "ad351a40760695ae00fdeb5fd2c5bdfea6d08ff3" }
 inkwell = { version = "0.11.0", optional = true, default-features = false, features = ["llvm23-1", "target-x86"] }
