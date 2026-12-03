@@ -228,8 +228,7 @@ fn cli_orders_nested_members_by_span_without_changing_core_postorder() {
         .iter()
         .map(|matched| tree.node(matched.root).unwrap().span().unwrap().start)
         .collect::<Vec<_>>();
-    assert_eq!(core_starts.len(), 3);
-    assert!(core_starts[0] > core_starts[1]);
+    assert_eq!(core_starts, [10, 1, 21]);
 
     let output = run(
         &[
