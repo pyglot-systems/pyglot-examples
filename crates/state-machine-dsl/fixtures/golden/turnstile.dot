@@ -1,0 +1,9 @@
+digraph "turnstile" {
+  rankdir=LR;
+  "__pyglot_start" [shape=point];
+  "__pyglot_start" -> "locked";
+  "locked" [shape=circle];
+  "unlocked" [shape=circle];
+  "locked" -> "unlocked" [label="coin"];
+  "unlocked" -> "locked" [label="push"];
+}

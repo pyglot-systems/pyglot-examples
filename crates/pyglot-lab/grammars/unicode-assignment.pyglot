@@ -1,0 +1,18 @@
+# This grammar recognizes structure only. It never inspects or rewrites the
+# characters inside a token, so an assignment whose name or string is Greek,
+# Han, decomposed accented Latin or emoji-prefixed follows one identical
+# recognition path. That neutrality is the point: Unicode behavior under test
+# belongs to the scanner's byte/scalar handling, not to special grammar rules.
+axiom Document
+terminal IDENT
+terminal EQUALS
+terminal STRING
+
+# Document is a flat repetition, so every reported Assignment span is an
+# independent authored construct; nothing here claims nesting, binding or scope.
+Document = Assignment*
+# The three children are the smallest shape that still distinguishes the two
+# Unicode-bearing positions (name and value) from the ASCII delimiter between
+# them, which lets queries bind @name and @value to their own byte spans while
+# EQUALS stays a fixed-position separator with its own span.
+Assignment = IDENT EQUALS STRING

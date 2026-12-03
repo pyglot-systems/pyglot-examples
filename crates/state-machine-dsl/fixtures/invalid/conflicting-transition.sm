@@ -1,0 +1,7 @@
+machine nondeterministic_transition {
+  state locked;
+  state unlocked;
+  initial locked;
+  transition locked -> unlocked on coin;
+  transition locked -> locked on coin;
+}

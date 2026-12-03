@@ -6,6 +6,7 @@ members = [
     "crates/csharp-modernize",
     "crates/pyglot-lab",
     "crates/pyglot-visualizer",
+    "crates/state-machine-dsl",
     "crates/token-source",
 ]
 

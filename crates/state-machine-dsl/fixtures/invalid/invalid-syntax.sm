@@ -1,0 +1,5 @@
+machine invalid_syntax {
+  state idle;
+  initial idle;
+  transition idle missing_arrow on arrive;
+}

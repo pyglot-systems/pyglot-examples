@@ -1,3 +1,13 @@
+//! Shows the parser boundary without a scanner at all.
+//!
+//! A `TokenSource` is the narrowest contract the parser needs: it can be asked
+//! what terminal comes next and told that one was consumed. Everything usually
+//! associated with lexing — reading characters, applying a lexer specification,
+//! producing source spans — belongs to a different layer and simply does not
+//! exist here. That is what this example is demonstrating: recognition can be
+//! driven by caller-owned terminal identities, and consumers that need spans or
+//! text must choose a token source that actually provides them.
+
 use std::process::ExitCode;
 
 use pyglot::parser::ParserPlan;
@@ -25,10 +35,15 @@ impl PairTokens {
 }
 
 impl TokenSource for PairTokens {
+    /// `None` is the end of the stream, not an error: EOF is a normal input
+    /// condition the parser reasons about, and a required-but-missing terminal
+    /// becomes a parse failure rather than an indexing panic.
     fn peek(&self) -> Option<TerminalSymbol> {
         self.tokens.get(self.cursor).cloned()
     }
 
+    /// Advancing at the end stays put instead of running off the sequence, so a
+    /// cursor can never enter a state the parser could misread as another token.
     fn bump(&mut self) {
         if self.cursor < self.tokens.len() {
             self.cursor += 1;
