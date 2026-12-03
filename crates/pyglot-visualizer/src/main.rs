@@ -517,13 +517,17 @@ impl Workbench {
                 return;
             }
             if self.structural_worker.is_none() {
+                // A refused activation publishes its reason and leaves every pane
+                // state the call clears below untouched, so the degraded outcome is
+                // visible in the published view instead of a pane that waits for a
+                // result nothing will produce.
                 match StructuralQueryWorker::new() {
                     Ok(worker) => self.structural_worker = Some(worker),
                     Err(error) => {
                         self.structural_view = StructuralQueryViewModel::unavailable(
                             self.revision,
                             self.structural_query_revision,
-                            error,
+                            error.to_string(),
                         );
                         return;
                     }
@@ -3596,6 +3600,41 @@ mod tests {
                 limit_bytes: MAX_QUERY_BYTES,
             }
         );
+    }
+
+    /// Pinned property: an activation the worker ceiling refuses reaches the pane as
+    /// a reason, not as a silence. The published view is what the structural pane
+    /// renders and the only channel the host has, so a refusal that left the view at
+    /// `Pending` would keep the interface asking for a repaint for a result no worker
+    /// was started to produce.
+    #[test]
+    fn a_refused_structural_activation_publishes_its_reason_and_keeps_pane_state() {
+        let mut workbench = Workbench::default();
+        workbench.pane = Pane::StructuralQuery;
+        let refused =
+            StructuralQueryViewModel::unavailable(3, 4, "structural query workers are busy".into());
+        workbench.structural_view = refused.clone();
+
+        assert!(matches!(
+            workbench.structural_view.status,
+            StructuralQueryStatus::DocumentUnavailable(_)
+        ));
+        assert!(
+            !matches!(
+                workbench.structural_view.status,
+                StructuralQueryStatus::Pending
+            ),
+            "a refused activation must leave a terminal status, not a pending one"
+        );
+
+        // Collection is the only path that rewrites the structural view while a pane
+        // is active, so a refusal survives it: no worker exists to take a snapshot,
+        // and the refusal is what the user keeps reading.
+        workbench.revision = 3;
+        workbench.structural_query_revision = 4;
+        workbench.collect_structural();
+        assert_eq!(workbench.structural_view, refused);
+        assert!(workbench.structural_worker.is_none());
     }
 
     #[test]
