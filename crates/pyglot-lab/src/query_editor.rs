@@ -814,6 +814,9 @@ fn analyze_syntax(source: &str) -> (QueryEditorAnalysis, Option<QueryPattern>) {
     // later search run a pattern no one wrote. Strict compilation therefore sees only the caller's
     // exact bytes, and its opaque error text is not parsed for coordinates or categories; the editor
     // projection owns those facts independently.
+    // Schema validation is deliberately downstream of strict syntax acceptance: the tolerant tree
+    // may contain invented/recovered heads, while `validate_query` must see only a real compiler
+    // pattern made from this exact snapshot.
     let strict_pattern = compile_query(source).ok();
     let strict_syntax_valid = strict_pattern.is_some();
     let analysis = QueryEditorAnalysis {
@@ -904,6 +907,8 @@ pub fn complete_query(
         return Err(QueryCompletionError::CursorBeyondAnalyzedLimit);
     }
 
+    // Completion context is a local lexical editing aid, not proof that a candidate is valid at this
+    // position; strict compilation and schema validation remain separate acceptance checks.
     let token_at = |kind: QueryTokenKind| {
         analysis.tokens.iter().find(|token| {
             token.kind == kind && token.span.start <= cursor && cursor <= token.span.end

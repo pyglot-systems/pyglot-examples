@@ -432,6 +432,9 @@ fn configure_report(language: &str, entry: &LanguageEntry, reused_plan: bool) ->
     }
 }
 
+// Scanner provenance is independent of parser validity: during grammar-only edits, use a scanner
+// only when its authored lexer bytes still match the current definition. Never borrow the
+// last-good plan's scanner merely because that parser plan remains cached.
 fn scanner_for_entry(entry: &LanguageEntry) -> Option<&GlobalScannerPlan> {
     entry
         .current
@@ -490,6 +493,8 @@ fn scan_source(
     (tokens, diagnostics, started.elapsed().as_micros())
 }
 
+// Parser events and scanner output are separate streams. Join only on terminal identity plus exact
+// source span; terminal names alone can repeat, and missing spans provide no safe provenance link.
 fn assign_component_paths(structure: &[StructureNode], tokens: &mut [TokenView]) {
     fn visit(
         nodes: &[StructureNode],
