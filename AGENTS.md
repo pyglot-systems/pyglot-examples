@@ -36,3 +36,12 @@ Keep the lockfile in sync with the pinned Pyglot Git revision and run the suite 
 - Promotion from `draft` to `main` is a separate, deliberate
   operation, not an automatic consequence of development integration.
 - Do not rewrite published history or bypass branch protection.
+
+## Publication boundary
+
+This repository's instructions do not restate the publication policy. Agents
+never publish, by any mechanism, on any bookmark: work ends at a local commit on
+the development bookmark, followed by a receipt naming the bookmark, the current
+remote revision and the proposed local revision. The user performs every push and
+every promotion. The canonical policy lives in the assistant-context repository
+documentation; this section is a pointer to it, not a second source of truth.
