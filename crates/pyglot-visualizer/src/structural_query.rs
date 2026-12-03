@@ -430,6 +430,19 @@ fn occurrence_by_target(
     occurrences
 }
 
+/// Classifies an engine error as a budget exhaustion rather than a generic
+/// evaluation failure, so the interface can offer to raise the budgets instead
+/// of reporting an internal error.
+///
+/// The coupling below is deliberate and pinned, not an accident of convenience:
+/// the engine exposes only a message on `QueryError`, with no error kind, so the
+/// two literals `"query search-work budget exceeded"` and
+/// `"query completed-match limit exceeded"` are the only signal available. An
+/// upstream reword silently reclassifies budget exhaustion as an evaluation
+/// failure, which is invisible at runtime. The unit test
+/// `budget_exhaustion_message_is_pinned_to_the_engine_contract` is the alarm for
+/// that: it drives a real `query_with_budgets` exhaustion through the public API
+/// and asserts this exact message text, so a reword fails the test loudly.
 fn is_budget_failure(error: &QueryError) -> bool {
     matches!(
         error.0.as_str(),
@@ -492,6 +505,72 @@ mod tests {
         assert!(matches!(
             empty
                 .evaluate_with_budgets("(component:Document)", 4, 10, 0)
+                .status,
+            StructuralQueryStatus::BudgetFailure(_)
+        ));
+    }
+
+    /// Alarm for the string coupling in `is_budget_failure`. The engine reports
+    /// budget exhaustion through a message only, so the two literals there are the
+    /// whole signal. This test drives the public `query_with_budgets` API into each
+    /// real exhaustion through the session and asserts the exact text: an upstream
+    /// reword fails here loudly instead of silently reclassifying budget exhaustion
+    /// as a generic evaluation failure.
+    #[test]
+    fn budget_exhaustion_messages_are_pinned_to_the_engine_contract() {
+        let parser = ParserPlan::build(GROUP_GRAMMAR).unwrap();
+        let source = lexer_source::parse(GROUP_LEXER).unwrap();
+        let scanner = GlobalScannerPlan::build_default(&source).unwrap();
+        let session = StructuralQuerySession::new(&parser, &scanner, "((x))".into(), 4).unwrap();
+        let syntax = compile_query("(component:Node)").unwrap();
+        let prepared = session.plan.prepare_query(&syntax).unwrap();
+
+        let work_exhaustion = query_with_budgets(session.document.tree(), &prepared, 10, 0)
+            .expect_err("a zero work budget cannot complete a search");
+        assert!(is_budget_failure(&work_exhaustion));
+        assert_eq!(
+            work_exhaustion.to_string(),
+            "query search-work budget exceeded",
+            "the engine reworded its search-work budget message; update is_budget_failure"
+        );
+
+        let result_exhaustion =
+            query_with_budgets(session.document.tree(), &prepared, 1, usize::MAX)
+                .expect_err("one completed match cannot hold every node match");
+        assert!(is_budget_failure(&result_exhaustion));
+        assert_eq!(
+            result_exhaustion.to_string(),
+            "query completed-match limit exceeded",
+            "the engine reworded its completed-match limit message; update is_budget_failure"
+        );
+
+        // Negative half of the classifier contract. The assertions above only prove
+        // the two budget messages map to BudgetFailure, so a mutation making
+        // `is_budget_failure` return true for every error still passes them. These
+        // two fail that mutation: an error the engine raises for another reason must
+        // stay a diagnostic or an evaluation failure, never a budget exhaustion that
+        // offers to raise budgets that were never spent. Both errors come from the
+        // engine itself rather than from a hand-built value, so the classification is
+        // pinned against real engine output.
+        let invalid_pattern = compile_query("(").expect_err("an unclosed pattern cannot compile");
+        assert!(
+            !is_budget_failure(&invalid_pattern),
+            "a syntax error was classified as budget exhaustion"
+        );
+        let unknown_component = compile_query("(component:Missing)")
+            .expect("a pattern naming an unknown component is still syntactically valid");
+        let schema_error = session
+            .plan
+            .prepare_query(&unknown_component)
+            .expect_err("the schema rejects a component it does not define");
+        assert!(
+            !is_budget_failure(&schema_error),
+            "an unknown component was classified as budget exhaustion"
+        );
+
+        assert!(matches!(
+            session
+                .evaluate_with_budgets("(component:Node)", 5, 10, 0)
                 .status,
             StructuralQueryStatus::BudgetFailure(_)
         ));
