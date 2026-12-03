@@ -14,6 +14,7 @@
   },
   "main": "./out/extension.js",
   "activationEvents": [
+    "onStartupFinished",
     "onLanguage:json",
     "onLanguage:parentheses",
     "onLanguage:pyglot-grammar",
@@ -70,7 +71,8 @@
     "compile": "tsc -p ./",
     "watch": "tsc -w -p ./",
     "smoke": "node ./scripts/smoke.mjs",
-    "test": "npm run compile && npm run smoke",
+    "test:manifest": "node ./scripts/test-manifest.mjs",
+    "test": "npm run compile && npm run test:manifest && npm run smoke",
     "vscode:prepublish": "npm run compile"
   },
   "dependencies": {
