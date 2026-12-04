@@ -1,4 +1,5 @@
 pub mod analysis;
+pub mod grammar_symbols;
 pub mod highlighting;
 pub mod query_editor;
 
