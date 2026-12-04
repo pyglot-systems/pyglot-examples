@@ -1,7 +1,7 @@
 # Chapter 5 — Control flow
 
 **LLVM source:** [Extending the Language: Control Flow](https://llvm.org/docs/tutorial/MyFirstLanguageFrontend/LangImpl05.html)  
-**Status here:** partial and executable: `if/then/else` and interpreter `for/in` are implemented; `<` comparisons lower to IR/JIT, but loop IR/JIT lowering is not.
+**Status here:** partial and executable: `if/then/else` and post-test `for/in` execute in the interpreter and lower to LLVM branch/`phi` control flow; LLVM remains optional, and the compiled subset is independently cross-checked against the interpreter.
 
 ## Objective and Pyglot approach
 
@@ -11,14 +11,17 @@ The Rust interpreter evaluates an `if` condition once and only evaluates its sel
 
 The loop syntax is `for variable = start, end[, step] in body`. The interpreter evaluates `start` once in the surrounding environment, shadows the variable, then executes the body, evaluates `step` (default `1.0`), updates the variable, and evaluates `end` as a continuation predicate. This is the tutorial's post-test order: the body runs at least once even when the first evaluated `end` predicate is false. The body value is discarded and a completed loop returns `0.0`. The induction binding is restored on both success and error, including nested loops that shadow the same name. A shared per-expression budget caps total body executions at 100,000 across nested loops and calls; a non-advancing step with a still-true predicate also errors rather than hanging the REPL.
 
-`extern putchard(x)` binds the standard output callback so loop executions are observable in examples. It accepts integral ASCII codes `0..=127`, writes that character, and returns `0.0`. This is interpreter-only; `for/in` currently has an explicit LLVM IR/JIT unsupported diagnostic.
+LLVM lowering models that order with an SSA induction `phi` at the body entry, then a latch that computes the next value, followed by a continuation-test block that branches back to the body or to the zero-valued exit. The `phi` backedge names the final test predecessor (which may be a nested conditional's merge block), and the loop-variable mapping is restored after the exit. The compiled REPL first asks the bounded interpreter to complete the same pure program, so non-progressing or over-budget source loops do not reach native execution. This is only an interpreter preflight, not a native timeout: an emitter bug that creates a nonterminating machine loop is not guarded because compiled loops have no independent runtime counter.
+
+`extern putchard(x)` binds the standard output callback so interpreter loop executions are observable in examples. It accepts integral ASCII codes `0..=127`, writes that character, and returns `0.0`. LLVM currently has no host-symbol binding, so a compiled call to this or another external is rejected by semantic checking even though the same declaration works in the interpreter REPL.
 
 ## Incremental path
 
 1. Test true, false, nested, and parenthesized conditionals; put a division-by-zero expression in the unselected arm to prove evaluation is lazy.
 2. Inspect the AST range from `if` through the end of the else arm.
 3. Read the emitted branches and `phi`; nested arms must name their actual final predecessor block.
-4. Trace interpreter `for/in` ordering, post-test continuation semantics, default/explicit steps, body-value discard, loop-variable restoration, and the shared work budget. LLVM loop-block/`phi` lowering remains future work.
+4. Trace both interpreter and LLVM `for/in` ordering, post-test continuation semantics, default/explicit steps, body-value discard, loop-variable scope restoration, and actual `phi` predecessors.
+5. Keep the interpreter preflight before native execution so division-by-zero and loop-budget errors stay language errors instead of platform-dependent JIT behavior.
 
 ## Run and evidence
 
@@ -40,10 +43,10 @@ cargo test --locked repl_executes_for_loops_with_default_explicit_and_shadowed_i
 cargo test --locked repl_rejects_invalid_putchard_calls_without_output
 ```
 
-With LLVM enabled, `cargo test --locked --features llvm llvm_jit_matches_the_interpreter_for_the_supported_subset` covers comparison results and nested branch execution. `cargo test --locked --features llvm jit_executes_only_the_selected_conditional_branch` exercises a dead division-by-zero branch, while `jit_rejects_for_loops_before_reference_evaluation` pins the explicit loop-codegen boundary.
+With LLVM enabled, run `cargo test --locked --features llvm llvm_verifies_forward_calls_recursion_conditionals_and_loop_cfg` to exercise emitted function/loop CFGs, `cargo test --locked --features llvm jit_executes_post_test_for_loops` for the one-shot JIT path, and `cargo test --locked --features llvm generated_independent_fixtures_match_interpreter_and_llvm` for the generated parity corpus. `cargo test --locked --features llvm interpreter_loop_budget_rejects_jit_before_native_execution` verifies that the bounded interpreter rejects an over-budget loop before machine code runs; `cargo test --locked --features llvm jit_executes_only_the_selected_conditional_branch` also exercises a dead division-by-zero arm. The default `cargo test --locked` command remains LLVM-off.
 
 ## Exercises
 
-- Lower the implemented `for variable = start, end[, step] in body` to LLVM loop blocks and a `phi` induction value without changing its post-test semantics.
-- Add IR/JIT tests for default/explicit/negative steps, nested loops, non-finite predicates, and loop-variable restoration; keep the loop's result at `0.0`.
+- Add runtime guards to the compiled loop path itself rather than relying solely on interpreter preflight, while preserving the bounded language semantics.
+- Add a host-symbol binding for `putchard` so loop iteration can be observed natively without weakening the no-unresolved-extern invariant.
 - Extend the static comparison grammar deliberately (for example `<=`/`>`), including precedence, NaN behavior, and canonical-LR conflict checks.

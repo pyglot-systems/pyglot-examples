@@ -10,23 +10,31 @@ fn run(args: &[&str]) -> std::process::Output {
         .expect("run kaleidoscope CLI")
 }
 
-fn run_repl(input: &str) -> std::process::Output {
+fn run_stdin_mode(mode: &str, input: &str) -> std::process::Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_kaleidoscope"))
-        .arg("repl")
+        .arg(mode)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("start Kaleidoscope REPL");
+        .expect("start Kaleidoscope session");
     child
         .stdin
         .take()
         .expect("piped stdin")
         .write_all(input.as_bytes())
-        .expect("write REPL input");
+        .expect("write session input");
     child
         .wait_with_output()
-        .expect("wait for Kaleidoscope REPL")
+        .expect("wait for Kaleidoscope session")
+}
+
+fn run_repl(input: &str) -> std::process::Output {
+    run_stdin_mode("repl", input)
+}
+
+fn run_jit_repl(input: &str) -> std::process::Output {
+    run_stdin_mode("jit-repl", input)
 }
 
 #[test]
@@ -172,12 +180,18 @@ fn semantic_failures_return_nonzero_and_explain_the_name() {
 
 #[cfg(not(feature = "llvm"))]
 #[test]
-fn jit_mode_is_explicitly_unavailable_without_llvm_feature() {
+fn compiled_modes_are_explicitly_unavailable_without_llvm_feature() {
     let output = run(&["jit", "2 + 3"]);
     assert!(!output.status.success());
     assert!(String::from_utf8(output.stderr)
         .unwrap()
         .contains("requires the optional 'llvm' feature"));
+
+    let repl = run_jit_repl("2 + 3\n");
+    assert!(!repl.status.success());
+    assert!(String::from_utf8(repl.stderr)
+        .unwrap()
+        .contains("compiled REPL requires the optional 'llvm' feature"));
 }
 
 #[cfg(feature = "llvm")]
@@ -194,12 +208,51 @@ fn jit_command_executes_emitted_ir() {
 
 #[cfg(feature = "llvm")]
 #[test]
-fn jit_rejects_for_loops_before_reference_evaluation() {
-    let output = run(&["jit", "for i = 0, 1, -1 in 0"]);
+fn jit_repl_compiles_user_functions_calls_recursion_and_control_flow() {
+    let output = run_jit_repl(
+        "def alpha(x) zeta(x)\ndef factorial(n) if n < 2 then 1 else n * factorial(n - 1)\ndef repeat(n) for i = 0, i < n in alpha(i)\ndef zeta(x) if x < 0 then -x else x + 1\nalpha(-3)\nfactorial(6)\nrepeat(3)\n",
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "defined function \"alpha\"\ndefined function \"factorial\"\ndefined function \"repeat\"\ndefined function \"zeta\"\n3\n720\n0\n"
+    );
+}
+
+#[cfg(feature = "llvm")]
+#[test]
+fn jit_repl_checks_semantics_before_execution_and_keeps_session_live() {
+    let output = run_jit_repl(
+        "def add(x, y) x + y\nadd(1)\nmissing(1 / 0)\nextern putchard(x)\nputchard(65)\n5\n",
+    );
     assert!(!output.status.success());
-    assert!(String::from_utf8(output.stderr)
-        .unwrap()
-        .contains("IR emission for for/in loops is not implemented"));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("expects 2 argument(s), got 1"), "{stderr}");
+    assert!(stderr.contains("unknown function \"missing\""), "{stderr}");
+    assert!(
+        stderr.contains("external function \"putchard\" has no LLVM binding"),
+        "{stderr}"
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "defined function \"add\"\ndeclared external \"putchard\"\n5\n"
+    );
+}
+
+#[cfg(feature = "llvm")]
+#[test]
+fn jit_executes_post_test_for_loops() {
+    let output = run(&["jit", "for i = 0, i < 3 in i"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "0");
 }
 
 #[cfg(feature = "llvm")]
@@ -209,7 +262,7 @@ fn jit_rejects_mutable_variables_before_reference_evaluation() {
     assert!(!output.status.success());
     assert!(String::from_utf8(output.stderr)
         .unwrap()
-        .contains("IR emission for var/in is not implemented"));
+        .contains("LLVM lowering for var/in is not implemented"));
 }
 
 #[cfg(feature = "llvm")]

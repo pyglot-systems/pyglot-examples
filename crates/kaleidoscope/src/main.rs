@@ -12,6 +12,8 @@ use pyglot::{
     parser::{ParserPlan, SourceParseEvent, SourceParseObserver},
 };
 
+mod compiler;
+
 const GRAMMAR: &str = include_str!("../grammar.pyglot");
 const LEXER: &str = include_str!("../tokens.lex");
 
@@ -1159,144 +1161,7 @@ fn eval_with_runtime(
 }
 
 fn emit_ir(expr: &Expr) -> Result<String, String> {
-    struct Emitter {
-        body: String,
-        next: usize,
-        next_block: usize,
-        current_block: String,
-    }
-    impl Emitter {
-        fn expression(&mut self, expr: &Expr) -> Result<String, String> {
-            match &expr.kind {
-                ExprKind::Number(value) => {
-                    let rendered = value.to_string();
-                    Ok(
-                        if rendered.contains('.')
-                            || rendered.contains('e')
-                            || rendered.contains('E')
-                        {
-                            rendered
-                        } else {
-                            format!("{rendered}.0")
-                        },
-                    )
-                }
-                ExprKind::Variable(name) => {
-                    Err(format!("IR emission needs a bound variable {name:?}"))
-                }
-                ExprKind::Group(value) => self.expression(value),
-                ExprKind::Call(name, _) => Err(format!(
-                    "IR emission for function calls is not implemented ({name:?})"
-                )),
-                ExprKind::For { .. } => {
-                    Err("IR emission for for/in loops is not implemented".into())
-                }
-                ExprKind::Assign { .. } => {
-                    Err("IR emission for assignment is not implemented".into())
-                }
-                ExprKind::Var { .. } => Err("IR emission for var/in is not implemented".into()),
-                ExprKind::Conditional(condition, then_branch, else_branch) => {
-                    self.conditional(condition, then_branch, else_branch)
-                }
-                ExprKind::Unary(value) => {
-                    let operand = self.expression(value)?;
-                    let name = self.name();
-                    // `fneg` preserves IEEE sign-bit behavior for unary `-0.0`.
-                    self.body
-                        .push_str(&format!("  {name} = fneg double {operand}\n"));
-                    Ok(name)
-                }
-                ExprKind::Binary(operator, lhs, rhs) => {
-                    let left = self.expression(lhs)?;
-                    let right = self.expression(rhs)?;
-                    if *operator == '<' {
-                        let comparison = self.name();
-                        self.body.push_str(&format!(
-                            "  {comparison} = fcmp olt double {left}, {right}\n"
-                        ));
-                        let result = self.name();
-                        self.body
-                            .push_str(&format!("  {result} = uitofp i1 {comparison} to double\n"));
-                        return Ok(result);
-                    }
-                    let instruction = match operator {
-                        '+' => "fadd",
-                        '-' => "fsub",
-                        '*' => "fmul",
-                        '/' => "fdiv",
-                        _ => return Err(format!("unsupported operator {operator}")),
-                    };
-                    let name = self.name();
-                    self.body.push_str(&format!(
-                        "  {name} = {instruction} double {left}, {right}\n"
-                    ));
-                    Ok(name)
-                }
-            }
-        }
-        fn conditional(
-            &mut self,
-            condition: &Expr,
-            then_branch: &Expr,
-            else_branch: &Expr,
-        ) -> Result<String, String> {
-            let condition_value = self.expression(condition)?;
-            let predicate = self.name();
-            self.body.push_str(&format!(
-                "  {predicate} = fcmp one double {condition_value}, 0.0\n"
-            ));
-            let then_label = self.block("if.then");
-            let else_label = self.block("if.else");
-            let merge_label = self.block("if.end");
-            self.body.push_str(&format!(
-                "  br i1 {predicate}, label %{then_label}, label %{else_label}\n"
-            ));
-
-            self.body.push_str(&format!("{then_label}:\n"));
-            self.current_block = then_label;
-            let then_value = self.expression(then_branch)?;
-            // Nested conditionals may end in their own merge block; phi inputs
-            // must name the actual predecessor, not the arm's entry label.
-            let then_end = self.current_block.clone();
-            self.body.push_str(&format!("  br label %{merge_label}\n"));
-
-            self.body.push_str(&format!("{else_label}:\n"));
-            self.current_block = else_label;
-            let else_value = self.expression(else_branch)?;
-            let else_end = self.current_block.clone();
-            self.body.push_str(&format!("  br label %{merge_label}\n"));
-
-            self.body.push_str(&format!("{merge_label}:\n"));
-            self.current_block = merge_label;
-            let result = self.name();
-            self.body.push_str(&format!(
-                "  {result} = phi double [{then_value}, %{then_end}], [{else_value}, %{else_end}]\n"
-            ));
-            Ok(result)
-        }
-        fn block(&mut self, prefix: &str) -> String {
-            let name = format!("{prefix}{}", self.next_block);
-            self.next_block += 1;
-            name
-        }
-        fn name(&mut self) -> String {
-            let name = format!("%v{}", self.next);
-            self.next += 1;
-            name
-        }
-    }
-    let mut emitter = Emitter {
-        body: String::new(),
-        next: 0,
-        next_block: 0,
-        current_block: "entry".into(),
-    };
-    let result = emitter.expression(expr)?;
-    emitter.body.push_str(&format!("  ret double {result}\n"));
-    Ok(format!(
-        "define double @main() {{\nentry:\n{}}}\n",
-        emitter.body
-    ))
+    compiler::emit_expression_ir(expr)
 }
 
 #[cfg(feature = "llvm")]
@@ -1312,32 +1177,7 @@ fn verify_ir(ir: &str) -> Result<(), String> {
 
 #[cfg(feature = "llvm")]
 fn execute_ir(expr: &Expr) -> Result<f64, String> {
-    use inkwell::{
-        context::Context,
-        memory_buffer::MemoryBuffer,
-        targets::{InitializationConfig, Target},
-        OptimizationLevel,
-    };
-    let ir = emit_ir(expr)?;
-    Target::initialize_native(&InitializationConfig::default()).map_err(|e| e.to_string())?;
-    let context = Context::create();
-    let buffer = MemoryBuffer::create_from_memory_range_copy(ir.as_bytes(), "kaleidoscope.ll");
-    let module = context
-        .create_module_from_ir(buffer)
-        .map_err(|e| e.to_string())?;
-    module.verify().map_err(|e| e.to_string())?;
-    let function = module
-        .get_function("main")
-        .ok_or_else(|| "IR module has no @main function".to_owned())?;
-    let engine = module
-        .create_jit_execution_engine(OptimizationLevel::None)
-        .map_err(|e| e.to_string())?;
-    // SAFETY: `emit_ir` accepts only this compiler's expression AST and creates
-    // the no-argument, double-returning @main signature used below. LLVM verifies
-    // its generated arithmetic, comparisons, branches, and phi nodes; the module
-    // contains no user-supplied IR, pointers, or external calls.
-    let value = unsafe { engine.run_function(function, &[]) };
-    Ok(value.as_float(&context.f64_type()))
+    compiler::execute_expression_ir(expr)
 }
 
 fn run_repl() -> ExitCode {
@@ -1388,17 +1228,88 @@ fn run_repl() -> ExitCode {
     }
 }
 
+fn run_jit_repl() -> ExitCode {
+    #[cfg(not(feature = "llvm"))]
+    {
+        eprintln!("compiled REPL requires the optional 'llvm' feature");
+        return ExitCode::FAILURE;
+    }
+    #[cfg(feature = "llvm")]
+    {
+        let stdin = io::stdin();
+        let mut runtime = Runtime::default();
+        let mut had_error = false;
+        for line in stdin.lock().lines() {
+            let source = match line {
+                Ok(source) => source,
+                Err(error) => {
+                    eprintln!("input: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if source.trim().is_empty() || source.trim_start().starts_with('#') {
+                continue;
+            }
+            let item = match parse_item(&source) {
+                Ok(item) => item,
+                Err(error) => {
+                    eprintln!("{error}");
+                    had_error = true;
+                    continue;
+                }
+            };
+            match &item {
+                TopLevelItem::Definition(_) | TopLevelItem::External(_) => {
+                    match runtime.execute_item(&item) {
+                        Ok(None) => match &item {
+                            TopLevelItem::Definition(definition) => {
+                                println!("defined function {:?}", definition.prototype.name)
+                            }
+                            TopLevelItem::External(declaration) => {
+                                println!("declared external {:?}", declaration.prototype.name)
+                            }
+                            TopLevelItem::Expression(_) => unreachable!(),
+                        },
+                        Ok(Some(_)) => unreachable!("declarations do not evaluate"),
+                        Err(error) => {
+                            eprintln!("semantic: {error}");
+                            had_error = true;
+                        }
+                    }
+                }
+                TopLevelItem::Expression(expression) => {
+                    match compiler::cross_check_and_execute(&runtime, expression) {
+                        Ok(value) => println!("{value}"),
+                        Err(error) => {
+                            eprintln!("semantic/JIT: {error}");
+                            had_error = true;
+                        }
+                    }
+                }
+            }
+        }
+        if had_error {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let mut args = env::args().skip(1);
     let mode = args.next().unwrap_or_else(|| "run".into());
     if mode == "repl" {
         return run_repl();
     }
+    if mode == "jit-repl" {
+        return run_jit_repl();
+    }
     let source = match args.next() {
         Some(source) => source,
         None => {
             eprintln!(
-                "usage: kaleidoscope [run|ast|ir|jit] '<top-level item>' | kaleidoscope repl"
+                "usage: kaleidoscope [run|ast|ir|jit] '<top-level item>' | kaleidoscope [repl|jit-repl]"
             );
             return ExitCode::FAILURE;
         }
@@ -1492,7 +1403,7 @@ fn main() -> ExitCode {
             }
         },
         _ => {
-            eprintln!("unknown mode {mode:?}; use run, ast, ir, jit, or repl");
+            eprintln!("unknown mode {mode:?}; use run, ast, ir, jit, repl, or jit-repl");
             ExitCode::FAILURE
         }
     }
@@ -2078,23 +1989,23 @@ mod tests {
     }
 
     #[test]
-    fn for_loops_and_function_calls_are_outside_expression_ir_emission() {
-        let expression = parse("for i = 0, i < 1 in i").unwrap();
-        assert!(emit_ir(&expression)
-            .unwrap_err()
-            .contains("IR emission for for/in loops is not implemented"));
+    fn for_loops_lower_to_a_post_test_induction_phi() {
+        let ir = emit_ir(&parse("for i = 0, i < 1 in i").unwrap()).unwrap();
+        assert!(ir.contains("phi double [0.0, %entry], [%v1, %for.test2]"));
+        assert!(ir.contains("br i1 %v4, label %for.body0, label %for.end3"));
+        assert!(ir.ends_with("for.end3:\n  ret double 0.0\n}\n"));
     }
 
     #[test]
-    fn mutable_variable_nodes_are_outside_expression_ir_emission() {
+    fn mutable_variable_nodes_are_rejected_before_ir_emission() {
         let var_expression = parse("var x = 1 in x").unwrap();
         assert!(emit_ir(&var_expression)
             .unwrap_err()
-            .contains("IR emission for var/in is not implemented"));
+            .contains("LLVM lowering for var/in is not implemented"));
         let assignment = parse("x = 1").unwrap();
         assert!(emit_ir(&assignment)
             .unwrap_err()
-            .contains("IR emission for assignment is not implemented"));
+            .contains("LLVM lowering for assignment is not implemented"));
     }
 
     #[test]
@@ -2348,11 +2259,11 @@ mod tests {
             .contains("division by zero"));
     }
     #[test]
-    fn function_calls_are_explicitly_outside_expression_ir_emission() {
+    fn compiler_rejects_function_calls_without_a_known_definition() {
         let expression = parse("add(2, 3)").unwrap();
         assert!(emit_ir(&expression)
             .unwrap_err()
-            .contains("IR emission for function calls is not implemented"));
+            .contains("unknown function \"add\""));
     }
 
     #[test]
