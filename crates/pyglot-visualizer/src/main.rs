@@ -1,4 +1,5 @@
 mod csharp_mode;
+mod state_machine_mode;
 mod structural_query;
 mod structural_worker;
 
@@ -108,6 +109,7 @@ struct Analysis {
 struct AnalysisResult {
     analysis: Analysis,
     csharp_frontend: Option<Arc<CSharpFrontend>>,
+    state_machine: Option<state_machine_mode::Analysis>,
     worker_error: Option<String>,
 }
 
@@ -1095,6 +1097,7 @@ enum WorkbenchMode {
     #[default]
     Grammar,
     CSharp,
+    StateMachine,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1107,6 +1110,7 @@ enum Pane {
     Captures,
     Diagnostics,
     Preview,
+    StateMachine,
 }
 
 fn result_matches_revision(result_revision: u64, current_revision: u64) -> bool {
@@ -1150,6 +1154,8 @@ struct Workbench {
     selected_csharp_example: Option<usize>,
     csharp_metadata_matches_source: bool,
     csharp_frontend: Option<Arc<CSharpFrontend>>,
+    state_machine_analysis: Option<state_machine_mode::Analysis>,
+    state_machine_view: state_machine_mode::ViewState,
     csharp_highlights: Vec<HighlightSpan>,
     selected_csharp_span: Option<ByteSpan>,
     selected_csharp_token: Option<usize>,
@@ -1211,6 +1217,8 @@ impl Default for Workbench {
             selected_csharp_example: None,
             csharp_metadata_matches_source: false,
             csharp_frontend: None,
+            state_machine_analysis: None,
+            state_machine_view: state_machine_mode::ViewState::default(),
             csharp_highlights: Vec::new(),
             selected_csharp_span: None,
             selected_csharp_token: None,
@@ -1420,6 +1428,14 @@ impl Workbench {
         self.selected_span = capture.span;
     }
 
+    fn handle_state_machine_action(&mut self, action: state_machine_mode::UiAction) {
+        match action {
+            state_machine_mode::UiAction::SelectSource(span) => {
+                self.selected_span = Some(span);
+            }
+        }
+    }
+
     fn set_mode(&mut self, mode: WorkbenchMode) {
         if self.mode == mode {
             return;
@@ -1437,6 +1453,11 @@ impl Workbench {
                     self.selected_csharp_example = Some(0);
                     self.csharp_metadata_matches_source = true;
                 }
+            }
+            WorkbenchMode::StateMachine => {
+                self.pane = Pane::StateMachine;
+                self.input = state_machine_mode::DEFAULT_SOURCE.to_owned();
+                self.state_machine_view = state_machine_mode::ViewState::default();
             }
         }
         self.regenerate();
@@ -1497,6 +1518,8 @@ impl Workbench {
     fn regenerate(&mut self) {
         self.revision = self.revision.wrapping_add(1);
         self.analysis = Analysis::default();
+        self.state_machine_analysis = None;
+        self.state_machine_view.reset_snapshot();
         self.csharp_highlights.clear();
         self.visible_graph = None;
         self.pilot_matches = None;
@@ -1538,6 +1561,7 @@ impl Workbench {
                     AnalysisResult {
                         analysis,
                         csharp_frontend: None,
+                        state_machine: None,
                         worker_error: None,
                     }
                 }
@@ -1554,6 +1578,7 @@ impl Workbench {
                             ..Analysis::default()
                         },
                         csharp_frontend,
+                        state_machine: None,
                         worker_error: None,
                     }
                 }
@@ -1577,6 +1602,7 @@ impl Workbench {
                                     ..Analysis::default()
                                 },
                                 csharp_frontend: Some(frontend),
+                                state_machine: None,
                                 worker_error: None,
                             }
                         }
@@ -1590,8 +1616,22 @@ impl Workbench {
                                 ..Analysis::default()
                             },
                             csharp_frontend: None,
+                            state_machine: None,
                             worker_error: None,
                         },
+                    }
+                }
+                WorkbenchMode::StateMachine => {
+                    if !session.is_current(request_revision) {
+                        return None;
+                    }
+                    let state_machine = state_machine_mode::analyze(&input, request_revision);
+                    if !session.is_current(request_revision) {
+                        return None;
+                    }
+                    AnalysisResult {
+                        state_machine: Some(state_machine),
+                        ..AnalysisResult::default()
                     }
                 }
             };
@@ -1628,11 +1668,15 @@ impl Workbench {
         let AnalysisResult {
             analysis,
             csharp_frontend,
+            state_machine,
             worker_error,
         } = result;
         self.analysis_worker_error = worker_error;
         if csharp_frontend.is_some() {
             self.csharp_frontend = csharp_frontend;
+        }
+        if let Some(state_machine) = state_machine {
+            self.state_machine_analysis = Some(state_machine);
         }
         self.expanded_tree_nodes = analysis
             .tree
@@ -3284,11 +3328,20 @@ impl eframe::App for Workbench {
             {
                 self.set_mode(WorkbenchMode::CSharp);
             }
+            if ui
+                .selectable_label(self.mode == WorkbenchMode::StateMachine, "State machine")
+                .clicked()
+            {
+                self.set_mode(WorkbenchMode::StateMachine);
+            }
             ui.separator();
             ui.label(match self.mode {
                 WorkbenchMode::Grammar => "generated scanner | ELR(1) | source-facing observations",
                 WorkbenchMode::CSharp => {
                     "shared C# scanner/parser | captures | diagnostics | preview only"
+                }
+                WorkbenchMode::StateMachine => {
+                    "validated state graph | actual simulation trace | exact source mapping"
                 }
             });
             if ui.button("Reanalyze current source").clicked() {
@@ -3303,6 +3356,37 @@ impl eframe::App for Workbench {
             .max_size(720.0)
             .show(ui, |ui| match self.mode {
                 WorkbenchMode::CSharp => self.show_csharp_sidebar(ui),
+                WorkbenchMode::StateMachine => {
+                    ui.heading("State-machine source");
+                    ui.label("Graph selection highlights the exact source declaration; graph layout remains visual only.");
+                    let source = code_editor(
+                        ui,
+                        &mut self.input,
+                        SourceSyntax::Input,
+                        self.selected_span,
+                        18,
+                        false,
+                        None,
+                    );
+                    if source.response.changed() {
+                        self.regenerate();
+                    }
+                    if let Some(span) = self.selected_span {
+                        ui.small(format!("Selected source bytes {}..{}", span.start, span.end));
+                    }
+                    ui.add_space(8.0);
+                    ui.label(format!(
+                        "source revision {} | {}",
+                        self.revision,
+                        if waiting_for_capacity {
+                            "waiting for analysis capacity"
+                        } else if self.pending {
+                            "analysis in progress"
+                        } else {
+                            "analysis current"
+                        }
+                    ));
+                }
                 WorkbenchMode::Grammar => {
                     ui.heading("Grammar & input");
                     ui.label("Authored grammar");
@@ -3432,6 +3516,13 @@ impl eframe::App for Workbench {
                     let token_count = self.analysis.csharp.as_ref().map_or(0, |analysis| analysis.tokens.len());
                     ui.label(format!("{token_count} source tokens | revision {}", self.analyzed_revision));
                 }
+                WorkbenchMode::StateMachine => {
+                    ui.selectable_value(&mut self.pane, Pane::StateMachine, "Interactive graph");
+                    ui.separator();
+                    ui.label(format!("revision {} | {} states | {} transitions", self.analyzed_revision,
+                        self.state_machine_analysis.as_ref().and_then(|analysis| analysis.result.as_ref().ok()).map_or(0, |machine| machine.states().len()),
+                        self.state_machine_analysis.as_ref().and_then(|analysis| analysis.result.as_ref().ok()).map_or(0, |machine| machine.transitions().len())));
+                }
             });
             if self.pane != pane_before_tabs {
                 self.sync_structural_worker();
@@ -3449,6 +3540,29 @@ impl eframe::App for Workbench {
                     egui::Color32::LIGHT_RED,
                     format!("Source analysis unavailable: {error}"),
                 );
+            } else if self.mode == WorkbenchMode::StateMachine {
+                match self.state_machine_analysis.as_ref() {
+                    Some(analysis) if analysis.revision == self.revision => match &analysis.result {
+                        Ok(machine) => {
+                            ui.colored_label(
+                                egui::Color32::LIGHT_GREEN,
+                                format!(
+                                    "Validated snapshot: {} states, {} transitions; initial {:?}.",
+                                    machine.states().len(),
+                                    machine.transitions().len(),
+                                    machine.initial()
+                                ),
+                            );
+                        }
+                        Err(message) => {
+                            ui.colored_label(egui::Color32::LIGHT_RED, message);
+                        }
+                    },
+                    _ => {
+                        ui.spinner();
+                        ui.label("No analysis result is attributed to the current source revision.");
+                    }
+                }
             } else if self.mode == WorkbenchMode::CSharp {
                 if let Some(analysis) = self.analysis.csharp.as_ref() {
                     if let Some(message) = &analysis.input_limit {
@@ -3671,6 +3785,16 @@ impl eframe::App for Workbench {
                             self.selected_csharp_candidate = Some(index);
                             self.select_csharp_span(span);
                         }
+                    }
+                }
+                Pane::StateMachine => {
+                    if let Some(action) = state_machine_mode::show(
+                        ui,
+                        &mut self.state_machine_view,
+                        self.state_machine_analysis.as_ref(),
+                        self.revision,
+                    ) {
+                        self.handle_state_machine_action(action);
                     }
                 }
             }

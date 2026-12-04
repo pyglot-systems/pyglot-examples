@@ -9,5 +9,6 @@ repository.workspace = true
 eframe = { version = "0.36.0", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
 egui_graphs = "0.32.0"
 csharp-modernize = { path = "../csharp-modernize" }
+state-machine-dsl = { path = "../state-machine-dsl" }
 pyglot.workspace = true
 serde_json = "1"

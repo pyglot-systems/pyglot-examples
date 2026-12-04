@@ -2119,6 +2119,7 @@ dependencies = [
  "egui_graphs",
  "pyglot",
  "serde_json",
+ "state-machine-dsl",
 ]
 
 [[package]]
