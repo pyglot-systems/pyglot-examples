@@ -16,6 +16,10 @@ use lsp_types::{
 use pyglot_lab::analysis::{
     AnalysisDiagnostic, ByteSpan, ConfigureReport, DefinitionCache, InspectionReport, StructureNode,
 };
+use pyglot_lab::grammar_symbols::{
+    DescriptionDocument, GrammarSymbolIndex, OccurrenceRole, Resolution,
+    SymbolKind as GrammarSymbolKind,
+};
 use pyglot_lab::highlighting::{apply_highlights, HighlightConfiguration};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -175,6 +179,7 @@ struct Workspace {
     csharp_frontend: Option<CSharpFrontend>,
     documents: HashMap<String, OpenDocument>,
     inspections: HashMap<String, InspectionReport>,
+    symbol_indexes: HashMap<String, GrammarSymbolIndex>,
 }
 
 impl Workspace {
@@ -214,7 +219,8 @@ impl Workspace {
             .iter()
             .map(|token_type| (*token_type).to_owned())
             .collect::<Vec<_>>();
-        let mut token_modifiers = BTreeSet::new();
+        let mut token_modifiers =
+            BTreeSet::from(["declaration".to_owned(), "reference".to_owned()]);
         if manifest.csharp.is_some() {
             token_modifiers.insert("declaration".to_owned());
         }
@@ -253,6 +259,7 @@ impl Workspace {
             csharp_frontend,
             documents: HashMap::new(),
             inspections: HashMap::new(),
+            symbol_indexes: HashMap::new(),
         };
 
         for config in manifest.languages {
@@ -278,7 +285,33 @@ impl Workspace {
                 },
             );
         }
+        let owners = workspace.languages.keys().cloned().collect::<Vec<_>>();
+        for owner in owners {
+            workspace.rebuild_symbol_index(&owner);
+        }
         Ok(workspace)
+    }
+
+    fn rebuild_symbol_index(&mut self, owner: &str) {
+        let Some(state) = self.languages.get(owner) else {
+            return;
+        };
+        let grammar_source = state.grammar_source.clone();
+        let lexer_source = state.lexer_source.clone();
+        let grammar_meta = self.description_languages.grammar.clone();
+        let lexer_meta = self.description_languages.lexer.clone();
+        if grammar_meta.is_empty() || lexer_meta.is_empty() {
+            self.symbol_indexes.remove(owner);
+            return;
+        }
+        let grammar = self
+            .cache
+            .inspect_description(&grammar_meta, &grammar_source);
+        let lexer = self.cache.inspect_description(&lexer_meta, &lexer_source);
+        self.symbol_indexes.insert(
+            owner.to_owned(),
+            GrammarSymbolIndex::build(&grammar_source, &grammar, &lexer_source, &lexer),
+        );
     }
 
     fn role_for(&self, path: &Path) -> Option<(String, DocumentRole)> {
@@ -362,6 +395,7 @@ impl Workspace {
                         .configure(&language, &state.grammar_source, &state.lexer_source)
                 };
                 self.analyze_description(&key);
+                self.rebuild_symbol_index(&language);
                 self.reanalyze_open_targets(&language, connection)?;
                 self.reanalyze_open_descriptions(&language, connection)?;
                 self.publish_configuration(&language, &report, connection)?;
@@ -401,6 +435,7 @@ impl Workspace {
                 self.cache
                     .configure(&language, &state.grammar_source, &state.lexer_source)
             };
+            self.rebuild_symbol_index(&language);
             self.reanalyze_open_targets(&language, connection)?;
             self.reanalyze_open_descriptions(&language, connection)?;
             self.publish_configuration(&language, &report, connection)?;
@@ -490,6 +525,43 @@ impl Workspace {
             }
         }
 
+        if let Some(index) = self
+            .symbol_indexes
+            .get(language_id)
+            .filter(|index| index.matches_snapshot(&state.grammar_source, &state.lexer_source))
+        {
+            for symbol_diagnostic in &index.diagnostics {
+                let (uri, text, output, seen) = match symbol_diagnostic.document {
+                    DescriptionDocument::Grammar => (
+                        &state.grammar_uri,
+                        &state.grammar_source,
+                        &mut grammar_diagnostics,
+                        &mut grammar_seen,
+                    ),
+                    DescriptionDocument::Lexer => (
+                        &state.lexer_uri,
+                        &state.lexer_source,
+                        &mut lexer_diagnostics,
+                        &mut lexer_seen,
+                    ),
+                };
+                let diagnostic = AnalysisDiagnostic {
+                    category: symbol_diagnostic.category.to_owned(),
+                    message: symbol_diagnostic.message.clone(),
+                    span: Some(symbol_diagnostic.span),
+                };
+                append_analysis_diagnostic(
+                    output,
+                    seen,
+                    &diagnostic,
+                    uri,
+                    text,
+                    self.position_encoding,
+                    connection,
+                )?;
+            }
+        }
+
         if let Some(version) = self.document_version(state.grammar_uri.as_str()) {
             publish_diagnostics(
                 connection,
@@ -570,10 +642,15 @@ impl Workspace {
             .collect::<Vec<_>>();
         let mut owners = BTreeSet::new();
         for key in keys {
-            if let Some(document) = self.documents.get(&key) {
-                owners.insert(document.language.clone());
+            let owner = self
+                .documents
+                .get(&key)
+                .map(|document| document.language.clone());
+            if let Some(owner) = owner {
+                owners.insert(owner.clone());
+                self.analyze_description(&key);
+                self.rebuild_symbol_index(&owner);
             }
-            self.analyze_description(&key);
         }
         for owner in owners {
             if owner == language_id {
@@ -700,6 +777,234 @@ impl Workspace {
         )
     }
 
+    fn symbol_context(&self, params: &Value) -> Option<(String, DescriptionDocument, usize)> {
+        let uri = request_uri(params).ok()?;
+        let key = uri.as_str();
+        let document = self.documents.get(key)?;
+        let symbol_document = match document.role {
+            DocumentRole::Grammar => DescriptionDocument::Grammar,
+            DocumentRole::Lexer => DescriptionDocument::Lexer,
+            DocumentRole::Target => return None,
+        };
+        let position = serde_json::from_value::<Position>(params.get("position")?.clone()).ok()?;
+        let byte = byte_offset_for_position(&document.text, position, self.position_encoding);
+        let index = self.symbol_indexes.get(&document.language)?;
+        let state = self.languages.get(&document.language)?;
+        if !index.matches_snapshot(&state.grammar_source, &state.lexer_source) {
+            return None;
+        }
+        let occurrence_index = index.occurrences.iter().position(|occurrence| {
+            occurrence.document == symbol_document
+                && occurrence.span.start <= byte
+                && byte < occurrence.span.end
+        })?;
+        Some((document.language.clone(), symbol_document, occurrence_index))
+    }
+
+    fn symbol_locations(
+        &self,
+        owner: &str,
+        occurrences: impl Iterator<Item = (DescriptionDocument, ByteSpan)>,
+    ) -> Value {
+        let Some(state) = self.languages.get(owner) else {
+            return json!([]);
+        };
+        Value::Array(occurrences.map(|(document, span)| {
+            let (uri, source) = match document {
+                DescriptionDocument::Grammar => (&state.grammar_uri, &state.grammar_source),
+                DescriptionDocument::Lexer => (&state.lexer_uri, &state.lexer_source),
+            };
+            json!({"uri": uri.as_str(), "range": range_for_span(source, span, self.position_encoding)})
+        }).collect())
+    }
+
+    fn symbol_definition(&self, params: &Value) -> Value {
+        let Some((owner, _, occurrence_index)) = self.symbol_context(params) else {
+            return Value::Null;
+        };
+        let Some(index) = self.symbol_indexes.get(&owner) else {
+            return Value::Null;
+        };
+        let Some(symbol) = index.occurrences[occurrence_index].symbol else {
+            return Value::Null;
+        };
+        let declaration_index = index.declarations[symbol];
+        let declaration = &index.occurrences[declaration_index];
+        self.symbol_locations(
+            &owner,
+            std::iter::once((declaration.document, declaration.span)),
+        )
+    }
+
+    fn symbol_references(&self, params: &Value) -> Value {
+        let Some((owner, _, occurrence_index)) = self.symbol_context(params) else {
+            return Value::Null;
+        };
+        let Some(index) = self.symbol_indexes.get(&owner) else {
+            return Value::Null;
+        };
+        let Some(symbol) = index.occurrences[occurrence_index].symbol else {
+            return Value::Null;
+        };
+        let include_declaration = params
+            .pointer("/context/includeDeclaration")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        self.symbol_locations(
+            &owner,
+            index
+                .related_occurrences(symbol)
+                .filter(|occurrence| {
+                    include_declaration || occurrence.role != OccurrenceRole::Declaration
+                })
+                .map(|occurrence| (occurrence.document, occurrence.span)),
+        )
+    }
+
+    fn symbol_hover(&self, params: &Value) -> Value {
+        let Some((owner, _, occurrence_index)) = self.symbol_context(params) else {
+            return Value::Null;
+        };
+        let Some(index) = self.symbol_indexes.get(&owner) else {
+            return Value::Null;
+        };
+        let occurrence = &index.occurrences[occurrence_index];
+        let kind = match occurrence.kind {
+            GrammarSymbolKind::Component => "grammar component",
+            GrammarSymbolKind::Terminal => "emitted terminal",
+            GrammarSymbolKind::LexerRule => "lexer rule",
+            GrammarSymbolKind::UnknownReference => "grammar symbol reference",
+        };
+        let resolution = match occurrence.resolution {
+            Resolution::Resolved | Resolution::Declaration => {
+                "resolved in the current accepted owner scope"
+            }
+            Resolution::Undefined => "undefined in the current accepted owner scope",
+            Resolution::Ambiguous => "ambiguous in the current accepted owner scope",
+            Resolution::Recovered => {
+                "recovered lexical/parser evidence only; references are not resolved"
+            }
+        };
+        let Some(uri) = request_uri(params).ok() else {
+            return Value::Null;
+        };
+        let Some(document) = self.documents.get(uri.as_str()) else {
+            return Value::Null;
+        };
+        json!({"contents": {"kind": "markdown", "value": format!("**{kind}** `{}`\\n\\n{resolution}.", occurrence.name)}, "range": range_for_span(
+            &document.text,
+            occurrence.span,
+            self.position_encoding
+        )})
+    }
+
+    fn rename_symbol(&self, params: &Value, new_name: Option<&str>, prepare: bool) -> Value {
+        let Some((owner, _, occurrence_index)) = self.symbol_context(params) else {
+            return Value::Null;
+        };
+        let Some(index) = self.symbol_indexes.get(&owner) else {
+            return Value::Null;
+        };
+        let occurrence = &index.occurrences[occurrence_index];
+        let Some(symbol) = occurrence.symbol else {
+            return Value::Null;
+        };
+        let declaration_index = index.declarations[symbol];
+        let declaration = &index.occurrences[declaration_index];
+        if !matches!(
+            occurrence.resolution,
+            Resolution::Resolved | Resolution::Declaration
+        ) {
+            return Value::Null;
+        }
+        if index.related_occurrences(symbol).any(|item| {
+            self.document_version_for_symbol(&owner, item.document)
+                .is_none()
+        }) {
+            return Value::Null;
+        }
+        if prepare {
+            let Some(source) = self.source_for_symbol(&owner, occurrence.document) else {
+                return Value::Null;
+            };
+            return json!({
+                "range": range_for_span(source, occurrence.span, self.position_encoding),
+                "placeholder": occurrence.name
+            });
+        };
+        let Some(new_name) = new_name else {
+            return Value::Null;
+        };
+        if !is_identifier(new_name) || matches!(new_name, "axiom" | "terminal" | "skip") {
+            return Value::Null;
+        }
+        let declaration_kind = declaration.kind;
+        let collision = index.declarations.iter().any(|other_index| {
+            let other = &index.occurrences[*other_index];
+            other.name == new_name
+                && other.symbol != Some(symbol)
+                && (declaration_kind != GrammarSymbolKind::LexerRule
+                    || other.kind == GrammarSymbolKind::LexerRule)
+        });
+        if collision {
+            return Value::Null;
+        }
+        let Some(state) = self.languages.get(&owner) else {
+            return Value::Null;
+        };
+        let mut edits = HashMap::<String, (Uri, i32, Vec<(ByteSpan, Value)>)>::new();
+        for item in index.related_occurrences(symbol) {
+            let (uri, source) = match item.document {
+                DescriptionDocument::Grammar => (&state.grammar_uri, &state.grammar_source),
+                DescriptionDocument::Lexer => (&state.lexer_uri, &state.lexer_source),
+            };
+            let Some(version) = self.document_version(uri.as_str()) else {
+                return Value::Null;
+            };
+            edits
+                .entry(uri.as_str().to_owned())
+                .or_insert_with(|| (uri.clone(), version, Vec::new()))
+                .2
+                .push((
+                    item.span,
+                    json!({
+                        "range": range_for_span(source, item.span, self.position_encoding),
+                        "newText": new_name
+                    }),
+                ));
+        }
+        let mut document_changes = Vec::new();
+        for (_, (uri, version, mut document_edits)) in edits {
+            document_edits.sort_by_key(|(span, _)| std::cmp::Reverse(span.start));
+            document_changes.push(json!({
+                "textDocument": {"uri": uri.as_str(), "version": version},
+                "edits": document_edits.into_iter().map(|(_, edit)| edit).collect::<Vec<_>>()
+            }));
+        }
+        json!({"documentChanges": document_changes})
+    }
+
+    fn source_for_symbol(&self, owner: &str, document: DescriptionDocument) -> Option<&str> {
+        let state = self.languages.get(owner)?;
+        Some(match document {
+            DescriptionDocument::Grammar => &state.grammar_source,
+            DescriptionDocument::Lexer => &state.lexer_source,
+        })
+    }
+
+    fn document_version_for_symbol(
+        &self,
+        owner: &str,
+        document: DescriptionDocument,
+    ) -> Option<i32> {
+        let state = self.languages.get(owner)?;
+        let uri = match document {
+            DescriptionDocument::Grammar => &state.grammar_uri,
+            DescriptionDocument::Lexer => &state.lexer_uri,
+        };
+        self.document_version(uri.as_str())
+    }
+
     fn semantic_tokens(&self, uri: &str) -> Value {
         let Some(document) = self.documents.get(uri) else {
             return json!({ "data": [] });
@@ -730,7 +1035,51 @@ impl Workspace {
         let Some(language) = self.languages.get(&report.language) else {
             return json!({ "data": [] });
         };
-        let highlights = apply_highlights(&report.lexical_tokens, &language.config.highlights);
+        let mut highlights = apply_highlights(&report.lexical_tokens, &language.config.highlights);
+        let description_document = match document.role {
+            DocumentRole::Grammar => Some(DescriptionDocument::Grammar),
+            DocumentRole::Lexer => Some(DescriptionDocument::Lexer),
+            DocumentRole::Target => None,
+        };
+        if let (Some(description_document), Some(index)) = (
+            description_document,
+            self.symbol_indexes.get(&document.language),
+        ) {
+            let current_snapshot = self.languages.get(&document.language).is_some_and(|state| {
+                index.matches_snapshot(&state.grammar_source, &state.lexer_source)
+            });
+            if current_snapshot {
+                for token in &mut highlights {
+                    let Some(span) = token.span else { continue };
+                    let Some(occurrence) = index.occurrences.iter().find(|occurrence| {
+                        occurrence.document == description_document && occurrence.span == span
+                    }) else {
+                        continue;
+                    };
+                    token.token_type = match occurrence.resolution {
+                        Resolution::Undefined | Resolution::Ambiguous | Resolution::Recovered => {
+                            "variable"
+                        }
+                        Resolution::Resolved | Resolution::Declaration => match occurrence.kind {
+                            GrammarSymbolKind::Component => "type",
+                            GrammarSymbolKind::Terminal => "enumMember",
+                            GrammarSymbolKind::LexerRule => "function",
+                            GrammarSymbolKind::UnknownReference => "variable",
+                        },
+                    }
+                    .to_owned();
+                    token.modifier = match occurrence.resolution {
+                        Resolution::Declaration => Some("declaration".to_owned()),
+                        Resolution::Resolved => Some("reference".to_owned()),
+                        Resolution::Undefined | Resolution::Ambiguous | Resolution::Recovered => {
+                            None
+                        }
+                    };
+                    token.structural = true;
+                    token.group = format!("@lsp.type.{}", token.token_type);
+                }
+            }
+        }
         let mut data = Vec::new();
         let mut previous_line = 0u32;
         let mut previous_start = 0u32;
@@ -949,6 +1298,10 @@ fn run() -> Result<(), Box<dyn Error>> {
         "positionEncoding": position_encoding.name(),
         "textDocumentSync": { "openClose": true, "change": 1 },
         "documentSymbolProvider": true,
+        "definitionProvider": true,
+        "referencesProvider": true,
+        "hoverProvider": true,
+        "renameProvider": {"prepareProvider": true},
         "foldingRangeProvider": true,
         "codeActionProvider": {
             "codeActionKinds": ["refactor.rewrite"],
@@ -1057,6 +1410,15 @@ fn handle_request(
             let uri = request_uri(&request.params)?;
             Some(workspace.folding_ranges(uri.as_str()))
         }
+        "textDocument/definition" => Some(workspace.symbol_definition(&request.params)),
+        "textDocument/references" => Some(workspace.symbol_references(&request.params)),
+        "textDocument/hover" => Some(workspace.symbol_hover(&request.params)),
+        "textDocument/prepareRename" => Some(workspace.rename_symbol(&request.params, None, true)),
+        "textDocument/rename" => Some(workspace.rename_symbol(
+            &request.params,
+            request.params.get("newName").and_then(Value::as_str),
+            false,
+        )),
         "textDocument/codeAction" => Some(workspace.code_actions(&request.params)),
         "pyglot/csharpStatus" => {
             let uri = request_uri(&request.params)?;
@@ -1197,6 +1559,14 @@ fn range_for_span(text: &str, span: ByteSpan, encoding: PositionEncoding) -> Ran
         byte_position(text, span.start, encoding),
         byte_position(text, span.end, encoding),
     )
+}
+
+fn is_identifier(value: &str) -> bool {
+    let mut characters = value.chars();
+    characters
+        .next()
+        .is_some_and(|first| first == '_' || first.is_ascii_alphabetic())
+        && characters.all(|character| character == '_' || character.is_ascii_alphanumeric())
 }
 
 fn byte_position(text: &str, byte_offset: usize, encoding: PositionEncoding) -> Position {

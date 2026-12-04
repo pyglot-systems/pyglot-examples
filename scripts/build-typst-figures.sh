@@ -29,7 +29,7 @@ mkdir -p "$OUT/design" "$OUT/kaleidoscope" \
 
 printf 'Using %s; output: %s\n' "$actual_version" "$OUT"
 
-for figure in visualizer-concept observed-derivation representation-boundaries cetz-layout-study; do
+for figure in visualizer-concept grammar-navigation-architecture observed-derivation representation-boundaries cetz-layout-study; do
   typst compile --format svg "design/$figure.typ" "$OUT/design/$figure.svg"
   typst compile --format pdf "design/$figure.typ" "$OUT/design/$figure.pdf"
 done

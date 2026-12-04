@@ -3,7 +3,9 @@
 //! The index is derived from the generated meta-language parser's observed token roles and exact
 //! UTF-8 spans. It never parses description syntax a second time: lexical evidence without a
 //! recovered owner role is deliberately not promoted to a symbol, and cross-document resolution is
-//! withheld until both current descriptions are accepted by their generated meta parsers.
+//! withheld until both current descriptions are accepted by their generated meta parsers. Each
+//! index also owns the exact grammar/lexer source pair it inspected; callers must verify that pair
+//! before serving links or diagnostics.
 
 use std::collections::HashMap;
 
@@ -20,6 +22,7 @@ pub enum SymbolKind {
     Component,
     Terminal,
     LexerRule,
+    UnknownReference,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +64,8 @@ pub struct SymbolDiagnostic {
 
 #[derive(Clone, Debug, Default)]
 pub struct GrammarSymbolIndex {
+    grammar_snapshot: String,
+    lexer_snapshot: String,
     pub occurrences: Vec<SymbolOccurrence>,
     /// Occurrence indices for uniquely declared identities, in source order.
     pub declarations: Vec<usize>,
@@ -70,6 +75,11 @@ pub struct GrammarSymbolIndex {
 }
 
 impl GrammarSymbolIndex {
+    /// Whether both source documents still exactly match the inputs used to build this index.
+    pub fn matches_snapshot(&self, grammar_source: &str, lexer_source: &str) -> bool {
+        self.grammar_snapshot == grammar_source && self.lexer_snapshot == lexer_source
+    }
+
     /// Build a symbol snapshot from current generated-meta-parser observations.
     ///
     /// Every retained occurrence must have a valid scanner span whose exact source slice equals
@@ -83,6 +93,8 @@ impl GrammarSymbolIndex {
         lexer: &InspectionReport,
     ) -> Self {
         let mut index = Self {
+            grammar_snapshot: grammar_source.to_owned(),
+            lexer_snapshot: lexer_source.to_owned(),
             grammar_complete: grammar.accepted,
             lexer_complete: lexer.accepted,
             ..Self::default()
@@ -117,7 +129,9 @@ impl GrammarSymbolIndex {
                 _ if role(token, "RuleDefinition") => {
                     (SymbolKind::Component, OccurrenceRole::Declaration)
                 }
-                _ if role(token, "Atom") => (SymbolKind::Component, OccurrenceRole::Reference),
+                _ if role(token, "Atom") => {
+                    (SymbolKind::UnknownReference, OccurrenceRole::Reference)
+                }
                 _ => continue,
             };
             index.occurrences.push(SymbolOccurrence {
@@ -126,12 +140,12 @@ impl GrammarSymbolIndex {
                 kind,
                 role,
                 span,
-                resolution: if role == OccurrenceRole::Declaration {
-                    Resolution::Declaration
-                } else if index.grammar_complete && index.lexer_complete {
-                    Resolution::Undefined
-                } else {
+                resolution: if !index.grammar_complete || !index.lexer_complete {
                     Resolution::Recovered
+                } else if role == OccurrenceRole::Declaration {
+                    Resolution::Declaration
+                } else {
+                    Resolution::Undefined
                 },
                 symbol: None,
             });
@@ -154,12 +168,12 @@ impl GrammarSymbolIndex {
                 kind,
                 role,
                 span,
-                resolution: if role == OccurrenceRole::Declaration {
-                    Resolution::Declaration
-                } else if index.grammar_complete && index.lexer_complete {
-                    Resolution::Undefined
-                } else {
+                resolution: if !index.grammar_complete || !index.lexer_complete {
                     Resolution::Recovered
+                } else if role == OccurrenceRole::Declaration {
+                    Resolution::Declaration
+                } else {
+                    Resolution::Undefined
                 },
                 symbol: None,
             });
@@ -183,25 +197,39 @@ impl GrammarSymbolIndex {
                     .push(index);
             }
         }
-        for ((kind, name), occurrences) in &by_kind_name {
-            if occurrences.len() > 1 {
-                for occurrence_index in occurrences.iter().skip(1) {
-                    let duplicate = &self.occurrences[*occurrence_index];
-                    self.diagnostics.push(SymbolDiagnostic {
-                        document: duplicate.document,
-                        category: "symbol_duplicate",
-                        message: format!("duplicate {:?} declaration '{name}'", kind),
-                        span: duplicate.span,
-                    });
-                }
+        for indices in by_kind_name.values().filter(|indices| indices.len() > 1) {
+            for index in indices {
+                self.occurrences[*index].resolution = Resolution::Ambiguous;
             }
         }
-        let declaration_lists = by_kind_name;
-        for declaration_indices in declaration_lists
+        let mut duplicate_occurrences = by_kind_name
+            .iter()
+            .flat_map(|((kind, name), indices)| {
+                indices
+                    .iter()
+                    .skip(1)
+                    .map(move |index| (*index, *kind, name.clone()))
+            })
+            .collect::<Vec<_>>();
+        duplicate_occurrences.sort_by_key(|(index, _, _)| *index);
+        for (occurrence_index, kind, name) in duplicate_occurrences {
+            let duplicate = &mut self.occurrences[occurrence_index];
+            duplicate.resolution = Resolution::Ambiguous;
+            self.diagnostics.push(SymbolDiagnostic {
+                document: duplicate.document,
+                category: "symbol_duplicate",
+                message: format!("duplicate {:?} declaration '{name}'", kind),
+                span: duplicate.span,
+            });
+        }
+        let mut unique_declarations = by_kind_name
             .values()
             .filter(|indices| indices.len() == 1)
-        {
-            let declaration_index = declaration_indices[0];
+            .map(|indices| indices[0])
+            .collect::<Vec<_>>();
+        unique_declarations.sort_unstable();
+        let declaration_lists = by_kind_name;
+        for declaration_index in unique_declarations {
             let symbol_id = self.declarations.len();
             self.declarations.push(declaration_index);
             self.occurrences[declaration_index].symbol = Some(symbol_id);
@@ -225,6 +253,8 @@ impl GrammarSymbolIndex {
                 .collect::<Vec<_>>();
             match candidates.as_slice() {
                 [declaration_index] => {
+                    self.occurrences[occurrence_index].kind =
+                        self.occurrences[*declaration_index].kind;
                     self.occurrences[occurrence_index].symbol =
                         self.occurrences[*declaration_index].symbol;
                     self.occurrences[occurrence_index].resolution = Resolution::Resolved;
@@ -235,8 +265,14 @@ impl GrammarSymbolIndex {
                         document: occurrence.document,
                         category: "symbol_undefined",
                         message: format!(
-                            "undefined {:?} reference '{}'",
-                            occurrence.kind, occurrence.name
+                            "undefined {} reference '{}'",
+                            match occurrence.role {
+                                OccurrenceRole::AxiomReference => "grammar component",
+                                OccurrenceRole::EmittedTerminal => "emitted terminal",
+                                OccurrenceRole::Reference => "grammar symbol",
+                                OccurrenceRole::Declaration => "symbol",
+                            },
+                            occurrence.name
                         ),
                         span: occurrence.span,
                     });
@@ -290,9 +326,13 @@ fn valid_token(source: &str, token: &TokenView) -> bool {
 }
 
 fn line_at(source: &str, byte: usize) -> usize {
-    source.as_bytes()[..byte.min(source.len())]
+    let prefix = &source.as_bytes()[..byte.min(source.len())];
+    prefix
         .iter()
-        .filter(|value| **value == b'\n')
+        .enumerate()
+        .filter(|(index, value)| {
+            **value == b'\n' || (**value == b'\r' && prefix.get(index + 1) != Some(&b'\n'))
+        })
         .count()
 }
 
@@ -330,6 +370,8 @@ mod tests {
         let grammar_source = "axiom Expr\nterminal WORD\nExpr = WORD\n";
         let lexer_source = "WordRule = /[a-z]+/ -> WORD\n";
         let index = index(grammar_source, lexer_source);
+        assert!(index.matches_snapshot(grammar_source, lexer_source));
+        assert!(!index.matches_snapshot(grammar_source, "edited lexer snapshot"));
         let rule = index
             .occurrences
             .iter()
@@ -361,6 +403,16 @@ mod tests {
         assert_ne!(rule.symbol, emitted.symbol);
         assert_eq!(emitted.symbol, terminal.symbol);
         assert_eq!(emitted.resolution, Resolution::Resolved);
+        let grammar_use = index
+            .occurrences
+            .iter()
+            .find(|item| {
+                item.document == DescriptionDocument::Grammar
+                    && item.name == "WORD"
+                    && item.role == OccurrenceRole::Reference
+            })
+            .unwrap();
+        assert_eq!(grammar_use.symbol, terminal.symbol);
     }
 
     #[test]
@@ -416,7 +468,6 @@ mod tests {
         assert!(index
             .occurrences
             .iter()
-            .filter(|item| item.role != OccurrenceRole::Declaration)
             .all(|item| item.resolution == Resolution::Recovered && item.symbol.is_none()));
     }
 }

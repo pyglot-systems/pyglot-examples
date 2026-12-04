@@ -71,15 +71,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }
   };
   const clientOptions: LanguageClientOptions = {
-    // Dynamic selectors mirror the server's URI-extension routing; they are
-    // independent of VS Code's languageId and static language contributions.
-    documentSelector: [
-      { scheme: "file", language: "json" },
-      { scheme: "file", language: "parentheses" },
-      { scheme: "file", language: "pyglot-grammar" },
-      { scheme: "file", language: "pyglot-lexer" },
-      ...manifestSelectors.selectors
-    ],
+    // The Rust server routes by URI extension; languageId associations are presentation only.
+    documentSelector: manifestSelectors.selectors,
     outputChannelName: "Pyglot Language Server"
   };
 
