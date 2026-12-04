@@ -1,7 +1,7 @@
 # Chapter 2 — Parser and AST
 
 **LLVM source:** [Implementing a Parser and AST](https://llvm.org/docs/tutorial/MyFirstLanguageFrontend/LangImpl02.html)  
-**Status here:** partial and executable; definitions/prototypes/externs/calls, `<` comparisons, conditionals, `for/in`, `var/in`, and identifier assignment parse into typed AST nodes and run in the interpreter REPL, while LLVM function/call/loop/mutation lowering remains future work.
+**Status here:** partial and executable; definitions/prototypes/externs/calls, `<` comparisons, conditionals, `for/in`, `var/in`, and identifier assignment parse into typed AST nodes. The interpreter REPL supports the full implemented language subset; the optional LLVM compiler checks names, bindings, and arities and lowers internal functions plus control flow, while host extern calls and mutable-variable storage remain unsupported.
 
 ## Objective and Pyglot approach
 
@@ -32,6 +32,8 @@ The implementation captures the left range before moving `lhs`; see `fold_binary
 
 The function/call experiments provide a useful grammar lesson. `Module = Declaration* Expr` with an unterminated function-body expression is ambiguous: `def f() 1 - 2 - 3` can split the body and following expression at either minus. The active grammar uses the conflict-free one-top-level-item boundary and builds on the combined function/call/conditional formulation with comparison, `for/in`, `var/in`, and assignment productions. The AST builder and interpreter implement that subset; the REPL accepts one complete item per line, ignores blank/comment-only lines, and continues after errors while returning a failing process status. Matching extern prototypes may precede definitions, and a Kaleidoscope definition takes precedence over a host binding at call time. The details and independent canonical-LR witnesses are in the [conflict analysis](../../README.md#independent-grammar-conflict-check-optional).
 
+The LLVM semantic pass is downstream of parsing: it builds a callable-signature table from stored definitions/externs, checks each definition body in its parameter scope, then checks the expression. Loop induction variables have a temporary scope. Unknown names, free variables, wrong arities, external calls without an LLVM binding, and mutable forms fail before IR emission; source byte ranges are retained in those semantic diagnostics. The `jit-repl` keeps the same one-item-per-line boundary while compiling stored definitions with each expression.
+
 ## Run and evidence
 
 ```sh
@@ -48,6 +50,8 @@ cargo test --locked repl_supports_scoped_variables_and_mutable_function_paramete
 cargo test --locked repl_scoped_variables_do_not_persist_between_top_level_items
 cargo test --locked interpreter_persists_definitions_and_evaluates_recursive_calls
 cargo test --locked function_calls_report_unknown_names_arity_and_invalid_prototypes
+cargo test --locked semantic_check_rejects_unknown_names_arity_and_mutation_before_emission
+cargo test --locked semantic_check_uses_function_parameters_and_reports_free_variables
 cargo test --locked external_declarations_require_a_binding_and_can_bind_host_functions
 cargo test --locked matching_definition_is_preferred_over_declared_host_external
 cargo test --locked repl_ignores_blank_and_comment_only_lines
@@ -64,6 +68,6 @@ Expected semantic value for `2 + 3 * 4` is `14`; the AST root is addition with m
 
 ## Exercises
 
-- Extend the LLVM backend from expression-only `@main` to emit prototypes, function bodies, parameter lookup, and calls; preserve interpreter/LLVM parity tests.
+- Add a verified host-symbol binding for LLVM `extern` calls while preserving the explicit boundary between semantic arity checks and platform symbol resolution.
 - Keep the one-item parse boundary in the REPL, or design explicit separators and a distinct module AST before accepting multi-item source files.
 - Add source-attributed syntax-error tests for malformed parameter lists, missing call delimiters, and body/argument arity boundaries.
