@@ -1,0 +1,23 @@
+{
+  "format": "pyglot-search-recipe",
+  "format_version": 1,
+  "id": "json.pattern-members",
+  "version": 1,
+  "language": "json",
+  "rules": [
+    {
+      "id": "whole-members-list-hole",
+      "query_revision": 1,
+      "message": "Capture a whole bounded Members list.",
+      "severity": "info",
+      "evidence": "syntactic_pattern_only",
+      "source": {
+        "kind": "bounded_json_pattern_v1",
+        "pattern": "{ ${members:component:Members[2..3]} }"
+      },
+      "captures": [
+        { "name": "members", "min": 1, "max": 1 }
+      ]
+    }
+  ]
+}

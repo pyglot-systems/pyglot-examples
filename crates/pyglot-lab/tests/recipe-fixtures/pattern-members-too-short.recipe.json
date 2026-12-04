@@ -1,0 +1,23 @@
+{
+  "format": "pyglot-search-recipe",
+  "format_version": 1,
+  "id": "json.pattern-members-too-short",
+  "version": 1,
+  "language": "json",
+  "rules": [
+    {
+      "id": "whole-members-list-at-most-two",
+      "query_revision": 1,
+      "message": "Reject a whole list outside the explicit cardinality range.",
+      "severity": "info",
+      "evidence": "syntactic_pattern_only",
+      "source": {
+        "kind": "bounded_json_pattern_v1",
+        "pattern": "{ ${members:component:Members[1..2]} }"
+      },
+      "captures": [
+        { "name": "members", "min": 1, "max": 1 }
+      ]
+    }
+  ]
+}

@@ -18,8 +18,9 @@ use pyglot::structural::{
 use serde_json::{json, Value};
 
 mod corpus;
+mod recipe;
 
-const USAGE: &str = "Usage:\n  pyglot-lab check GRAMMAR.pyglot [--format text|json]\n  pyglot-lab scan LEXER_SOURCE --input FILE|- [--format text|json]\n  pyglot-lab parse GRAMMAR.pyglot --lexer LEXER_SOURCE --input FILE|- [--format text|json]\n  pyglot-lab search --grammar FILE --lexer FILE (--query EXPR|--query-file FILE) --input FILE_OR_DIR [--input FILE_OR_DIR ...] [--captures-only] [--format text|json]\n  pyglot-lab corpus CORPUS.json [--format text|json]\n\nGrammar and lexer descriptions are read from files. Search recursively expands input directories\nin deterministic path order and reuses one language plan and prepared query across the inputs.\nQuery files allow # line comments. Text output preserves ordered match/capture groups;\n--captures-only emits capture text for piping. Use --input - for stdin (alone). JSON output uses\nprotocol version 1. Search exits 0 on matches, 1 on no matches, and 2 on query, grammar, lexical,\nor input errors.\n";
+const USAGE: &str = "Usage:\n  pyglot-lab check GRAMMAR.pyglot [--format text|json]\n  pyglot-lab scan LEXER_SOURCE --input FILE|- [--format text|json]\n  pyglot-lab parse GRAMMAR.pyglot --lexer LEXER_SOURCE --input FILE|- [--format text|json]\n  pyglot-lab search --grammar FILE --lexer FILE (--query EXPR|--query-file FILE|--recipe FILE) --input FILE_OR_DIR [--input FILE_OR_DIR ...] [--captures-only] [--format text|json]\n  pyglot-lab corpus CORPUS.json [--format text|json]\n\nGrammar and lexer descriptions are read from files. Search recursively expands input directories\nin deterministic path order and reuses one language plan and prepared query across the inputs.\nQuery files allow # line comments. Text output preserves ordered match/capture groups;\n--captures-only emits capture text for piping. Use --input - for stdin (alone). Legacy query JSON\nuses protocol version 1; saved recipe execution uses its separate versioned protocol. Search exits\n0 on matches, 1 on no matches, and 2 on query, grammar, lexical, or input errors.\n";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OutputFormat {
@@ -53,6 +54,7 @@ enum Command {
         lexer: String,
         query: Option<String>,
         query_file: Option<String>,
+        recipe_file: Option<String>,
         inputs: Vec<String>,
         captures_only: bool,
         format: OutputFormat,
@@ -66,6 +68,10 @@ impl Command {
             Self::Scan { .. } => "scan",
             Self::Parse { .. } => "parse",
             Self::Corpus { .. } => "corpus",
+            Self::Search {
+                recipe_file: Some(_),
+                ..
+            } => "search_recipe",
             Self::Search { .. } => "search",
         }
     }
@@ -86,6 +92,7 @@ fn parse_search_arguments(arguments: &[String], format: OutputFormat) -> Result<
     let mut lexer = None;
     let mut query = None;
     let mut query_file = None;
+    let mut recipe_file = None;
     let mut inputs = Vec::new();
     let mut captures_only = false;
     let mut index = 0;
@@ -107,8 +114,9 @@ fn parse_search_arguments(arguments: &[String], format: OutputFormat) -> Result<
             "--lexer" if lexer.replace(value.clone()).is_none() => {}
             "--query" if query.replace(value.clone()).is_none() => {}
             "--query-file" if query_file.replace(value.clone()).is_none() => {}
+            "--recipe" if recipe_file.replace(value.clone()).is_none() => {}
             "--input" => inputs.push(value.clone()),
-            "--grammar" | "--lexer" | "--query" | "--query-file" => {
+            "--grammar" | "--lexer" | "--query" | "--query-file" | "--recipe" => {
                 return Err(format!("{option} may be specified once"))
             }
             _ => return Err(format!("unknown search option {option:?}")),
@@ -117,8 +125,16 @@ fn parse_search_arguments(arguments: &[String], format: OutputFormat) -> Result<
     }
     let grammar = grammar.ok_or_else(|| "search requires --grammar FILE".to_owned())?;
     let lexer = lexer.ok_or_else(|| "search requires --lexer FILE".to_owned())?;
-    if query.is_some() == query_file.is_some() {
-        return Err("search requires exactly one of --query or --query-file".to_owned());
+    if [query.is_some(), query_file.is_some(), recipe_file.is_some()]
+        .into_iter()
+        .filter(|present| *present)
+        .count()
+        != 1
+    {
+        return Err("search requires exactly one of --query, --query-file, or --recipe".to_owned());
+    }
+    if recipe_file.is_some() && captures_only {
+        return Err("--captures-only is not supported with --recipe".to_owned());
     }
     if inputs.is_empty() {
         return Err("search requires at least one --input".to_owned());
@@ -133,6 +149,7 @@ fn parse_search_arguments(arguments: &[String], format: OutputFormat) -> Result<
         lexer,
         query,
         query_file,
+        recipe_file,
         inputs,
         captures_only,
         format,
@@ -218,7 +235,7 @@ impl ToolError {
 
     fn to_json(&self, mode: &str) -> Value {
         let mut result = json!({
-            "protocol": 1,
+            "protocol": if mode == "search_recipe" { 2 } else { 1 },
             "mode": mode,
             "ok": false,
             "kind": self.kind,
@@ -433,6 +450,7 @@ enum Report {
     Scan(Vec<TokenRecord>),
     Parse(Vec<Observation>),
     Corpus(Value),
+    RecipeSearch(Value),
     Search {
         matches: Vec<Value>,
         captures_only: bool,
@@ -545,6 +563,7 @@ impl Report {
                 "events": events.iter().map(observation_json).collect::<Vec<_>>(),
             }),
             Self::Corpus(value) => value.clone(),
+            Self::RecipeSearch(value) => value.clone(),
             Self::Search { matches, .. } => json!({
                 "protocol": 1,
                 "ok": true,
@@ -568,6 +587,7 @@ impl Report {
                 })
                 .collect(),
             Self::Corpus(value) => corpus::text(value),
+            Self::RecipeSearch(value) => recipe::text_report(value),
             Self::Search {
                 matches,
                 captures_only,
@@ -816,16 +836,21 @@ fn execute(command: &Command) -> Result<Report, ToolError> {
             lexer,
             query,
             query_file,
+            recipe_file,
             inputs,
             captures_only,
             ..
         } => {
-            let query_text = query_source(query, query_file)?;
-            let matches = search_inputs(grammar, lexer, &query_text, inputs)?;
-            Ok(Report::Search {
-                matches,
-                captures_only: *captures_only,
-            })
+            if let Some(recipe_file) = recipe_file {
+                recipe::search_inputs(grammar, lexer, recipe_file, inputs).map(Report::RecipeSearch)
+            } else {
+                let query_text = query_source(query, query_file)?;
+                let matches = search_inputs(grammar, lexer, &query_text, inputs)?;
+                Ok(Report::Search {
+                    matches,
+                    captures_only: *captures_only,
+                })
+            }
         }
         Command::Check { grammar, .. } => {
             let source = read_file(grammar, "grammar")?;
@@ -874,6 +899,7 @@ fn main() -> ExitCode {
                 }
                 if matches!(&report, Report::Corpus(value) if value["failed"].as_u64().unwrap_or(1) > 0)
                     || matches!(&report, Report::Search { matches, .. } if matches.is_empty())
+                    || matches!(&report, Report::RecipeSearch(value) if value["match_count"].as_u64().unwrap_or(1) == 0)
                 {
                     ExitCode::FAILURE
                 } else {
@@ -966,6 +992,7 @@ mod tests {
                 lexer: "l.pyglot".into(),
                 query: Some("(Member) @m".into()),
                 query_file: None,
+                recipe_file: None,
                 inputs: vec!["a.json".into(), "b.json".into()],
                 captures_only: false,
                 format: OutputFormat::Json,
@@ -983,6 +1010,60 @@ mod tests {
             "q".into(),
             "--input".into(),
             "x".into(),
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn recipe_search_has_a_distinct_mode_and_exactly_one_query_source() {
+        let parsed = parse_arguments(&[
+            "search".into(),
+            "--grammar".into(),
+            "g.pyglot".into(),
+            "--lexer".into(),
+            "l.pyglot".into(),
+            "--recipe".into(),
+            "recipe.json".into(),
+            "--input".into(),
+            "a.json".into(),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(parsed.mode(), "search_recipe");
+        assert!(matches!(
+            parsed,
+            Command::Search {
+                query: None,
+                query_file: None,
+                recipe_file: Some(_),
+                ..
+            }
+        ));
+        assert!(parse_arguments(&[
+            "search".into(),
+            "--grammar".into(),
+            "g".into(),
+            "--lexer".into(),
+            "l".into(),
+            "--recipe".into(),
+            "recipe.json".into(),
+            "--query".into(),
+            "(X)".into(),
+            "--input".into(),
+            "x".into(),
+        ])
+        .is_err());
+        assert!(parse_arguments(&[
+            "search".into(),
+            "--grammar".into(),
+            "g".into(),
+            "--lexer".into(),
+            "l".into(),
+            "--recipe".into(),
+            "recipe.json".into(),
+            "--input".into(),
+            "x".into(),
+            "--captures-only".into(),
         ])
         .is_err());
     }

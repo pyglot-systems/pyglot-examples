@@ -1,6 +1,6 @@
 # Structural search with `pyglot-lab`
 
-This executable tutorial builds one idea in eight stages: search the structure
+This executable tutorial builds one idea in eleven stages: search the structure
 produced by a grammar instead of trying to recover syntax from a flat character
 stream. It uses existing grammars and fixtures; Pyglot does not ship a hidden
 language-specific query engine for these examples.
@@ -190,12 +190,148 @@ Matches are ordered **within each file** by root start byte, root end byte
 core matcher order. This does not change the library matcher's ordering
 contract. `--input -` reads standard input and must be the sole input.
 
-Search exits `0` if at least one match exists, `1` for no matches, and `2` for
-grammar, query, lexical, parse, or input errors. A bad query kind is reported
-before document parsing; a rejected document has no query result. JSON success
-schema and exit meanings are shared by all these workflows.
+Legacy query search exits `0` if at least one match exists, `1` for no matches,
+and `2` for grammar, query, lexical, parse, or input errors. A bad query kind is
+reported before document parsing; a rejected document has no query result. Its
+JSON success shape remains protocol 1. Saved recipes use their separate protocol
+and are introduced next.
 
-## Stage 8 — Integrate the Rust API
+## Stage 8 — Save a versioned recipe and keep embeddings grouped
+
+A recipe is a closed JSON document containing an ID, an author-managed recipe
+version, a language label, explicit per-rule `query_revision` values, severity,
+evidence level, capture contracts, and a discriminated source. The
+[recipe fixture](../../crates/pyglot-lab/tests/recipe-fixtures/grouped-members.recipe.json)
+contains two existing Pyglot queries: one returns key/value pairs, while the
+other binds two `Member` nodes under the repeated label `item`.
+
+Run it against the
+[duplicate-member input](../../crates/pyglot-lab/tests/recipe-fixtures/duplicates.json):
+
+```sh
+cargo run --locked -p pyglot-lab -- search \
+  --grammar crates/pyglot-lab/grammars/json.pyglot \
+  --lexer crates/pyglot-lab/grammars/json.lex \
+  --recipe crates/pyglot-lab/tests/recipe-fixtures/grouped-members.recipe.json \
+  --input crates/pyglot-lab/tests/recipe-fixtures/duplicates.json \
+  --format json
+```
+
+The report uses protocol 2 and reports five embeddings: two numeric members and
+three ordered member pairs. Each pair embedding retains exactly two ordered
+capture entries, even though both entries use the label `item`. Repeated labels
+group values; they do not impose equality, and bindings are not flattened or
+cross-joined across embeddings. `--captures-only` is intentionally unavailable
+for recipes so it cannot hide capture-contract or transformation metadata.
+
+`recipe.version` identifies the authored pack revision; `query_revision` is a
+separate author-managed source revision for one rule. Neither is a content hash.
+`document_revision.ordinal` and embedding ordinals are local to one invocation,
+and reported target-tree node IDs are scoped to that parsed document. They are
+not persistent IDs or cache keys. The CLI-selected grammar and lexer are the
+authoritative schema; the language label is descriptive, and every query is
+compiled and schema-checked against the selected grammar. The example does not
+create pilot-state IDs or claim semantic equivalence.
+
+## Stage 9 — Preview an independently guarded transformation
+
+The [rename recipe](../../crates/pyglot-lab/tests/recipe-fixtures/rename-key.recipe.json)
+replaces the exact source spelling `"name"` only when its typed capture passes a
+closed `capture_text_equals` guard. The CLI validates that edit against the
+source slice, reparses the one-edit preview, checks the complete batch for
+conflicts, then reparses the combined preview:
+
+```sh
+cargo run --locked -p pyglot-lab -- search \
+  --grammar crates/pyglot-lab/grammars/json.pyglot \
+  --lexer crates/pyglot-lab/grammars/json.lex \
+  --recipe crates/pyglot-lab/tests/recipe-fixtures/rename-key.recipe.json \
+  --input crates/pyglot-lab/fixtures/editor-example.json \
+  --format json
+```
+
+The report includes one `preview_validated` edit and a complete preview. It does
+not write the input file; there is no implicit apply operation. The guard compares
+raw source spelling, not decoded JSON values. Evidence stays
+`syntactic_pattern_only`: successful parsing of a candidate is not a proof of
+semantic equivalence. If individually valid recipes propose overlapping edits,
+the entire per-document batch is rejected. Run the
+[overlap fixture](../../crates/pyglot-lab/tests/recipe-fixtures/overlap.recipe.json)
+to see this conflict explicitly:
+
+```sh
+cargo run --locked -p pyglot-lab -- search \
+  --grammar crates/pyglot-lab/grammars/json.pyglot \
+  --lexer crates/pyglot-lab/grammars/json.lex \
+  --recipe crates/pyglot-lab/tests/recipe-fixtures/overlap.recipe.json \
+  --input crates/pyglot-lab/fixtures/editor-example.json \
+  --format json
+```
+
+The command still reports its search matches, but the batch has `status: rejected`
+and no preview. Query work/result-limit exhaustion is a protocol-2 error, never
+a successful empty set. Limits apply independently to each rule for each
+document. Invalid recipe formats, unsupported guards, and schema/query errors
+also fail explicitly rather than being downgraded to non-matches.
+
+## Stage 10 — Experiment with bounded typed concrete patterns
+
+`bounded_json_pattern_v1` is an intentionally small, separate pattern grammar;
+it compiles its accepted forms to the same schema-checked structural query
+engine. This source kind requires the recipe label `json`, but the caller still
+selects the grammar/lexer explicitly; the label is not a schema fingerprint. The
+[member pattern fixture](../../crates/pyglot-lab/tests/recipe-fixtures/pattern-member.recipe.json)
+uses this concrete fragment:
+
+```text
+{ "${key:terminal:STRING}": ${value:component:Value} }
+```
+
+The key hole binds exactly one `STRING` terminal; the value hole binds one
+`Value` component. It does not replace holes with arbitrary identifiers. The
+integration test compares its capture groups with the equivalent direct
+structural query. Dollar-marker text in the target document is data; only the
+pattern parser reads the recipe's marker syntax. A literal key that resembles a
+marker is escaped by doubling its initial dollar, as demonstrated by the
+[literal-marker fixture](../../crates/pyglot-lab/tests/recipe-fixtures/pattern-literal-marker.recipe.json).
+
+Run the typed member pattern directly:
+
+```sh
+cargo run --locked -p pyglot-lab -- search \
+  --grammar crates/pyglot-lab/grammars/json.pyglot \
+  --lexer crates/pyglot-lab/grammars/json.lex \
+  --recipe crates/pyglot-lab/tests/recipe-fixtures/pattern-member.recipe.json \
+  --input crates/pyglot-lab/tests/recipe-fixtures/duplicates.json \
+  --format json
+```
+
+This produces one correlated `key`/`value` capture group per matching member.
+
+A list hole uses the grammar's entire `Members` component and an inclusive,
+finite element count, for example
+`{ ${members:component:Members[2..3]} }`. Its bound is the number of direct
+`Member` children. It consumes the whole grammar-owned list, so there is no
+partial-list greediness choice; empty objects do not match this `min >= 1`
+experiment. The maximum is eight. Nested/array pattern shapes, other list roles,
+zero-length lists, multiple list holes, literal value constraints (strings,
+numbers, booleans, or null), and implicit repeated-hole equality are unsupported and
+rejected. Run the checked-in bounded list example:
+
+```sh
+cargo run --locked -p pyglot-lab -- search \
+  --grammar crates/pyglot-lab/grammars/json.pyglot \
+  --lexer crates/pyglot-lab/grammars/json.lex \
+  --recipe crates/pyglot-lab/tests/recipe-fixtures/pattern-members.recipe.json \
+  --input crates/pyglot-lab/tests/recipe-fixtures/duplicates.json \
+  --format json
+```
+
+The result captures one `Members` subtree because the list hole consumes that
+whole field. Cardinality filtering occurs after bounded query execution, so a
+query budget error remains distinct from a cardinality non-match.
+
+## Stage 11 — Integrate the Rust API
 
 A consumer can separate language-plan construction, structural-plan
 preparation, query syntax compilation, schema preparation, document parsing,

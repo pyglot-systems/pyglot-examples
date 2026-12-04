@@ -1,0 +1,23 @@
+{
+  "format": "pyglot-search-recipe",
+  "format_version": 1,
+  "id": "json.no-null",
+  "version": 1,
+  "language": "json",
+  "rules": [
+    {
+      "id": "null-values",
+      "query_revision": 1,
+      "message": "Find JSON null values.",
+      "severity": "info",
+      "evidence": "syntactic_pattern_only",
+      "source": {
+        "kind": "structural_query_v1",
+        "query": "(component:Value (terminal:NULL) @null)"
+      },
+      "captures": [
+        { "name": "null", "min": 1, "max": 1 }
+      ]
+    }
+  ]
+}
