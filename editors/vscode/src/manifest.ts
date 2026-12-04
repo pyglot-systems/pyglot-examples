@@ -31,18 +31,20 @@ export function selectorsFromManifest(value: unknown, manifestPath: string): Man
       patterns.push(`**/*.${safeExtension}`);
     }
   };
+  const hasCsharpConfig = root.csharp !== undefined && root.csharp !== null;
   (root.languages as unknown[]).forEach((language: unknown, index: number) => {
     const where = `languages[${index}]`;
     if (!isRecord(language)) fail(where, "must be an object");
     const item = language as Record<string, unknown>;
     if (typeof item.id !== "string" || item.id.trim() === "") fail(`${where}.id`, "must be a non-empty string");
     const id = item.id as string;
+    if (id === "csharp" && hasCsharpConfig) fail(`${where}.id`, 'language id "csharp" is reserved when csharp configuration is present');
     if (seenIds.has(id)) fail(`${where}.id`, `duplicates language id '${id}'`);
     seenIds.add(id);
     languageIds.push(id);
     addExtensions(item.extensions, `${where}.extensions`);
   });
-  if (root.csharp !== undefined) {
+  if (hasCsharpConfig) {
     if (!isRecord(root.csharp)) fail("csharp", "must be an object when present");
     addExtensions((root.csharp as Record<string, unknown>).extensions, "csharp.extensions");
   }
