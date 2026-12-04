@@ -1211,7 +1211,28 @@ pub(super) fn text_report(report: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_edits, CandidateEdit, RecipePack};
+    use super::{apply_edits, evaluate_guard, CandidateEdit, GuardOutcome, GuardSpec, RecipePack};
+
+    #[test]
+    fn missing_guard_binding_is_unavailable_not_rejected() {
+        let grammar_source = std::fs::read_to_string("grammars/json.pyglot").unwrap();
+        let lexer_source = std::fs::read_to_string("grammars/json.lex").unwrap();
+        let parser = super::ParserPlan::build(&grammar_source).unwrap();
+        let structural = super::StructuralPlan::new(&parser);
+        let scanner = super::super::scanner_plan(&lexer_source).unwrap();
+        let document =
+            super::StructuralDocument::parse(&structural, &scanner, "{}".to_owned()).unwrap();
+        let guard = GuardSpec::CaptureTextEquals {
+            capture: "key".to_owned(),
+            expected: "\"x\"".to_owned(),
+        };
+
+        let outcome = evaluate_guard(&guard, "key", &[], &document);
+        assert!(matches!(
+            outcome,
+            GuardOutcome::Unavailable(reason) if reason.contains("not uniquely bound")
+        ));
+    }
 
     #[test]
     fn versioned_pack_rejects_unknown_fields_and_invalid_capture_bounds() {

@@ -1,0 +1,21 @@
+{
+  "format": "pyglot-search-recipe",
+  "format_version": 1,
+  "id": "json.schema-mismatch",
+  "version": 1,
+  "language": "json",
+  "rules": [
+    {
+      "id": "unknown-component-kind",
+      "query_revision": 1,
+      "message": "An unknown component kind must be a schema error, not a non-match.",
+      "severity": "info",
+      "evidence": "syntactic_pattern_only",
+      "source": {
+        "kind": "structural_query_v1",
+        "query": "(component:DefinitelyNotAJsonKind)"
+      },
+      "captures": []
+    }
+  ]
+}

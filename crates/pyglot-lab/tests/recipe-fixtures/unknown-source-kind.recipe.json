@@ -1,0 +1,21 @@
+{
+  "format": "pyglot-search-recipe",
+  "format_version": 1,
+  "id": "json.unknown-source-kind",
+  "version": 1,
+  "language": "json",
+  "rules": [
+    {
+      "id": "unknown-source",
+      "query_revision": 1,
+      "message": "An unrecognized source discriminator must fail closed.",
+      "severity": "info",
+      "evidence": "syntactic_pattern_only",
+      "source": {
+        "kind": "future_query_v9",
+        "query": "(component:Member)"
+      },
+      "captures": []
+    }
+  ]
+}
