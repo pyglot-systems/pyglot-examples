@@ -14,8 +14,9 @@
 //! membership tests only and are never iterated, so golden fixtures cannot
 //! reorder themselves between runs or platforms.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
+use std::sync::Arc;
 
 use pyglot::lex::GlobalScannerPlan;
 use pyglot::lexer_source;
@@ -28,6 +29,68 @@ use pyglot::structural::{
 
 const GRAMMAR: &str = include_str!("../grammars/state-machine.pyglot");
 const LEXER: &str = include_str!("../grammars/state-machine.lex");
+const MAX_SOURCE_BYTES: usize = 64 * 1024;
+const MAX_EDIT_IDENTIFIER_BYTES: usize = 64;
+
+/// Revision assigned by the owner of one exact source snapshot.
+///
+/// Revisions are document-local and are never allocated globally. Declaration
+/// identities derived from them are meaningful only with the machine snapshot
+/// that produced them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SourceRevision(u64);
+
+impl SourceRevision {
+    /// Wrap a caller-owned document revision number.
+    pub const fn new(value: u64) -> Self {
+        Self(value)
+    }
+
+    /// Numeric value supplied by the snapshot owner.
+    pub const fn value(self) -> u64 {
+        self.0
+    }
+}
+
+/// A state declaration identity bound to one exact source snapshot.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct StateId {
+    revision: SourceRevision,
+    source_snapshot: Arc<str>,
+    index: usize,
+}
+
+impl StateId {
+    /// Revision whose declaration order defines this identity.
+    pub const fn revision(&self) -> SourceRevision {
+        self.revision
+    }
+
+    /// Source-order state declaration index within that revision.
+    pub const fn index(&self) -> usize {
+        self.index
+    }
+}
+
+/// A transition declaration identity bound to one exact source snapshot.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TransitionId {
+    revision: SourceRevision,
+    source_snapshot: Arc<str>,
+    index: usize,
+}
+
+impl TransitionId {
+    /// Revision whose declaration order defines this identity.
+    pub const fn revision(&self) -> SourceRevision {
+        self.revision
+    }
+
+    /// Source-order transition declaration index within that revision.
+    pub const fn index(&self) -> usize {
+        self.index
+    }
+}
 
 /// Syntax/structure diagnostics produced before semantic state validation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -92,6 +155,8 @@ fn span_suffix(span: &Option<TargetSpan>) -> String {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MachineSpec {
     name: String,
+    source_revision: SourceRevision,
+    source_snapshot: String,
     states: Vec<StateDeclaration>,
     initials: Vec<InitialDeclaration>,
     transitions: Vec<TransitionDeclaration>,
@@ -101,6 +166,11 @@ impl MachineSpec {
     /// Name written after the `machine` keyword.
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Caller-owned revision for this exact source snapshot.
+    pub fn source_revision(&self) -> SourceRevision {
+        self.source_revision
     }
 
     /// State declarations in source order, including duplicates.
@@ -124,6 +194,7 @@ impl MachineSpec {
 pub struct StateDeclaration {
     name: String,
     span: Option<TargetSpan>,
+    name_span: Option<TargetSpan>,
 }
 
 impl StateDeclaration {
@@ -136,6 +207,11 @@ impl StateDeclaration {
     pub fn span(&self) -> Option<TargetSpan> {
         self.span
     }
+
+    /// Exact identifier token span, when supplied by the structural view.
+    pub fn name_span(&self) -> Option<TargetSpan> {
+        self.name_span
+    }
 }
 
 /// One syntactic initial-state declaration and its source span.
@@ -143,6 +219,7 @@ impl StateDeclaration {
 pub struct InitialDeclaration {
     name: String,
     span: Option<TargetSpan>,
+    name_span: Option<TargetSpan>,
 }
 
 impl InitialDeclaration {
@@ -155,6 +232,11 @@ impl InitialDeclaration {
     pub fn span(&self) -> Option<TargetSpan> {
         self.span
     }
+
+    /// Exact identifier token span, when supplied by the structural view.
+    pub fn name_span(&self) -> Option<TargetSpan> {
+        self.name_span
+    }
 }
 
 /// One syntactic transition declaration and its source span.
@@ -164,6 +246,9 @@ pub struct TransitionDeclaration {
     target: String,
     event: String,
     span: Option<TargetSpan>,
+    source_span: Option<TargetSpan>,
+    target_span: Option<TargetSpan>,
+    event_span: Option<TargetSpan>,
 }
 
 impl TransitionDeclaration {
@@ -186,6 +271,21 @@ impl TransitionDeclaration {
     pub fn span(&self) -> Option<TargetSpan> {
         self.span
     }
+
+    /// Exact source-state identifier token span.
+    pub fn source_span(&self) -> Option<TargetSpan> {
+        self.source_span
+    }
+
+    /// Exact target-state identifier token span.
+    pub fn target_span(&self) -> Option<TargetSpan> {
+        self.target_span
+    }
+
+    /// Exact event identifier token span.
+    pub fn event_span(&self) -> Option<TargetSpan> {
+        self.event_span
+    }
 }
 
 /// Parse and structurally extract one state-machine source file.
@@ -194,6 +294,17 @@ impl TransitionDeclaration {
 /// structural roles then name each declaration's identifier positions. This
 /// phase intentionally does not decide whether a referenced state exists.
 pub fn parse_source(source: &str) -> Result<MachineSpec, SourceDiagnostic> {
+    parse_source_with_revision(source, SourceRevision::default())
+}
+
+/// Parse one exact source snapshot and bind its local declaration identities to `revision`.
+///
+/// The caller must increment its document-local revision whenever the source changes;
+/// IDs from another revision are not valid for source navigation or edits.
+pub fn parse_source_with_revision(
+    source: &str,
+    revision: SourceRevision,
+) -> Result<MachineSpec, SourceDiagnostic> {
     let parser = ParserPlan::build(GRAMMAR)
         .map_err(|error| SourceDiagnostic::Setup(format!("grammar: {error:?}")))?;
     let lexer_spec = lexer_source::parse(LEXER)
@@ -228,6 +339,8 @@ pub fn parse_source(source: &str) -> Result<MachineSpec, SourceDiagnostic> {
 
     let mut machine = MachineSpec {
         name: required_field_text(&root, "name")?,
+        source_revision: revision,
+        source_snapshot: source.to_owned(),
         states: Vec::new(),
         initials: Vec::new(),
         transitions: Vec::new(),
@@ -240,9 +353,11 @@ pub fn parse_source(source: &str) -> Result<MachineSpec, SourceDiagnostic> {
         .map_err(|error| SourceDiagnostic::Setup(format!("state query execution: {error}")))?
     {
         let declaration = captured_view(&document, &matched, "state")?;
+        let (name, name_span) = required_field(&declaration, "name")?;
         machine.states.push(StateDeclaration {
-            name: required_field_text(&declaration, "name")?,
+            name,
             span: declaration.span(),
+            name_span,
         });
     }
 
@@ -253,9 +368,11 @@ pub fn parse_source(source: &str) -> Result<MachineSpec, SourceDiagnostic> {
         .map_err(|error| SourceDiagnostic::Setup(format!("initial query execution: {error}")))?
     {
         let declaration = captured_view(&document, &matched, "initial")?;
+        let (name, name_span) = required_field(&declaration, "name")?;
         machine.initials.push(InitialDeclaration {
-            name: required_field_text(&declaration, "name")?,
+            name,
             span: declaration.span(),
+            name_span,
         });
     }
 
@@ -266,11 +383,17 @@ pub fn parse_source(source: &str) -> Result<MachineSpec, SourceDiagnostic> {
         .map_err(|error| SourceDiagnostic::Setup(format!("transition query execution: {error}")))?
     {
         let declaration = captured_view(&document, &matched, "transition")?;
+        let (source, source_span) = required_field(&declaration, "source")?;
+        let (target, target_span) = required_field(&declaration, "target")?;
+        let (event, event_span) = required_field(&declaration, "event")?;
         machine.transitions.push(TransitionDeclaration {
-            source: required_field_text(&declaration, "source")?,
-            target: required_field_text(&declaration, "target")?,
-            event: required_field_text(&declaration, "event")?,
+            source,
+            target,
+            event,
             span: declaration.span(),
+            source_span,
+            target_span,
+            event_span,
         });
     }
 
@@ -299,18 +422,25 @@ fn required_field_text(
     node: &StructuralNodeView<'_>,
     field: &str,
 ) -> Result<String, SourceDiagnostic> {
+    required_field(node, field).map(|(text, _)| text)
+}
+
+fn required_field(
+    node: &StructuralNodeView<'_>,
+    field: &str,
+) -> Result<(String, Option<TargetSpan>), SourceDiagnostic> {
     match node.field(field) {
-        FieldOutcome::Present(value) => value.text().map(str::to_owned).ok_or_else(|| {
-            SourceDiagnostic::Structure(format!(
-                "role {field:?} on {:?} has no checked source text",
-                node.kind()
-            ))
-        }),
-        // The advanced core reports a role bound inside repetition as Many rather
-        // than as a single view. This reader needs one text value per required role
-        // and the DSL defines no selection among repeated children, so the rejected
-        // alternative of taking the first child would fabricate a value the source
-        // never singled out; a repeating field is reported instead.
+        FieldOutcome::Present(value) => {
+            let text = value.text().map(str::to_owned).ok_or_else(|| {
+                SourceDiagnostic::Structure(format!(
+                    "role {field:?} on {:?} has no checked source text",
+                    node.kind()
+                ))
+            })?;
+            Ok((text, value.span()))
+        }
+        // Taking the first repeated child would invent a source identity the
+        // grammar never singled out; preserve the checked single-field contract.
         FieldOutcome::Many(_) => Err(SourceDiagnostic::Structure(format!(
             "required role {field:?} on {:?} repeats and has no single value",
             node.kind()
@@ -442,9 +572,11 @@ impl fmt::Display for ValidationIssue {
 /// event)` pair may have exactly one target, making execution deterministic.
 pub fn validate(spec: &MachineSpec) -> Result<StateMachine, Vec<ValidationIssue>> {
     let mut issues = Vec::new();
-    let mut state_names = HashSet::with_capacity(spec.states.len());
-    for state in &spec.states {
-        if !state_names.insert(state.name.as_str()) {
+    // The map supplies exact source-order indices after validation; diagnostics
+    // still follow the source vectors, never hash iteration order.
+    let mut state_indices = HashMap::<&str, usize>::with_capacity(spec.states.len());
+    for (index, state) in spec.states.iter().enumerate() {
+        if state_indices.insert(state.name.as_str(), index).is_some() {
             issues.push(ValidationIssue::DuplicateState {
                 name: state.name.clone(),
                 span: state.span,
@@ -458,14 +590,12 @@ pub fn validate(spec: &MachineSpec) -> Result<StateMachine, Vec<ValidationIssue>
         many => issues.push(ValidationIssue::MultipleInitialStates {
             count: many.len(),
             // The second declaration is the first point where the source
-            // establishes multiplicity, so its span is the earliest valid blame
-            // site. Validation rejects this specification before constructing an
-            // executable StateMachine; it does not execute any initial state.
+            // establishes multiplicity, so it remains the earliest blame site.
             span: many.get(1).and_then(|initial| initial.span),
         }),
     }
     for initial in &spec.initials {
-        if !state_names.contains(initial.name.as_str()) {
+        if !state_indices.contains_key(initial.name.as_str()) {
             issues.push(ValidationIssue::UnknownInitialState {
                 name: initial.name.clone(),
                 span: initial.span,
@@ -473,18 +603,16 @@ pub fn validate(spec: &MachineSpec) -> Result<StateMachine, Vec<ValidationIssue>
         }
     }
 
-    // This index is for membership checks only. Diagnostics and output are
-    // emitted by source-ordered vectors, never by hash-map iteration.
     let mut transition_targets = HashMap::<(String, String), String>::new();
     for transition in &spec.transitions {
-        if !state_names.contains(transition.source.as_str()) {
+        if !state_indices.contains_key(transition.source.as_str()) {
             issues.push(ValidationIssue::UnknownTransitionSource {
                 name: transition.source.clone(),
                 event: transition.event.clone(),
                 span: transition.span,
             });
         }
-        if !state_names.contains(transition.target.as_str()) {
+        if !state_indices.contains_key(transition.target.as_str()) {
             issues.push(ValidationIssue::UnknownTransitionTarget {
                 name: transition.target.clone(),
                 event: transition.event.clone(),
@@ -493,10 +621,8 @@ pub fn validate(spec: &MachineSpec) -> Result<StateMachine, Vec<ValidationIssue>
         }
 
         let key = (transition.source.clone(), transition.event.clone());
-        // A repeated key is only benign when it repeats the whole mapping. Two
-        // targets for one `(source, event)` is nondeterminism, which needs a
-        // different repair than deleting a redundant line, so the two cases are
-        // reported as distinct issues instead of one "duplicate transition".
+        // Equal keys with unequal targets are nondeterministic; keeping this
+        // distinction prevents a conflicting edge from becoming executable.
         if let Some(existing_target) = transition_targets.get(&key) {
             if existing_target == &transition.target {
                 issues.push(ValidationIssue::DuplicateTransition {
@@ -523,35 +649,122 @@ pub fn validate(spec: &MachineSpec) -> Result<StateMachine, Vec<ValidationIssue>
         return Err(issues);
     }
 
-    let initial = spec
+    let initial_declaration = spec
         .initials
         .first()
-        .expect("a validated machine has exactly one initial declaration")
-        .name
-        .clone();
+        .expect("a validated machine has exactly one initial declaration");
+    let initial_index = *state_indices
+        .get(initial_declaration.name.as_str())
+        .expect("validated initial state resolves");
+    let revision = spec.source_revision;
+    let source_snapshot: Arc<str> = Arc::from(spec.source_snapshot.as_str());
+    let state_sources = spec
+        .states
+        .iter()
+        .enumerate()
+        .map(|(index, state)| StateSource {
+            id: StateId {
+                revision,
+                source_snapshot: source_snapshot.clone(),
+                index,
+            },
+            name: state.name.clone(),
+            declaration_span: state.span,
+            name_span: state.name_span,
+        })
+        .collect();
     let transitions = spec
         .transitions
         .iter()
-        .map(|transition| Transition {
+        .enumerate()
+        .map(|(index, transition)| Transition {
+            id: TransitionId {
+                revision,
+                source_snapshot: source_snapshot.clone(),
+                index,
+            },
             source: transition.source.clone(),
             target: transition.target.clone(),
             event: transition.event.clone(),
+            source_state: StateId {
+                revision,
+                source_snapshot: source_snapshot.clone(),
+                index: *state_indices
+                    .get(transition.source.as_str())
+                    .expect("validated transition source resolves"),
+            },
+            target_state: StateId {
+                revision,
+                source_snapshot: source_snapshot.clone(),
+                index: *state_indices
+                    .get(transition.target.as_str())
+                    .expect("validated transition target resolves"),
+            },
+            declaration_span: transition.span,
+            source_span: transition.source_span,
+            target_span: transition.target_span,
+            event_span: transition.event_span,
         })
         .collect();
     Ok(StateMachine {
         name: spec.name.clone(),
+        source_revision: revision,
+        source_snapshot: source_snapshot.clone(),
         states: spec.states.iter().map(|state| state.name.clone()).collect(),
-        initial,
+        state_sources,
+        initial: initial_declaration.name.clone(),
+        initial_state: StateId {
+            revision,
+            source_snapshot,
+            index: initial_index,
+        },
+        initial_declaration_span: initial_declaration.span,
         transitions,
     })
 }
 
-/// A validated, deterministic state machine.
+/// One validated state declaration with its snapshot-local identity and source map.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StateSource {
+    id: StateId,
+    name: String,
+    declaration_span: Option<TargetSpan>,
+    name_span: Option<TargetSpan>,
+}
+
+impl StateSource {
+    /// Snapshot-local state identity.
+    pub fn id(&self) -> &StateId {
+        &self.id
+    }
+
+    /// Declared state identifier.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Exact declaration range in the source snapshot.
+    pub fn declaration_span(&self) -> Option<TargetSpan> {
+        self.declaration_span
+    }
+
+    /// Exact state-name token range in the source snapshot.
+    pub fn name_span(&self) -> Option<TargetSpan> {
+        self.name_span
+    }
+}
+
+/// A validated, deterministic machine tied to one immutable source snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StateMachine {
     name: String,
+    source_revision: SourceRevision,
+    source_snapshot: Arc<str>,
     states: Vec<String>,
+    state_sources: Vec<StateSource>,
     initial: String,
+    initial_state: StateId,
+    initial_declaration_span: Option<TargetSpan>,
     transitions: Vec<Transition>,
 }
 
@@ -561,14 +774,41 @@ impl StateMachine {
         &self.name
     }
 
+    /// Revision assigned by the source owner; IDs from any other revision are stale.
+    pub fn source_revision(&self) -> SourceRevision {
+        self.source_revision
+    }
+
     /// State names in source declaration order.
     pub fn states(&self) -> &[String] {
         &self.states
     }
 
-    /// The unique validated initial state.
+    /// State declaration identities and exact source ranges in declaration order.
+    pub fn state_sources(&self) -> &[StateSource] {
+        &self.state_sources
+    }
+
+    /// Resolve a state ID only within the snapshot that created it.
+    pub fn state_source(&self, id: &StateId) -> Option<&StateSource> {
+        (id.revision == self.source_revision && id.source_snapshot == self.source_snapshot)
+            .then(|| self.state_sources.get(id.index))
+            .flatten()
+    }
+
+    /// The unique validated initial state name.
     pub fn initial(&self) -> &str {
         &self.initial
+    }
+
+    /// Snapshot-local identity of the unique initial state.
+    pub fn initial_state_id(&self) -> &StateId {
+        &self.initial_state
+    }
+
+    /// Exact `initial` declaration range, when supplied by the structural view.
+    pub fn initial_declaration_span(&self) -> Option<TargetSpan> {
+        self.initial_declaration_span
     }
 
     /// Deterministic transitions in source declaration order.
@@ -576,59 +816,330 @@ impl StateMachine {
         &self.transitions
     }
 
-    /// Apply event tokens from the initial state, returning the full state path.
+    /// Resolve a transition ID only within the snapshot that created it.
+    pub fn transition(&self, id: &TransitionId) -> Option<&Transition> {
+        (id.revision == self.source_revision && id.source_snapshot == self.source_snapshot)
+            .then(|| self.transitions.get(id.index))
+            .flatten()
+    }
+
+    /// Execute events and retain the actual transition chosen for each successful step.
     ///
-    /// A token without an outgoing transition is rejected at its step rather
-    /// than ignored or guessed; the error lists the tokens supported there.
+    /// The trace is an observation of this simulator's deterministic execution, not
+    /// a path reconstructed from the rendered graph. Unsupported input leaves the
+    /// successful prefix and its failure available for an interactive view.
+    pub fn simulate_trace<I, T>(&self, events: I) -> SimulationTrace
+    where
+        I: IntoIterator<Item = T>,
+        T: AsRef<str>,
+    {
+        let mut current = self.initial_state.clone();
+        let mut state_path = vec![current.clone()];
+        let mut steps = Vec::new();
+        for (event_index, event) in events.into_iter().enumerate() {
+            let event = event.as_ref();
+            let Some(transition) = self
+                .transitions
+                .iter()
+                .find(|transition| transition.source_state == current && transition.event == event)
+            else {
+                // Suggestions come from the state where execution actually stopped;
+                // sorting makes diagnostics stable without changing trace order.
+                let supported = self
+                    .transitions
+                    .iter()
+                    .filter(|transition| transition.source_state == current)
+                    .map(|transition| transition.event.clone())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                let state = self
+                    .state_source(&current)
+                    .expect("simulator state belongs to this snapshot")
+                    .name
+                    .clone();
+                return SimulationTrace {
+                    source_revision: self.source_revision,
+                    state_path,
+                    steps,
+                    failure: Some(SimulationError::UnsupportedToken {
+                        token: event.to_owned(),
+                        state,
+                        step: event_index + 1,
+                        supported,
+                    }),
+                };
+            };
+            let fired = SimulationStep {
+                event_index,
+                event: event.to_owned(),
+                transition: transition.id.clone(),
+                source: transition.source_state.clone(),
+                target: transition.target_state.clone(),
+            };
+            current.clone_from(&transition.target_state);
+            steps.push(fired);
+            state_path.push(current.clone());
+        }
+        SimulationTrace {
+            source_revision: self.source_revision,
+            state_path,
+            steps,
+            failure: None,
+        }
+    }
+
+    /// Apply event tokens from the initial state, returning the full state path.
     pub fn simulate<I, T>(&self, events: I) -> Result<Vec<String>, SimulationError>
     where
         I: IntoIterator<Item = T>,
         T: AsRef<str>,
     {
-        let mut current = self.initial.clone();
-        let mut path = vec![current.clone()];
-        for (index, event) in events.into_iter().enumerate() {
-            let event = event.as_ref();
-            let Some(transition) = self
-                .transitions
-                .iter()
-                .find(|transition| transition.source == current && transition.event == event)
-            else {
-                // Suggestions are the vocabulary of the state the machine is
-                // actually stuck in, not of the whole machine: the failure is
-                // positional. Sorting keeps the list stable when declarations are
-                // reordered, which declaration-order reporting cannot do alone.
-                let supported = self
-                    .transitions
-                    .iter()
-                    .filter(|transition| transition.source == current)
-                    .map(|transition| transition.event.clone())
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect();
-                return Err(SimulationError::UnsupportedToken {
-                    token: event.to_owned(),
-                    state: current,
-                    step: index + 1,
-                    supported,
-                });
-            };
-            current.clone_from(&transition.target);
-            path.push(current.clone());
+        let trace = self.simulate_trace(events);
+        if let Some(error) = trace.failure {
+            return Err(error);
         }
-        Ok(path)
+        Ok(trace
+            .state_path
+            .iter()
+            .map(|id| {
+                self.state_source(id)
+                    .expect("trace state belongs to this snapshot")
+                    .name
+                    .clone()
+            })
+            .collect())
     }
+
+    /// Build a checked event-token edit for this exact source snapshot.
+    ///
+    /// The resulting edit carries its source revision, exact byte interval, and
+    /// expected original token bytes. Replacements are ASCII identifier-shaped and
+    /// bounded to 64 bytes; the actual lexer/parser and semantic validator still run
+    /// when the edit is applied, which is how reserved words and event conflicts are
+    /// rejected.
+    pub fn plan_transition_event_rename(
+        &self,
+        source: &str,
+        current_revision: SourceRevision,
+        id: &TransitionId,
+        replacement: &str,
+    ) -> Result<CheckedSourceEdit, SourceEditError> {
+        if current_revision != self.source_revision || id.revision != self.source_revision {
+            return Err(SourceEditError::StaleRevision);
+        }
+        if source != self.source_snapshot.as_ref() {
+            return Err(SourceEditError::SourceMismatch);
+        }
+        if source.len() > MAX_SOURCE_BYTES {
+            return Err(SourceEditError::SourceTooLarge(source.len()));
+        }
+        if replacement.len() > MAX_EDIT_IDENTIFIER_BYTES {
+            return Err(SourceEditError::ReplacementTooLarge(replacement.len()));
+        }
+        if !is_identifier(replacement) {
+            return Err(SourceEditError::InvalidIdentifier);
+        }
+        let transition = self.transition(id).ok_or(SourceEditError::StaleRevision)?;
+        let span = transition
+            .event_span
+            .ok_or(SourceEditError::SourceSpanUnavailable)?;
+        let expected_original = source
+            .get(span.start..span.end)
+            .ok_or(SourceEditError::InvalidSourceSpan)?;
+        if expected_original != transition.event {
+            return Err(SourceEditError::SourceMismatch);
+        }
+        Ok(CheckedSourceEdit {
+            source_revision: current_revision,
+            span,
+            expected_original: expected_original.to_owned(),
+            replacement: replacement.to_owned(),
+            transition_index: id.index,
+            expected_event: transition.event.clone(),
+        })
+    }
+
+    /// Apply a planned event rename off to the side and publish it only as a
+    /// reparsed, revalidated snapshot with the expected one-event semantic delta.
+    pub fn apply_transition_event_rename(
+        &self,
+        source: &str,
+        current_revision: SourceRevision,
+        next_revision: SourceRevision,
+        edit: &CheckedSourceEdit,
+    ) -> Result<EditedSourceSnapshot, SourceEditError> {
+        if current_revision != self.source_revision
+            || edit.source_revision != self.source_revision
+            || next_revision.value() <= current_revision.value()
+        {
+            return Err(SourceEditError::StaleRevision);
+        }
+        if source != self.source_snapshot.as_ref() {
+            return Err(SourceEditError::SourceMismatch);
+        }
+        if source.len() > MAX_SOURCE_BYTES {
+            return Err(SourceEditError::SourceTooLarge(source.len()));
+        }
+        let current = source
+            .get(edit.span.start..edit.span.end)
+            .ok_or(SourceEditError::InvalidSourceSpan)?;
+        if current != edit.expected_original {
+            return Err(SourceEditError::SourceMismatch);
+        }
+
+        // The byte splice preserves every unrelated byte, including line endings
+        // and indentation; no source regeneration or formatting pass is involved.
+        let mut candidate = String::with_capacity(
+            source.len() - edit.expected_original.len() + edit.replacement.len(),
+        );
+        candidate.push_str(&source[..edit.span.start]);
+        candidate.push_str(&edit.replacement);
+        candidate.push_str(&source[edit.span.end..]);
+
+        let parsed = parse_source_with_revision(&candidate, next_revision)
+            .map_err(|error| SourceEditError::CandidateRejected(error.to_string()))?;
+        // validate() reports the full issue set, not a single error: the
+        // rejection reason joins every issue so the consumer sees all reasons
+        // the candidate failed to revalidate.
+        let machine = validate(&parsed).map_err(|errors| {
+            SourceEditError::CandidateRejected(
+                errors
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            )
+        })?;
+        if !event_rename_is_expected(self, &machine, edit) {
+            return Err(SourceEditError::SemanticDeltaMismatch);
+        }
+        Ok(EditedSourceSnapshot {
+            source: candidate,
+            machine,
+        })
+    }
+}
+
+/// One exact, revision-checked source edit planned from a graph selection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckedSourceEdit {
+    source_revision: SourceRevision,
+    span: TargetSpan,
+    expected_original: String,
+    replacement: String,
+    transition_index: usize,
+    expected_event: String,
+}
+
+impl CheckedSourceEdit {
+    /// Revision from which the token interval was captured.
+    pub fn source_revision(&self) -> SourceRevision {
+        self.source_revision
+    }
+
+    /// Exact UTF-8 byte interval to replace.
+    pub fn span(&self) -> TargetSpan {
+        self.span
+    }
+
+    /// Exact bytes that must still occupy the interval before applying the edit.
+    pub fn expected_original(&self) -> &str {
+        &self.expected_original
+    }
+
+    /// Bounded identifier spelling to splice into the interval.
+    pub fn replacement(&self) -> &str {
+        &self.replacement
+    }
+}
+
+/// Candidate source and validated machine produced atomically by a checked edit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditedSourceSnapshot {
+    source: String,
+    machine: StateMachine,
+}
+
+impl EditedSourceSnapshot {
+    /// Edited UTF-8 source, with bytes outside the selected token preserved.
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    /// Reparsed and revalidated machine for the edited source revision.
+    pub fn machine(&self) -> &StateMachine {
+        &self.machine
+    }
+}
+
+fn event_rename_is_expected(
+    before: &StateMachine,
+    after: &StateMachine,
+    edit: &CheckedSourceEdit,
+) -> bool {
+    before.name == after.name
+        && before.states == after.states
+        && before.initial == after.initial
+        && before.transitions.len() == after.transitions.len()
+        && before
+            .transitions
+            .iter()
+            .zip(&after.transitions)
+            .enumerate()
+            .all(|(index, (old, new))| {
+                old.source == new.source
+                    && old.target == new.target
+                    && new.event
+                        == if index == edit.transition_index {
+                            edit.replacement.as_str()
+                        } else {
+                            old.event.as_str()
+                        }
+            })
+        && before
+            .transitions
+            .get(edit.transition_index)
+            .is_some_and(|transition| transition.event == edit.expected_event)
+}
+
+fn is_identifier(value: &str) -> bool {
+    let mut chars = value.bytes();
+    matches!(chars.next(), Some(b'A'..=b'Z' | b'a'..=b'z' | b'_'))
+        && chars.all(|byte| matches!(byte, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_'))
 }
 
 /// One validated source-state/event/target-state mapping.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Transition {
+    id: TransitionId,
     source: String,
     target: String,
     event: String,
+    source_state: StateId,
+    target_state: StateId,
+    declaration_span: Option<TargetSpan>,
+    source_span: Option<TargetSpan>,
+    target_span: Option<TargetSpan>,
+    event_span: Option<TargetSpan>,
 }
 
 impl Transition {
+    /// Snapshot-local transition declaration identity.
+    pub fn id(&self) -> &TransitionId {
+        &self.id
+    }
+
+    /// Source-state identity chosen by validation.
+    pub fn source_state_id(&self) -> &StateId {
+        &self.source_state
+    }
+
+    /// Target-state identity chosen by validation.
+    pub fn target_state_id(&self) -> &StateId {
+        &self.target_state
+    }
+
     /// Source state.
     pub fn source(&self) -> &str {
         &self.source
@@ -642,6 +1153,94 @@ impl Transition {
     /// Required input event token.
     pub fn event(&self) -> &str {
         &self.event
+    }
+
+    /// Exact full transition declaration range in the source snapshot.
+    pub fn declaration_span(&self) -> Option<TargetSpan> {
+        self.declaration_span
+    }
+
+    /// Exact source-state identifier token range.
+    pub fn source_span(&self) -> Option<TargetSpan> {
+        self.source_span
+    }
+
+    /// Exact target-state identifier token range.
+    pub fn target_span(&self) -> Option<TargetSpan> {
+        self.target_span
+    }
+
+    /// Exact event identifier token range.
+    pub fn event_span(&self) -> Option<TargetSpan> {
+        self.event_span
+    }
+}
+
+/// One successful, real simulator step with snapshot-bound graph identities.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SimulationStep {
+    event_index: usize,
+    event: String,
+    transition: TransitionId,
+    source: StateId,
+    target: StateId,
+}
+
+impl SimulationStep {
+    /// Zero-based index of the input token that caused this transition.
+    pub fn event_index(&self) -> usize {
+        self.event_index
+    }
+
+    /// Input token consumed by this actual step.
+    pub fn event(&self) -> &str {
+        &self.event
+    }
+
+    /// Exact source declaration identity that fired.
+    pub fn transition_id(&self) -> &TransitionId {
+        &self.transition
+    }
+
+    /// State before the transition fired.
+    pub fn source_state_id(&self) -> &StateId {
+        &self.source
+    }
+
+    /// State after the transition fired.
+    pub fn target_state_id(&self) -> &StateId {
+        &self.target
+    }
+}
+
+/// Successful execution prefix, state path, and optional unsupported-token failure.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SimulationTrace {
+    source_revision: SourceRevision,
+    state_path: Vec<StateId>,
+    steps: Vec<SimulationStep>,
+    failure: Option<SimulationError>,
+}
+
+impl SimulationTrace {
+    /// Source revision that owns every identity in this trace.
+    pub fn source_revision(&self) -> SourceRevision {
+        self.source_revision
+    }
+
+    /// State IDs visited, including the initial state and each successful target.
+    pub fn state_path(&self) -> &[StateId] {
+        &self.state_path
+    }
+
+    /// Real successful transitions in execution order.
+    pub fn steps(&self) -> &[SimulationStep] {
+        &self.steps
+    }
+
+    /// Failure after the successful prefix, if an event had no outgoing edge.
+    pub fn failure(&self) -> Option<&SimulationError> {
+        self.failure.as_ref()
     }
 }
 
@@ -674,6 +1273,53 @@ impl fmt::Display for SimulationError {
 }
 
 impl std::error::Error for SimulationError {}
+
+/// Why a snapshot-bound source edit was refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SourceEditError {
+    /// The caller revision or declaration ID does not belong to this machine snapshot.
+    StaleRevision,
+    /// The current source bytes or selected token no longer match the analyzed snapshot.
+    SourceMismatch,
+    /// The source exceeds the edit contract's byte limit; carries its length.
+    SourceTooLarge(usize),
+    /// The replacement exceeds the identifier byte limit; carries its length.
+    ReplacementTooLarge(usize),
+    /// The replacement is not a nonempty ASCII identifier-shaped token.
+    InvalidIdentifier,
+    /// The candidate failed the bundled lexer/parser or semantic validator.
+    CandidateRejected(String),
+    /// The candidate changed semantics beyond the selected event rename.
+    SemanticDeltaMismatch,
+    /// Structural extraction did not provide the selected event token span.
+    SourceSpanUnavailable,
+    /// The captured span is not a valid UTF-8 byte range in the exact source.
+    InvalidSourceSpan,
+}
+
+impl fmt::Display for SourceEditError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::StaleRevision => write!(formatter, "source edit belongs to a stale revision"),
+            Self::SourceMismatch => write!(formatter, "source bytes do not match the analyzed snapshot"),
+            Self::SourceTooLarge(actual) => write!(
+                formatter,
+                "source is {actual} bytes; edits are limited to {MAX_SOURCE_BYTES} bytes"
+            ),
+            Self::ReplacementTooLarge(actual) => write!(
+                formatter,
+                "replacement is {actual} bytes; identifiers are limited to {MAX_EDIT_IDENTIFIER_BYTES} bytes"
+            ),
+            Self::InvalidIdentifier => write!(formatter, "replacement is not an ASCII identifier"),
+            Self::CandidateRejected(message) => write!(formatter, "edited source was rejected: {message}"),
+            Self::SemanticDeltaMismatch => write!(formatter, "edited source changed semantics beyond the event rename"),
+            Self::SourceSpanUnavailable => write!(formatter, "event identifier source span is unavailable"),
+            Self::InvalidSourceSpan => write!(formatter, "event identifier source span is invalid"),
+        }
+    }
+}
+
+impl std::error::Error for SourceEditError {}
 
 /// Render a stable Graphviz DOT description in source declaration order.
 pub fn render_dot(machine: &StateMachine) -> String {
@@ -937,5 +1583,165 @@ mod tests {
         let mermaid = render_mermaid(&machine);
         assert!(mermaid.contains("    state \"__pyglot_start\" as __pyglot_start\n"));
         assert!(mermaid.contains("    [*] --> __pyglot_start\n"));
+    }
+
+    #[test]
+    fn simulation_trace_references_fired_declarations_in_its_snapshot() {
+        let revision = SourceRevision::new(23);
+        let parsed = parse_source_with_revision(
+            "machine turnstile { state locked; state unlocked; initial locked; transition locked -> unlocked on coin; transition unlocked -> locked on push; }",
+            revision,
+        )
+        .expect("machine parses");
+        let machine = validate(&parsed).expect("machine validates");
+        let trace = machine.simulate_trace(["coin", "unsupported"]);
+
+        assert_eq!(trace.source_revision(), revision);
+        assert_eq!(trace.steps().len(), 1);
+        assert_eq!(trace.steps()[0].event_index(), 0);
+        assert_eq!(trace.steps()[0].event(), "coin");
+        assert_eq!(
+            trace.steps()[0].transition_id(),
+            machine.transitions()[0].id()
+        );
+        assert_eq!(
+            trace.steps()[0].source_state_id(),
+            machine.initial_state_id()
+        );
+        assert_eq!(
+            trace.state_path(),
+            &[
+                machine.initial_state_id().clone(),
+                machine.transitions()[0].target_state_id().clone()
+            ]
+        );
+        assert!(matches!(
+            trace.failure(),
+            Some(SimulationError::UnsupportedToken { step: 2, state, .. }) if state == "unlocked"
+        ));
+
+        let other_revision = SourceRevision::new(24);
+        let other = validate(
+            &parse_source_with_revision(
+                "machine turnstile { state locked; state unlocked; initial locked; transition locked -> unlocked on coin; transition unlocked -> locked on push; }",
+                other_revision,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(other.state_source(machine.initial_state_id()).is_none());
+        assert!(other.transition(machine.transitions()[0].id()).is_none());
+        assert_ne!(machine.initial_state_id(), other.initial_state_id());
+
+        let same_revision_different_source = validate(
+            &parse_source_with_revision(
+                "machine turnstile { state locked; state unlocked; initial locked; transition locked -> unlocked on coin; transition unlocked -> locked on push; } // different snapshot",
+                revision,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(same_revision_different_source
+            .state_source(machine.initial_state_id())
+            .is_none());
+        assert!(same_revision_different_source
+            .transition(machine.transitions()[0].id())
+            .is_none());
+    }
+
+    #[test]
+    fn event_edit_reparses_preserves_unicode_crlf_bytes_and_semantics() {
+        let source = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/fixtures/valid/turnstile-edit-crlf.sm"
+        ))
+        .expect("CRLF fixture source");
+        assert!(source.contains("Präzise Quelle 🌿"));
+        assert!(source.contains("\r\n"));
+        assert!(!source.replace("\r\n", "").contains('\n'));
+
+        let revision = SourceRevision::new(41);
+        let parsed = parse_source_with_revision(&source, revision).expect("fixture parses");
+        let state_span = parsed.states()[0].span().expect("state declaration span");
+        let initial_span = parsed.initials()[0]
+            .span()
+            .expect("initial declaration span");
+        let transition_span = parsed.transitions()[0]
+            .span()
+            .expect("transition declaration span");
+        assert_eq!(&source[state_span.start..state_span.end], "state locked;");
+        assert_eq!(
+            &source[initial_span.start..initial_span.end],
+            "initial locked;"
+        );
+        assert_eq!(
+            &source[transition_span.start..transition_span.end],
+            "transition locked -> unlocked on coin;"
+        );
+        let event_span = parsed.transitions()[0]
+            .event_span()
+            .expect("event token span");
+        assert_eq!(&source[event_span.start..event_span.end], "coin");
+        let original = validate(&parsed).expect("fixture validates");
+        let transition_id = original.transitions()[0].id();
+        let event_span = original.transitions()[0]
+            .event_span()
+            .expect("event has an exact identifier span");
+        let edit = original
+            .plan_transition_event_rename(&source, revision, transition_id, "accept")
+            .expect("current graph selection plans its exact event token");
+        assert_eq!(edit.source_revision(), revision);
+        assert_eq!(edit.span(), event_span);
+        assert_eq!(edit.expected_original(), "coin");
+        assert_eq!(edit.replacement(), "accept");
+
+        let edited_snapshot = original
+            .apply_transition_event_rename(&source, revision, SourceRevision::new(42), &edit)
+            .expect("candidate reparses and has only the expected event delta");
+        let edited = edited_snapshot.source();
+        assert_eq!(&edited[..event_span.start], &source[..event_span.start]);
+        assert_eq!(
+            &edited[event_span.start + "accept".len()..],
+            &source[event_span.end..]
+        );
+        let changed = edited_snapshot.machine();
+        assert_eq!(changed.transitions()[0].event(), "accept");
+        assert_eq!(
+            original.simulate(["coin", "push"]).unwrap(),
+            changed.simulate(["accept", "push"]).unwrap()
+        );
+        assert!(edited.contains("Präzise Quelle 🌿"));
+        assert!(edited.contains("\r\n"));
+
+        assert_eq!(
+            original.apply_transition_event_rename(
+                &source,
+                SourceRevision::new(42),
+                SourceRevision::new(43),
+                &edit,
+            ),
+            Err(SourceEditError::StaleRevision)
+        );
+        let reserved = original
+            .plan_transition_event_rename(&source, revision, transition_id, "state")
+            .expect("reserved words are lexed and rejected by the parser, not text heuristics");
+        assert!(matches!(
+            original.apply_transition_event_rename(
+                &source,
+                revision,
+                SourceRevision::new(42),
+                &reserved
+            ),
+            Err(SourceEditError::CandidateRejected(_))
+        ));
+        assert_eq!(
+            original.plan_transition_event_rename(
+                &source.replace("coin", "other"),
+                revision,
+                transition_id,
+                "accept"
+            ),
+            Err(SourceEditError::SourceMismatch)
+        );
     }
 }
