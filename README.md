@@ -205,4 +205,8 @@ For detailed legal-versus-conflicting convergence evidence, this repository link
 
 ## License and development
 
-The examples are available under either the [MIT License](LICENSE-MIT) or [Apache License, Version 2.0](LICENSE-APACHE). Each package declares `MIT OR Apache-2.0`. Pyglot was founded by Christoph Schmidpeter and is maintained by Christoph and contributors; see the license files and contribution guidance for project terms.
+The examples are available under either the [MIT License](LICENSE-MIT) or [Apache License, Version 2.0](LICENSE-APACHE). Each package declares `MIT OR Apache-2.0`. Pyglot was founded by Christoph Schmidpeter; see the license files and contribution guidance for project terms.
+
+Copyright (c) 2026 Christoph Schmidpeter
+
+Each Cargo package carries copies of the dual-license texts and project `NOTICE`, identical to the repository-level files. Dependency sources are not bundled; third-party dependencies and materials retain their own license and attribution notices.
