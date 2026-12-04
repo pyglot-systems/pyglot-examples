@@ -95,7 +95,7 @@ enum Diagnostic {
 
 #[derive(Default)]
 struct Analysis {
-    inspection: Option<ParserInspection>,
+    inspection: Option<Arc<ParserInspection>>,
     tokens: Vec<Token>,
     events: Vec<Event>,
     events_truncated: bool,
@@ -111,23 +111,34 @@ struct AnalysisResult {
     worker_error: Option<String>,
 }
 
-type AnalysisTask =
-    Box<dyn FnOnce(&AnalysisSession, u64) -> Option<AnalysisResult> + Send + 'static>;
+type AnalysisTask = Box<
+    dyn FnOnce(&AnalysisSession, &mut AnalysisPlanCache, u64) -> Option<AnalysisResult>
+        + Send
+        + 'static,
+>;
 
 struct AnalysisRequest {
     revision: u64,
     task: AnalysisTask,
 }
 
-// A session retains only its newest pending snapshot and one deliverable result.
-// `queued` tracks membership in the shared scheduler, not active execution; the
-// worker clears it before running a task so one newer request can queue behind it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AnalysisAdmission {
+    Queued,
+    Deferred,
+}
+
+// Each mailbox owns one latest request. Its weak handle is in exactly one
+// scheduler registry (`queued` or `deferred`) until execution or disposal.
+// The active request is separate: the worker clears both membership flags before
+// calling it, allowing one newer snapshot to wait behind its in-flight revision.
 #[derive(Default)]
 struct AnalysisSessionState {
     latest_revision: u64,
     pending: Option<AnalysisRequest>,
     result: Option<(u64, AnalysisResult)>,
     queued: bool,
+    deferred: bool,
     disposed: bool,
 }
 
@@ -144,10 +155,13 @@ impl AnalysisSession {
 }
 
 const MAX_PENDING_ANALYSIS_SESSIONS: usize = 4;
+const MAX_DEFERRED_ANALYSIS_SESSIONS: usize = 4;
+const SOURCE_ANALYSIS_STALENESS_CHECK_INTERVAL: usize = 64;
 
 #[derive(Default)]
 struct AnalysisExecutorQueue {
     sessions: VecDeque<Weak<AnalysisSession>>,
+    deferred_sessions: VecDeque<Weak<AnalysisSession>>,
     stopping: bool,
     active_jobs: usize,
     maximum_active_jobs: usize,
@@ -161,15 +175,44 @@ struct AnalysisExecutorShared {
     thread_exited: Condvar,
 }
 
-/// One process-wide thread serves bounded per-Workbench mailboxes. The queue holds
-/// at most one weak session entry per pending Workbench; disposal removes that entry
-/// and clears both request and result state without waiting for an active analysis.
+/// One process-wide thread serves bounded per-Workbench mailboxes. The main FIFO
+/// admits four pending sessions and the overflow FIFO retains four more; one request
+/// may be active, so at most 1 + 4 + 4 snapshots are retained for scheduling. A
+/// session appears in exactly one pending registry, and its mailbox stores only its
+/// newest task. Disposal removes either weak entry and clears request/result state
+/// without waiting for active analysis.
 struct AnalysisExecutor {
     shared: Arc<AnalysisExecutorShared>,
     _thread: JoinHandle<()>,
 }
 
 static GLOBAL_ANALYSIS_EXECUTOR: OnceLock<Result<Arc<AnalysisExecutor>, String>> = OnceLock::new();
+
+/// Move the oldest admitted overflow snapshots into newly available primary slots.
+/// The order is intentional: a session deferred earlier must not lose its turn to
+/// a new submission that happens to race with queue drainage or disposal.
+fn promote_deferred_sessions(queue: &mut AnalysisExecutorQueue) {
+    while queue.sessions.len() < MAX_PENDING_ANALYSIS_SESSIONS {
+        let Some(weak_session) = queue.deferred_sessions.pop_front() else {
+            break;
+        };
+        let Some(session) = weak_session.upgrade() else {
+            continue;
+        };
+        let mut state = session
+            .state
+            .lock()
+            .expect("analysis session lock poisoned");
+        if state.disposed || !state.deferred || state.pending.is_none() {
+            state.deferred = false;
+            continue;
+        }
+        state.deferred = false;
+        state.queued = true;
+        drop(state);
+        queue.sessions.push_back(Arc::downgrade(&session));
+    }
+}
 
 impl AnalysisExecutor {
     fn new() -> Result<Self, String> {
@@ -194,7 +237,7 @@ impl AnalysisExecutor {
         session: &Arc<AnalysisSession>,
         revision: u64,
         task: AnalysisTask,
-    ) -> Result<(), String> {
+    ) -> Result<AnalysisAdmission, String> {
         // Lock order is queue then session everywhere a submission/disposal touches
         // both. The worker releases the queue lock before taking a session lock.
         let mut queue = self
@@ -209,21 +252,42 @@ impl AnalysisExecutor {
         if queue.stopping || state.disposed {
             return Err("source-analysis worker is shutting down".into());
         }
-        state.latest_revision = revision;
-        state.result = None;
-        state.pending = Some(AnalysisRequest { revision, task });
-        if !state.queued {
-            if queue.sessions.len() >= MAX_PENDING_ANALYSIS_SESSIONS {
-                state.pending = None;
-                return Err(format!(
-                    "source-analysis queue is full ({MAX_PENDING_ANALYSIS_SESSIONS} pending sessions)"
-                ));
-            }
+        debug_assert!(!(state.queued && state.deferred));
+        if state.queued || state.deferred {
+            state.latest_revision = revision;
+            state.result = None;
+            state.pending = Some(AnalysisRequest { revision, task });
+            return Ok(if state.queued {
+                AnalysisAdmission::Queued
+            } else {
+                AnalysisAdmission::Deferred
+            });
+        }
+
+        if queue.sessions.len() < MAX_PENDING_ANALYSIS_SESSIONS {
+            state.latest_revision = revision;
+            state.result = None;
+            state.pending = Some(AnalysisRequest { revision, task });
             state.queued = true;
             queue.sessions.push_back(Arc::downgrade(session));
             self.shared.work_ready.notify_one();
+            return Ok(AnalysisAdmission::Queued);
         }
-        Ok(())
+        if queue.deferred_sessions.len() < MAX_DEFERRED_ANALYSIS_SESSIONS {
+            state.latest_revision = revision;
+            state.result = None;
+            state.pending = Some(AnalysisRequest { revision, task });
+            state.deferred = true;
+            queue.deferred_sessions.push_back(Arc::downgrade(session));
+            return Ok(AnalysisAdmission::Deferred);
+        }
+
+        // This request was not admitted: preserve the revision of the last accepted
+        // snapshot and let the host present an explicit, manually retryable refusal.
+        state.result = None;
+        Err(format!(
+            "source-analysis capacity is full ({MAX_PENDING_ANALYSIS_SESSIONS} queued + {MAX_DEFERRED_ANALYSIS_SESSIONS} deferred sessions)"
+        ))
     }
 
     #[cfg(test)]
@@ -233,6 +297,16 @@ impl AnalysisExecutor {
             .lock()
             .expect("analysis queue lock poisoned")
             .sessions
+            .len()
+    }
+
+    #[cfg(test)]
+    fn deferred_session_count(&self) -> usize {
+        self.shared
+            .queue
+            .lock()
+            .expect("analysis queue lock poisoned")
+            .deferred_sessions
             .len()
     }
 
@@ -273,6 +347,7 @@ impl Drop for AnalysisExecutor {
             .expect("analysis queue lock poisoned");
         queue.stopping = true;
         queue.sessions.clear();
+        queue.deferred_sessions.clear();
         drop(queue);
         self.shared.work_ready.notify_all();
     }
@@ -291,6 +366,9 @@ fn run_analysis_executor(shared: Arc<AnalysisExecutorShared>) {
         queue.live_threads += 1;
         queue.maximum_live_threads = queue.maximum_live_threads.max(queue.live_threads);
     }
+    // One worker owns one bounded preparation cache; exact definition keys make
+    // reuse safe even when the FIFO alternates between Workbench sessions.
+    let mut plan_cache = AnalysisPlanCache::default();
     loop {
         let session = {
             let mut queue = shared.queue.lock().expect("analysis queue lock poisoned");
@@ -301,7 +379,12 @@ fn run_analysis_executor(shared: Arc<AnalysisExecutorShared>) {
                     return;
                 }
                 if let Some(session) = queue.sessions.pop_front() {
+                    promote_deferred_sessions(&mut queue);
                     break session;
+                }
+                if !queue.deferred_sessions.is_empty() {
+                    promote_deferred_sessions(&mut queue);
+                    continue;
                 }
                 queue = shared
                     .work_ready
@@ -318,6 +401,7 @@ fn run_analysis_executor(shared: Arc<AnalysisExecutorShared>) {
                 .lock()
                 .expect("analysis session lock poisoned");
             state.queued = false;
+            state.deferred = false;
             if state.disposed {
                 state.pending = None;
                 None
@@ -334,7 +418,9 @@ fn run_analysis_executor(shared: Arc<AnalysisExecutorShared>) {
             queue.active_jobs += 1;
             queue.maximum_active_jobs = queue.maximum_active_jobs.max(queue.active_jobs);
         }
-        let outcome = catch_unwind(AssertUnwindSafe(|| (request.task)(&session, revision)));
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            (request.task)(&session, &mut plan_cache, revision)
+        }));
         let result = match outcome {
             Ok(result) => result,
             Err(_) => Some(AnalysisResult {
@@ -382,8 +468,16 @@ impl AnalysisWorker {
         }
     }
 
-    fn submit(&self, revision: u64, task: AnalysisTask) -> Result<(), String> {
+    fn submit(&self, revision: u64, task: AnalysisTask) -> Result<AnalysisAdmission, String> {
         self.executor.submit(&self.session, revision, task)
+    }
+
+    fn is_waiting_for_capacity(&self) -> bool {
+        self.session
+            .state
+            .lock()
+            .expect("analysis session lock poisoned")
+            .deferred
     }
 
     fn take_latest_result(&self) -> Option<(u64, AnalysisResult)> {
@@ -397,6 +491,11 @@ impl AnalysisWorker {
 
     #[cfg(test)]
     fn wait_for_result(&self) -> Option<(u64, AnalysisResult)> {
+        self.wait_for_result_timeout(Duration::from_secs(5))
+    }
+
+    #[cfg(test)]
+    fn wait_for_result_timeout(&self, timeout: Duration) -> Option<(u64, AnalysisResult)> {
         let state = self
             .session
             .state
@@ -405,7 +504,7 @@ impl AnalysisWorker {
         let (mut state, _) = self
             .session
             .result_ready
-            .wait_timeout_while(state, Duration::from_secs(5), |state| {
+            .wait_timeout_while(state, timeout, |state| {
                 state.result.is_none() && !state.disposed
             })
             .expect("analysis session lock poisoned while waiting");
@@ -430,89 +529,374 @@ impl Drop for AnalysisWorker {
         state.pending = None;
         state.result = None;
         state.queued = false;
+        state.deferred = false;
         queue.sessions.retain(|candidate| {
             candidate
                 .upgrade()
                 .is_some_and(|queued| !Arc::ptr_eq(&queued, &self.session))
         });
+        queue.deferred_sessions.retain(|candidate| {
+            candidate
+                .upgrade()
+                .is_some_and(|deferred| !Arc::ptr_eq(&deferred, &self.session))
+        });
         drop(state);
+        promote_deferred_sessions(&mut queue);
         drop(queue);
         self.session.result_ready.notify_all();
         self.executor.shared.work_ready.notify_one();
     }
 }
 
-/// Rebuilds the authored scanner/parser plans and observes one complete input.
-/// The event log contains only identities and spans actually provided by Pyglot.
-fn analyze(grammar: &str, lexer: &str, input: &str) -> Analysis {
+enum PreparedParser {
+    Ready {
+        source: String,
+        plan: ParserPlan,
+        inspection: Arc<ParserInspection>,
+    },
+    Failed {
+        source: String,
+        message: String,
+    },
+}
+
+impl PreparedParser {
+    fn source(&self) -> &str {
+        match self {
+            Self::Ready { source, .. } | Self::Failed { source, .. } => source,
+        }
+    }
+
+    fn message(&self) -> Option<&str> {
+        match self {
+            Self::Ready { .. } => None,
+            Self::Failed { message, .. } => Some(message),
+        }
+    }
+
+    fn plan(&self) -> Option<&ParserPlan> {
+        match self {
+            Self::Ready { plan, .. } => Some(plan),
+            Self::Failed { .. } => None,
+        }
+    }
+
+    fn inspection(&self) -> Option<Arc<ParserInspection>> {
+        match self {
+            Self::Ready { inspection, .. } => Some(Arc::clone(inspection)),
+            Self::Failed { .. } => None,
+        }
+    }
+}
+
+enum PreparedScanner {
+    Ready {
+        source: String,
+        plan: GlobalScannerPlan,
+    },
+    Failed {
+        source: String,
+        message: String,
+    },
+}
+
+impl PreparedScanner {
+    fn source(&self) -> &str {
+        match self {
+            Self::Ready { source, .. } | Self::Failed { source, .. } => source,
+        }
+    }
+
+    fn message(&self) -> Option<&str> {
+        match self {
+            Self::Ready { .. } => None,
+            Self::Failed { message, .. } => Some(message),
+        }
+    }
+
+    fn plan(&self) -> Option<&GlobalScannerPlan> {
+        match self {
+            Self::Ready { plan, .. } => Some(plan),
+            Self::Failed { .. } => None,
+        }
+    }
+}
+
+/// The worker retains only one parser and one scanner preparation. Their exact
+/// source keys are independent, but no input-analysis output is cached: observations
+/// depend on both grammar and lexer-emitted terminals and belong to one revision.
+#[derive(Default)]
+struct AnalysisPlanCache {
+    parser: Option<PreparedParser>,
+    scanner: Option<PreparedScanner>,
+    #[cfg(test)]
+    stats: AnalysisPlanCacheStats,
+    #[cfg(test)]
+    // Stress tests submit UI-side edits while the monolithic generator is active.
+    parser_build_started: Option<std::sync::mpsc::Sender<()>>,
+}
+
+#[cfg(test)]
+#[derive(Default, Debug, PartialEq, Eq)]
+struct AnalysisPlanCacheStats {
+    parser_hits: usize,
+    parser_misses: usize,
+    scanner_hits: usize,
+    scanner_misses: usize,
+    parser_build_time: std::time::Duration,
+    scanner_build_time: std::time::Duration,
+    analyzed_revisions: Vec<u64>,
+}
+
+impl AnalysisPlanCache {
+    fn prepare_parser(&mut self, grammar: &str) -> Result<(), String> {
+        if let Some(prepared) = self.parser.as_ref() {
+            if prepared.source() == grammar {
+                #[cfg(test)]
+                {
+                    self.stats.parser_hits += 1;
+                }
+                return prepared
+                    .message()
+                    .map_or(Ok(()), |message| Err(message.to_owned()));
+            }
+        }
+        #[cfg(test)]
+        {
+            self.stats.parser_misses += 1;
+        }
+        let source = grammar.to_owned();
+        #[cfg(test)]
+        let build_started = std::time::Instant::now();
+        #[cfg(test)]
+        if let Some(started) = self.parser_build_started.take() {
+            let _ = started.send(());
+        }
+        let prepared = match ParserPlan::build(grammar) {
+            Ok(plan) => PreparedParser::Ready {
+                source,
+                inspection: Arc::new(plan.inspect()),
+                plan,
+            },
+            Err(error) => PreparedParser::Failed {
+                source,
+                message: format!("{error:?}"),
+            },
+        };
+        #[cfg(test)]
+        {
+            self.stats.parser_build_time += build_started.elapsed();
+        }
+        self.parser = Some(prepared);
+        self.parser
+            .as_ref()
+            .and_then(PreparedParser::message)
+            .map_or(Ok(()), |message| Err(message.to_owned()))
+    }
+
+    fn prepare_scanner(&mut self, lexer: &str) -> Result<(), String> {
+        if let Some(prepared) = self.scanner.as_ref() {
+            if prepared.source() == lexer {
+                #[cfg(test)]
+                {
+                    self.stats.scanner_hits += 1;
+                }
+                return prepared
+                    .message()
+                    .map_or(Ok(()), |message| Err(message.to_owned()));
+            }
+        }
+        #[cfg(test)]
+        {
+            self.stats.scanner_misses += 1;
+        }
+        let source = lexer.to_owned();
+        #[cfg(test)]
+        let build_started = std::time::Instant::now();
+        let prepared = match lexer_source::parse(lexer) {
+            Ok(spec) => match GlobalScannerPlan::build_default(&spec) {
+                Ok(plan) => PreparedScanner::Ready { source, plan },
+                Err(error) => PreparedScanner::Failed {
+                    source,
+                    message: format!("scanner: {error:?}"),
+                },
+            },
+            Err(error) => PreparedScanner::Failed {
+                source,
+                message: format!("lexer: {error:?}"),
+            },
+        };
+        #[cfg(test)]
+        {
+            self.stats.scanner_build_time += build_started.elapsed();
+        }
+        self.scanner = Some(prepared);
+        self.scanner
+            .as_ref()
+            .and_then(PreparedScanner::message)
+            .map_or(Ok(()), |message| Err(message.to_owned()))
+    }
+
+    fn parser_plan(&self) -> Option<&ParserPlan> {
+        self.parser.as_ref().and_then(PreparedParser::plan)
+    }
+
+    fn parser_inspection(&self) -> Option<Arc<ParserInspection>> {
+        self.parser.as_ref().and_then(PreparedParser::inspection)
+    }
+
+    fn scanner_plan(&self) -> Option<&GlobalScannerPlan> {
+        self.scanner.as_ref().and_then(PreparedScanner::plan)
+    }
+
+    #[cfg(test)]
+    fn record_analysis_revision(&mut self, revision: u64) {
+        self.stats.analyzed_revisions.push(revision);
+    }
+
+    #[cfg(test)]
+    fn retained_source_bytes(&self) -> usize {
+        self.parser
+            .as_ref()
+            .map_or(0, |prepared| prepared.source().len())
+            + self
+                .scanner
+                .as_ref()
+                .map_or(0, |prepared| prepared.source().len())
+    }
+
+    #[cfg(test)]
+    fn prepared_plan_count(&self) -> usize {
+        usize::from(self.parser_plan().is_some()) + usize::from(self.scanner_plan().is_some())
+    }
+}
+
+/// Analyze one source snapshot with only stage-boundary staleness checks. Parser
+/// generation is a monolithic public API call and cannot be preempted; when it
+/// finishes, stale work stops before scanner preparation, tokenization, or parsing.
+/// Prepared plans are keyed by exact definition text, while every result remains
+/// tied to the caller's revision and input snapshot.
+fn analyze_with_session(
+    session: &AnalysisSession,
+    cache: &mut AnalysisPlanCache,
+    revision: u64,
+    grammar: &str,
+    lexer: &str,
+    input: &str,
+) -> Option<Analysis> {
+    analyze_if_current(cache, revision, grammar, lexer, input, || {
+        session.is_current(revision)
+    })
+}
+
+fn analyze_with_cache(
+    cache: &mut AnalysisPlanCache,
+    revision: u64,
+    grammar: &str,
+    lexer: &str,
+    input: &str,
+) -> Analysis {
+    analyze_if_current(cache, revision, grammar, lexer, input, || true)
+        .expect("direct analysis is not subject to session staleness")
+}
+
+fn analyze_if_current(
+    cache: &mut AnalysisPlanCache,
+    revision: u64,
+    grammar: &str,
+    lexer: &str,
+    input: &str,
+    mut is_current: impl FnMut() -> bool,
+) -> Option<Analysis> {
+    #[cfg(test)]
+    cache.record_analysis_revision(revision);
+    if !is_current() {
+        return None;
+    }
     if grammar.len() > MAX_DEFINITION_BYTES || lexer.len() > MAX_DEFINITION_BYTES {
-        return Analysis {
+        return Some(Analysis {
             diagnostic: Some(Diagnostic::Limit(format!(
                 "grammar and lexical definitions are limited to {MAX_DEFINITION_BYTES} bytes each"
             ))),
             ..Analysis::default()
-        };
+        });
     }
     if input.len() > MAX_INPUT_BYTES {
-        return Analysis {
+        return Some(Analysis {
             diagnostic: Some(Diagnostic::Limit(format!(
                 "input exceeds the workbench limit of {MAX_INPUT_BYTES} bytes"
             ))),
             ..Analysis::default()
-        };
+        });
     }
-    let parser = match ParserPlan::build(grammar) {
-        Ok(parser) => parser,
-        Err(error) => {
-            return Analysis {
-                diagnostic: Some(Diagnostic::Grammar(format!("{error:?}"))),
-                ..Analysis::default()
-            }
+    if !is_current() {
+        return None;
+    }
+    if let Err(message) = cache.prepare_parser(grammar) {
+        if !is_current() {
+            return None;
         }
-    };
-    let inspection = parser.inspect();
-    let spec = match lexer_source::parse(lexer) {
-        Ok(spec) => spec,
-        Err(error) => {
-            return Analysis {
-                diagnostic: Some(Diagnostic::Grammar(format!("lexer: {error:?}"))),
-                ..Analysis::default()
-            }
+        return Some(Analysis {
+            diagnostic: Some(Diagnostic::Grammar(message)),
+            ..Analysis::default()
+        });
+    }
+    // The parser generator cannot observe the session while it runs. This check is
+    // the first safe boundary after it returns, so a stale grammar never proceeds
+    // into independent scanner preparation or source processing.
+    if !is_current() {
+        return None;
+    }
+    let inspection = cache
+        .parser_inspection()
+        .expect("a successful parser preparation includes its inspection snapshot");
+    if let Err(message) = cache.prepare_scanner(lexer) {
+        if !is_current() {
+            return None;
         }
-    };
-    let scanner_plan = match GlobalScannerPlan::build_default(&spec) {
-        Ok(plan) => plan,
-        Err(error) => {
-            return Analysis {
-                diagnostic: Some(Diagnostic::Grammar(format!("scanner: {error:?}"))),
-                ..Analysis::default()
-            }
-        }
-    };
-    let mut scanner = GlobalScanner::new(input, &scanner_plan);
+        return Some(Analysis {
+            diagnostic: Some(Diagnostic::Grammar(message)),
+            ..Analysis::default()
+        });
+    }
+    if !is_current() {
+        return None;
+    }
+    let parser = cache
+        .parser_plan()
+        .expect("a successful parser preparation retains its parser plan");
+    let scanner_plan = cache
+        .scanner_plan()
+        .expect("a successful scanner preparation retains its scanner plan");
+    let mut scanner = GlobalScanner::new(input, scanner_plan);
     let mut tokens = Vec::new();
     loop {
+        // Bound how much stale token work can continue without taking the session
+        // lock, while keeping lock overhead out of the per-token hot path.
+        if tokens.len() % SOURCE_ANALYSIS_STALENESS_CHECK_INTERVAL == 0 && !is_current() {
+            return None;
+        }
         if let Some(terminal) = scanner.peek() {
             let Some(span) = scanner.token_span() else {
-                return Analysis {
+                return is_current().then(|| Analysis {
                     diagnostic: Some(Diagnostic::Grammar("scanner omitted a token span".into())),
                     ..Analysis::default()
-                };
+                });
             };
             let Some(lexeme) = scanner.current_lexeme() else {
-                return Analysis {
+                return is_current().then(|| Analysis {
                     diagnostic: Some(Diagnostic::Grammar("scanner omitted a token lexeme".into())),
                     ..Analysis::default()
-                };
+                });
             };
             if tokens.len() == MAX_VISIBLE_TOKENS {
-                return Analysis {
+                return is_current().then(|| Analysis {
                     tokens,
                     diagnostic: Some(Diagnostic::Limit(format!(
                         "token display exceeds {MAX_VISIBLE_TOKENS} tokens"
                     ))),
                     ..Analysis::default()
-                };
+                });
             }
             tokens.push(Token {
                 terminal: terminal.name().to_owned(),
@@ -525,26 +909,35 @@ fn analyze(grammar: &str, lexer: &str, input: &str) -> Analysis {
         match scanner.no_token_cause() {
             NoTokenCause::EndOfInput => break,
             NoTokenCause::LexicalFailure { span: Some(span) } => {
-                return Analysis {
+                return is_current().then(|| Analysis {
                     inspection: Some(inspection),
                     tokens,
                     diagnostic: Some(Diagnostic::Lexical(span)),
                     ..Analysis::default()
-                };
+                });
             }
             NoTokenCause::LexicalFailure { span: None } => {
-                return Analysis {
+                return is_current().then(|| Analysis {
                     tokens,
                     diagnostic: Some(Diagnostic::Grammar("scanner failed without a span".into())),
                     ..Analysis::default()
-                };
+                });
             }
         }
     }
+    if !is_current() {
+        return None;
+    }
     let mut log = EventLog::default();
-    let result = parser.parse_observed(&mut GlobalScanner::new(input, &scanner_plan), &mut log);
+    let result = parser.parse_observed(&mut GlobalScanner::new(input, scanner_plan), &mut log);
+    if !is_current() {
+        return None;
+    }
     let tree = build_derivation_tree(&log.events, &tokens, log.truncated);
-    Analysis {
+    if !is_current() {
+        return None;
+    }
+    Some(Analysis {
         inspection: Some(inspection),
         tokens,
         events: log.events,
@@ -552,7 +945,11 @@ fn analyze(grammar: &str, lexer: &str, input: &str) -> Analysis {
         diagnostic: result.err().map(Diagnostic::Parse),
         tree,
         csharp: None,
-    }
+    })
+}
+
+fn analyze(grammar: &str, lexer: &str, input: &str) -> Analysis {
+    analyze_with_cache(&mut AnalysisPlanCache::default(), 0, grammar, lexer, input)
 }
 
 /// One node of the component-level tree reconstructed from observed postorder events.
@@ -1127,13 +1524,23 @@ impl Workbench {
         let input = self.input.clone();
         let mode = self.mode;
         let csharp_frontend = self.csharp_frontend.clone();
-        let task: AnalysisTask = Box::new(move |session, request_revision| {
+        let task: AnalysisTask = Box::new(move |session, plan_cache, request_revision| {
             let result = match mode {
-                WorkbenchMode::Grammar => AnalysisResult {
-                    analysis: analyze(&grammar, &lexer, &input),
-                    csharp_frontend: None,
-                    worker_error: None,
-                },
+                WorkbenchMode::Grammar => {
+                    let analysis = analyze_with_session(
+                        session,
+                        plan_cache,
+                        request_revision,
+                        &grammar,
+                        &lexer,
+                        &input,
+                    )?;
+                    AnalysisResult {
+                        analysis,
+                        csharp_frontend: None,
+                        worker_error: None,
+                    }
+                }
                 WorkbenchMode::CSharp if input.len() > MAX_CSHARP_INPUT_BYTES => {
                     AnalysisResult {
                         analysis: Analysis {
@@ -1161,6 +1568,9 @@ impl Workbench {
                                 return None;
                             }
                             let csharp = analyze_csharp(&frontend, &input);
+                            if !session.is_current(request_revision) {
+                                return None;
+                            }
                             AnalysisResult {
                                 analysis: Analysis {
                                     csharp: Some(csharp),
@@ -1195,7 +1605,9 @@ impl Workbench {
                 .unwrap_or_else(|| "source-analysis worker is unavailable".into())),
         };
         match submitted {
-            Ok(()) => self.analysis_worker_error = None,
+            Ok(AnalysisAdmission::Queued | AnalysisAdmission::Deferred) => {
+                self.analysis_worker_error = None;
+            }
             Err(error) => {
                 self.pending = false;
                 self.analysis_worker_error = Some(error);
@@ -2846,6 +3258,11 @@ impl eframe::App for Workbench {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.collect_analysis();
         self.collect_structural();
+        let waiting_for_capacity = self.pending
+            && self
+                .analysis_worker
+                .as_ref()
+                .is_some_and(AnalysisWorker::is_waiting_for_capacity);
         if self.pending
             || (self.structural_worker.is_some()
                 && matches!(self.structural_view.status, StructuralQueryStatus::Pending))
@@ -2976,7 +3393,9 @@ impl eframe::App for Workbench {
                     ui.label(format!(
                         "definition revision {} | {}",
                         self.revision,
-                        if self.pending {
+                        if waiting_for_capacity {
+                            "waiting for analysis capacity"
+                        } else if self.pending {
                             "generation in progress"
                         } else {
                             "analysis current"
@@ -3018,7 +3437,12 @@ impl eframe::App for Workbench {
                 self.sync_structural_worker();
             }
             ui.separator();
-            if self.pending {
+            if waiting_for_capacity {
+                ui.colored_label(
+                    egui::Color32::YELLOW,
+                    "Waiting for a source-analysis queue slot; previous results are not attributed to this source.",
+                );
+            } else if self.pending {
                 ui.colored_label(egui::Color32::YELLOW, "Analyzing current source revision; previous results are not attributed to this source.");
             } else if let Some(error) = &self.analysis_worker_error {
                 ui.colored_label(
@@ -3093,7 +3517,7 @@ impl eframe::App for Workbench {
                         show_all_labels: &mut self.show_all_labels,
                         selected_transition: &mut self.selected_transition,
                     };
-                    show_pilot_graph(ui, self.analysis.inspection.as_ref(), controls);
+                    show_pilot_graph(ui, self.analysis.inspection.as_deref(), controls);
                     if self.selected_transition != previous_transition {
                         if let Some((terminal, symbol)) = self
                             .selected_transition
@@ -3698,7 +4122,7 @@ mod tests {
         worker
             .submit(
                 1,
-                Box::new(move |_, revision| {
+                Box::new(move |_, _, revision| {
                     first_executed.lock().unwrap().push(revision);
                     first_entered.wait();
                     first_release.wait();
@@ -3707,13 +4131,15 @@ mod tests {
             )
             .unwrap();
         entered.wait();
+        let active_started = std::time::Instant::now();
+        let burst_started = std::time::Instant::now();
 
         let mut later_submissions = Vec::new();
         for revision in 2..=64 {
             let executed = Arc::clone(&executed);
             later_submissions.push(worker.submit(
                 revision,
-                Box::new(move |_, actual_revision| {
+                Box::new(move |_, _, actual_revision| {
                     executed.lock().unwrap().push(actual_revision);
                     Some(labeled_analysis_result(&format!(
                         "revision-{actual_revision}"
@@ -3721,6 +4147,7 @@ mod tests {
                 }),
             ));
         }
+        let burst_elapsed = burst_started.elapsed();
         let queued_sessions = executor.queued_session_count();
         let queued_revision = worker
             .session
@@ -3731,10 +4158,13 @@ mod tests {
             .as_ref()
             .map(|request| request.revision);
 
+        let active_hold = active_started.elapsed();
+        let release_started = std::time::Instant::now();
         release.wait();
         let (revision, result) = worker
             .wait_for_result()
             .expect("latest result is delivered");
+        let latest_after_release = release_started.elapsed();
         assert_eq!(queued_sessions, 1);
         assert_eq!(queued_revision, Some(64));
         assert!(later_submissions
@@ -3743,6 +4173,9 @@ mod tests {
         assert_eq!(revision, 64);
         assert_eq!(analysis_result_label(&result), "revision-64");
         assert_eq!(*executed.lock().unwrap(), vec![1, 64]);
+        eprintln!(
+            "rapid-edit probe: 63 updates submitted in {burst_elapsed:?}; active job held {active_hold:?}; latest result after release={latest_after_release:?}; executed revisions=[1, 64]"
+        );
         let (live_threads, max_live_threads, max_active_jobs) = executor.metrics();
         assert_eq!(live_threads, 1);
         assert_eq!(max_live_threads, 1);
@@ -3758,16 +4191,18 @@ mod tests {
     fn panicking_analysis_task_reports_error_and_worker_recovers_for_next_request() {
         let executor = Arc::new(AnalysisExecutor::new().expect("start local test executor"));
         let worker = AnalysisWorker::with_executor(Arc::clone(&executor));
+        let panic_started = std::time::Instant::now();
         worker
             .submit(
                 1,
-                Box::new(|_, _| panic!("intentional analysis task panic")),
+                Box::new(|_, _, _| panic!("intentional analysis task panic")),
             )
             .unwrap();
 
         let (revision, panic_result) = worker
             .wait_for_result()
             .expect("panic is converted into a result");
+        let panic_latency = panic_started.elapsed();
         assert_eq!(revision, 1);
         assert_eq!(
             panic_result.worker_error.as_deref(),
@@ -3779,10 +4214,11 @@ mod tests {
             assert!(queue.sessions.is_empty());
         }
 
+        let recovery_started = std::time::Instant::now();
         worker
             .submit(
                 2,
-                Box::new(|_, revision| {
+                Box::new(|_, _, revision| {
                     Some(labeled_analysis_result(&format!("revision-{revision}")))
                 }),
             )
@@ -3790,9 +4226,13 @@ mod tests {
         let (revision, result) = worker
             .wait_for_result()
             .expect("the same worker delivers the next successful request");
+        let recovery_latency = recovery_started.elapsed();
         assert_eq!(revision, 2);
         assert_eq!(analysis_result_label(&result), "revision-2");
         assert_eq!(result.worker_error, None);
+        eprintln!(
+            "panic recovery probe: panic-to-error={panic_latency:?}, next-request-to-result={recovery_latency:?}"
+        );
         let (live_threads, max_live_threads, max_active_jobs) = executor.metrics();
         assert_eq!(live_threads, 1);
         assert_eq!(max_live_threads, 1);
@@ -3805,7 +4245,7 @@ mod tests {
     }
 
     #[test]
-    fn analysis_queue_has_a_fixed_session_bound_and_disposal_clears_entries() {
+    fn analysis_queue_and_overflow_bounds_dispose_entries_from_both_registries() {
         let executor = Arc::new(AnalysisExecutor::new().expect("start local test executor"));
         let active = AnalysisWorker::with_executor(Arc::clone(&executor));
         let entered = Arc::new(Barrier::new(2));
@@ -3815,7 +4255,7 @@ mod tests {
         active
             .submit(
                 1,
-                Box::new(move |_, revision| {
+                Box::new(move |_, _, revision| {
                     job_entered.wait();
                     job_release.wait();
                     Some(labeled_analysis_result(&format!("active-{revision}")))
@@ -3825,44 +4265,269 @@ mod tests {
         entered.wait();
 
         let mut queued = Vec::new();
-        let mut enqueue_results = Vec::new();
-        for revision in 0..MAX_PENDING_ANALYSIS_SESSIONS {
+        for index in 0..MAX_PENDING_ANALYSIS_SESSIONS {
             let worker = AnalysisWorker::with_executor(Arc::clone(&executor));
-            enqueue_results.push(worker.submit(
-                revision as u64,
-                Box::new(move |_, _| Some(labeled_analysis_result("queued"))),
-            ));
+            assert_eq!(
+                worker
+                    .submit(
+                        index as u64 + 2,
+                        Box::new(|_, _, _| Some(labeled_analysis_result("queued"))),
+                    )
+                    .unwrap(),
+                AnalysisAdmission::Queued
+            );
             queued.push(worker);
         }
-        let queue_at_bound = executor.queued_session_count();
-
-        let refused = AnalysisWorker::with_executor(Arc::clone(&executor));
-        let refused_submit = refused.submit(
-            99,
-            Box::new(|_, _| Some(labeled_analysis_result("must-not-be-retained"))),
+        let mut deferred = Vec::new();
+        for index in 0..MAX_DEFERRED_ANALYSIS_SESSIONS {
+            let worker = AnalysisWorker::with_executor(Arc::clone(&executor));
+            assert_eq!(
+                worker
+                    .submit(
+                        index as u64 + 10,
+                        Box::new(|_, _, _| Some(labeled_analysis_result("deferred"))),
+                    )
+                    .unwrap(),
+                AnalysisAdmission::Deferred
+            );
+            deferred.push(worker);
+        }
+        assert_eq!(
+            executor.queued_session_count(),
+            MAX_PENDING_ANALYSIS_SESSIONS
         );
-        let refused_has_no_retained_work = {
-            let state = refused.session.state.lock().unwrap();
-            state.pending.is_none() && state.result.is_none()
-        };
+        assert_eq!(
+            executor.deferred_session_count(),
+            MAX_DEFERRED_ANALYSIS_SESSIONS
+        );
+        for worker in queued.iter().chain(deferred.iter()) {
+            let state = worker.session.state.lock().unwrap();
+            assert_ne!(
+                state.queued, state.deferred,
+                "a session has one registry owner"
+            );
+            assert!(state.pending.is_some());
+        }
 
+        let surplus = AnalysisWorker::with_executor(Arc::clone(&executor));
+        let refusal = surplus.submit(
+            99,
+            Box::new(|_, _, _| Some(labeled_analysis_result("must-not-be-retained"))),
+        );
+        let surplus_has_no_retained_work = {
+            let state = surplus.session.state.lock().unwrap();
+            !state.queued && !state.deferred && state.pending.is_none() && state.result.is_none()
+        };
+        let refusal = refusal.expect_err("surplus beyond both fixed registries is refused");
+        assert!(refusal.contains("4 queued + 4 deferred"));
+        assert!(surplus_has_no_retained_work);
+
+        // Disposing one deferred waiter removes it immediately. Removing primary
+        // waiters then promotes the oldest survivors; disposing those promoted
+        // sessions clears the primary registry too, without blocking on `active`.
+        drop(deferred.remove(2));
+        assert_eq!(executor.deferred_session_count(), 3);
         drop(queued);
-        let queue_after_disposal = executor.queued_session_count();
+        assert_eq!(executor.queued_session_count(), 3);
+        assert_eq!(executor.deferred_session_count(), 0);
+        drop(deferred);
+        assert_eq!(executor.queued_session_count(), 0);
+        assert_eq!(executor.deferred_session_count(), 0);
+
         release.wait();
-        let active_result = active.wait_for_result();
-        assert_eq!(queue_at_bound, MAX_PENDING_ANALYSIS_SESSIONS);
-        assert!(enqueue_results.into_iter().all(|result| result.is_ok()));
-        let error = refused_submit.expect_err("executor refuses work beyond its fixed queue bound");
-        assert!(error.contains(&MAX_PENDING_ANALYSIS_SESSIONS.to_string()));
-        assert!(refused_has_no_retained_work);
-        assert_eq!(queue_after_disposal, 0);
-        let (revision, result) = active_result.expect("active current result arrives");
+        let (revision, result) = active
+            .wait_for_result()
+            .expect("the active snapshot completes after release");
         assert_eq!(revision, 1);
         assert_eq!(analysis_result_label(&result), "active-1");
+        let (live_threads, max_live_threads, max_active_jobs) = executor.metrics();
+        assert_eq!(live_threads, 1);
+        assert_eq!(max_live_threads, 1);
+        assert_eq!(max_active_jobs, 1);
 
         let shared = Arc::clone(&executor.shared);
         drop(active);
-        drop(refused);
+        drop(surplus);
+        drop(executor);
+        shared.wait_for_thread_exit();
+    }
+
+    #[test]
+    fn deferred_snapshots_coalesce_and_run_fifo_after_active_work_without_retry() {
+        let executor = Arc::new(AnalysisExecutor::new().expect("start local test executor"));
+        let active = AnalysisWorker::with_executor(Arc::clone(&executor));
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let active_order = Arc::clone(&order);
+        let active_entered = Arc::clone(&entered);
+        let active_release = Arc::clone(&release);
+        active
+            .submit(
+                1,
+                Box::new(move |_, _, revision| {
+                    active_order
+                        .lock()
+                        .unwrap()
+                        .push(format!("active@{revision}"));
+                    active_entered.wait();
+                    active_release.wait();
+                    Some(labeled_analysis_result(&format!("active-{revision}")))
+                }),
+            )
+            .unwrap();
+        entered.wait();
+        let blocked_since = std::time::Instant::now();
+
+        let mut queued = Vec::new();
+        for index in 0..MAX_PENDING_ANALYSIS_SESSIONS {
+            let worker = AnalysisWorker::with_executor(Arc::clone(&executor));
+            let label = format!("queued-{index}");
+            let task_label = label.clone();
+            let queued_order = Arc::clone(&order);
+            worker
+                .submit(
+                    index as u64 + 2,
+                    Box::new(move |_, _, revision| {
+                        queued_order
+                            .lock()
+                            .unwrap()
+                            .push(format!("{task_label}@{revision}"));
+                        Some(labeled_analysis_result(&task_label))
+                    }),
+                )
+                .unwrap();
+            queued.push(worker);
+        }
+
+        let first_deferred = AnalysisWorker::with_executor(Arc::clone(&executor));
+        let first_order = Arc::clone(&order);
+        assert_eq!(
+            first_deferred
+                .submit(
+                    10,
+                    Box::new(move |_, _, revision| {
+                        first_order
+                            .lock()
+                            .unwrap()
+                            .push(format!("first-deferred@{revision}"));
+                        Some(labeled_analysis_result(&format!("first-{revision}")))
+                    }),
+                )
+                .unwrap(),
+            AnalysisAdmission::Deferred
+        );
+        let first_order = Arc::clone(&order);
+        assert_eq!(
+            first_deferred
+                .submit(
+                    11,
+                    Box::new(move |_, _, revision| {
+                        first_order
+                            .lock()
+                            .unwrap()
+                            .push(format!("first-deferred@{revision}"));
+                        Some(labeled_analysis_result(&format!("first-{revision}")))
+                    }),
+                )
+                .unwrap(),
+            AnalysisAdmission::Deferred
+        );
+        {
+            let state = first_deferred.session.state.lock().unwrap();
+            assert!(state.deferred);
+            assert_eq!(
+                state.pending.as_ref().map(|request| request.revision),
+                Some(11)
+            );
+        }
+
+        let older_deferred = AnalysisWorker::with_executor(Arc::clone(&executor));
+        let older_order = Arc::clone(&order);
+        older_deferred
+            .submit(
+                12,
+                Box::new(move |_, _, revision| {
+                    older_order
+                        .lock()
+                        .unwrap()
+                        .push(format!("older-deferred@{revision}"));
+                    Some(labeled_analysis_result(&format!("older-{revision}")))
+                }),
+            )
+            .unwrap();
+
+        // Freeing a primary slot promotes the first deferred waiter before this
+        // later admission; the old waiter keeps its turn while edits coalesce.
+        drop(queued.remove(0));
+        assert_eq!(
+            executor.queued_session_count(),
+            MAX_PENDING_ANALYSIS_SESSIONS
+        );
+        assert_eq!(executor.deferred_session_count(), 1);
+        let newer = AnalysisWorker::with_executor(Arc::clone(&executor));
+        let newer_order = Arc::clone(&order);
+        newer
+            .submit(
+                13,
+                Box::new(move |_, _, revision| {
+                    newer_order
+                        .lock()
+                        .unwrap()
+                        .push(format!("newer-admission@{revision}"));
+                    Some(labeled_analysis_result(&format!("newer-{revision}")))
+                }),
+            )
+            .unwrap();
+        assert_eq!(executor.deferred_session_count(), 2);
+        {
+            let first = first_deferred.session.state.lock().unwrap();
+            let older = older_deferred.session.state.lock().unwrap();
+            let later = newer.session.state.lock().unwrap();
+            assert!(first.queued && !first.deferred);
+            assert!(!older.queued && older.deferred);
+            assert!(!later.queued && later.deferred);
+        }
+
+        let active_hold = blocked_since.elapsed();
+        let drain_started = std::time::Instant::now();
+        release.wait();
+        let (revision, result) = first_deferred
+            .wait_for_result()
+            .expect("the deferred latest snapshot runs automatically");
+        assert_eq!(revision, 11);
+        assert_eq!(analysis_result_label(&result), "first-11");
+        let (revision, result) = newer
+            .wait_for_result()
+            .expect("later admissions run after older deferred work");
+        assert_eq!(revision, 13);
+        assert_eq!(analysis_result_label(&result), "newer-13");
+        let drain_time = drain_started.elapsed();
+        let observed_order = order.lock().unwrap().clone();
+        assert_eq!(
+            observed_order,
+            [
+                "active@1",
+                "queued-1@3",
+                "queued-2@4",
+                "queued-3@5",
+                "first-deferred@11",
+                "older-deferred@12",
+                "newer-admission@13",
+            ]
+        );
+        eprintln!(
+            "source-analysis FIFO probe: active held for {} ms, 4 queued + 2 deferred drained in {} ms",
+            active_hold.as_millis(),
+            drain_time.as_millis()
+        );
+
+        let shared = Arc::clone(&executor.shared);
+        drop(active);
+        drop(queued);
+        drop(first_deferred);
+        drop(older_deferred);
+        drop(newer);
         drop(executor);
         shared.wait_for_thread_exit();
     }
@@ -3878,7 +4543,7 @@ mod tests {
         let job_release = Arc::clone(&release);
         old.submit(
             1,
-            Box::new(move |_, _| {
+            Box::new(move |_, _, _| {
                 job_entered.wait();
                 job_release.wait();
                 Some(labeled_analysis_result("disposed-session"))
@@ -3891,13 +4556,14 @@ mod tests {
         let stale_pending_count = Arc::clone(&stale_pending_runs);
         let old_pending_submit = old.submit(
             2,
-            Box::new(move |_, _| {
+            Box::new(move |_, _, _| {
                 stale_pending_count.fetch_add(1, Ordering::SeqCst);
                 Some(labeled_analysis_result("disposed-pending"))
             }),
         );
         let queue_before_disposal = executor.queued_session_count();
 
+        let drop_started = std::time::Instant::now();
         let (dropped_tx, dropped_rx) = mpsc::channel();
         let dropper = thread::spawn(move || {
             drop(old);
@@ -3906,6 +4572,7 @@ mod tests {
         // The timeout only converts a blocking-drop regression into a test failure;
         // the barrier, not elapsed time, controls the in-flight analysis.
         let dropped_without_waiting = dropped_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+        let drop_latency = drop_started.elapsed();
         if !dropped_without_waiting {
             release.wait();
             dropper.join().unwrap();
@@ -3918,7 +4585,7 @@ mod tests {
         let current_submitted = current
             .submit(
                 7,
-                Box::new(|_, _| Some(labeled_analysis_result("new-session"))),
+                Box::new(|_, _, _| Some(labeled_analysis_result("new-session"))),
             )
             .is_ok();
         let queue_after_new_submission = executor.queued_session_count();
@@ -3945,6 +4612,9 @@ mod tests {
             "disposed mailbox is released after the job exits"
         );
         assert_eq!(executor.queued_session_count(), 0);
+        eprintln!(
+            "disposal probe: active Workbench drop completed in {drop_latency:?} while the worker remained blocked"
+        );
         let (live_threads, max_live_threads, max_active_jobs) = executor.metrics();
         assert_eq!(live_threads, 1);
         assert_eq!(max_live_threads, 1);
@@ -3970,6 +4640,398 @@ mod tests {
     fn revision_guard_rejects_mismatched_result_tags() {
         assert!(!result_matches_revision(4, 5));
         assert!(result_matches_revision(5, 5));
+    }
+
+    fn generated_chain_grammar(rule_count: usize) -> String {
+        assert!(rule_count > 0);
+        let mut grammar = String::from("axiom N0\nterminal X\n");
+        for index in 0..rule_count {
+            let next = if index + 1 == rule_count {
+                "X".to_owned()
+            } else {
+                format!("N{}", index + 1)
+            };
+            grammar.push_str(&format!("N{index} = {next}\n"));
+        }
+        grammar
+    }
+
+    #[cfg(target_os = "linux")]
+    fn process_rss_bytes() -> Option<usize> {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        let resident_kib = status.lines().find_map(|line| {
+            line.strip_prefix("VmRSS:")?
+                .split_whitespace()
+                .next()?
+                .parse::<usize>()
+                .ok()
+        })?;
+        Some(resident_kib * 1024)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn process_rss_bytes() -> Option<usize> {
+        None
+    }
+
+    #[test]
+    fn prepared_plan_cache_tracks_definition_dependencies_and_snapshot_revisions() {
+        let changed_grammar = format!("{GRAMMAR}\n");
+        let changed_lexer = format!("{LEXER}\n");
+        let snapshots = [
+            (1, GRAMMAR, LEXER, "(())"),
+            (2, GRAMMAR, LEXER, "(()())"),
+            (3, changed_grammar.as_str(), LEXER, "(()())"),
+            (
+                4,
+                changed_grammar.as_str(),
+                changed_lexer.as_str(),
+                "(()())",
+            ),
+        ];
+        let mut cache = AnalysisPlanCache::default();
+        let mut elapsed = Vec::new();
+        for (revision, grammar, lexer, input) in snapshots {
+            let started = std::time::Instant::now();
+            let analysis = analyze_with_cache(&mut cache, revision, grammar, lexer, input);
+            elapsed.push(started.elapsed());
+            assert_eq!(analysis.diagnostic, None, "snapshot revision {revision}");
+        }
+
+        assert_eq!(cache.stats.parser_misses, 2);
+        assert_eq!(cache.stats.parser_hits, 2);
+        assert_eq!(cache.stats.scanner_misses, 2);
+        assert_eq!(cache.stats.scanner_hits, 2);
+        assert_eq!(cache.stats.analyzed_revisions, vec![1, 2, 3, 4]);
+        assert_eq!(cache.prepared_plan_count(), 2);
+        assert_eq!(
+            cache.retained_source_bytes(),
+            changed_grammar.len() + changed_lexer.len()
+        );
+        eprintln!(
+            "plan reuse probe: initial={:?}, input-only={:?}, grammar-edit={:?}, lexer-edit={:?}; parser-build total={:?}, scanner-build total={:?}; parser hit/miss={}/{}, scanner hit/miss={}/{}, analysis revisions={:?}",
+            elapsed[0],
+            elapsed[1],
+            elapsed[2],
+            elapsed[3],
+            cache.stats.parser_build_time,
+            cache.stats.scanner_build_time,
+            cache.stats.parser_hits,
+            cache.stats.parser_misses,
+            cache.stats.scanner_hits,
+            cache.stats.scanner_misses,
+            cache.stats.analyzed_revisions
+        );
+    }
+
+    #[test]
+    fn large_grammar_generation_and_plan_retention_are_measured() {
+        const RULES: usize = 1_024;
+        let grammar = generated_chain_grammar(RULES);
+        let lexer = r#"X = "x" -> X
+WS = [" "]+ -> skip
+"#;
+        assert!(grammar.len() <= MAX_DEFINITION_BYTES);
+        let rss_before = process_rss_bytes();
+        let mut cache = AnalysisPlanCache::default();
+
+        let started = std::time::Instant::now();
+        let first = analyze_with_cache(&mut cache, 1, &grammar, lexer, "x");
+        let generation_and_parse = started.elapsed();
+        assert_eq!(first.diagnostic, None);
+
+        let rss_with_plans = process_rss_bytes();
+        let started = std::time::Instant::now();
+        let second = analyze_with_cache(&mut cache, 2, &grammar, lexer, " x");
+        let input_edit_reparse = started.elapsed();
+        assert_eq!(second.diagnostic, None);
+        assert_eq!(cache.stats.parser_misses, 1);
+        assert_eq!(cache.stats.parser_hits, 1);
+        assert_eq!(cache.stats.scanner_misses, 1);
+        assert_eq!(cache.stats.scanner_hits, 1);
+        assert_eq!(cache.stats.analyzed_revisions, vec![1, 2]);
+
+        let retained_definition_bytes = cache.retained_source_bytes();
+        let retained_plan_count = cache.prepared_plan_count();
+        let parser_preparation = cache.stats.parser_build_time;
+        let scanner_preparation = cache.stats.scanner_build_time;
+        drop(cache);
+        let rss_after_drop = process_rss_bytes();
+        eprintln!(
+            "large grammar probe: {RULES} rules / {} definition bytes; parser prep={parser_preparation:?}, scanner prep={scanner_preparation:?}, first snapshot={generation_and_parse:?}, input-edit reparse={input_edit_reparse:?}; retained keys={retained_definition_bytes} bytes across {retained_plan_count} plans; VmRSS before/retained/after-drop={rss_before:?}/{rss_with_plans:?}/{rss_after_drop:?} bytes (after-drop pages may remain allocator-retained; logical cache was dropped)",
+            grammar.len() + lexer.len()
+        );
+    }
+
+    #[test]
+    fn expensive_generation_keeps_admission_responsive_and_coalesces_to_one_latest_recompute() {
+        const RULES: usize = 1_024;
+        #[derive(Clone, Debug)]
+        struct Probe {
+            revision: u64,
+            returned_analysis: bool,
+            elapsed: Duration,
+            parser_hits: usize,
+            parser_misses: usize,
+            scanner_hits: usize,
+            scanner_misses: usize,
+            parser_preparation: Duration,
+            scanner_preparation: Duration,
+            analyzed_revisions: Vec<u64>,
+            retained_source_bytes: usize,
+            retained_plan_count: usize,
+            rss_bytes: Option<usize>,
+        }
+
+        let grammar = generated_chain_grammar(RULES);
+        let lexer = r#"X = "x" -> X
+WS = [" "]+ -> skip
+"#
+        .to_owned();
+        let rss_before = process_rss_bytes();
+        let executor = Arc::new(AnalysisExecutor::new().expect("start local test executor"));
+        let active = AnalysisWorker::with_executor(Arc::clone(&executor));
+        let (build_started_tx, build_started_rx) = mpsc::channel();
+        let (first_done_tx, first_done_rx) = mpsc::channel();
+        let probes = Arc::new(Mutex::new(Vec::<Probe>::new()));
+        let first_probes = Arc::clone(&probes);
+        let first_grammar = grammar.clone();
+        let first_lexer = lexer.clone();
+        active
+            .submit(
+                1,
+                Box::new(move |session, cache, revision| {
+                    cache.parser_build_started = Some(build_started_tx);
+                    let started = std::time::Instant::now();
+                    let analysis = analyze_with_session(
+                        session,
+                        cache,
+                        revision,
+                        &first_grammar,
+                        &first_lexer,
+                        "x",
+                    );
+                    first_probes.lock().unwrap().push(Probe {
+                        revision,
+                        returned_analysis: analysis.is_some(),
+                        elapsed: started.elapsed(),
+                        parser_hits: cache.stats.parser_hits,
+                        parser_misses: cache.stats.parser_misses,
+                        scanner_hits: cache.stats.scanner_hits,
+                        scanner_misses: cache.stats.scanner_misses,
+                        parser_preparation: cache.stats.parser_build_time,
+                        scanner_preparation: cache.stats.scanner_build_time,
+                        analyzed_revisions: cache.stats.analyzed_revisions.clone(),
+                        retained_source_bytes: cache.retained_source_bytes(),
+                        retained_plan_count: cache.prepared_plan_count(),
+                        rss_bytes: process_rss_bytes(),
+                    });
+                    let _ = first_done_tx.send(());
+                    analysis.map(|analysis| AnalysisResult {
+                        analysis,
+                        ..AnalysisResult::default()
+                    })
+                }),
+            )
+            .unwrap();
+        build_started_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the large parser preparation starts on the worker");
+
+        // These are the same bounded mailbox operations performed by the UI. The
+        // grammar generator never holds either scheduler lock, so admission and
+        // coalescing must remain responsive while its plan is being constructed.
+        let admission_started = std::time::Instant::now();
+        let mut queued = Vec::new();
+        for index in 0..MAX_PENDING_ANALYSIS_SESSIONS {
+            let session = AnalysisWorker::with_executor(Arc::clone(&executor));
+            let label = format!("queued-{index}");
+            assert_eq!(
+                session
+                    .submit(
+                        index as u64 + 10,
+                        Box::new(move |_, _, revision| {
+                            Some(labeled_analysis_result(&format!("{label}@{revision}")))
+                        }),
+                    )
+                    .unwrap(),
+                AnalysisAdmission::Queued
+            );
+            queued.push(session);
+        }
+        let mut deferred = Vec::new();
+        for index in 0..3 {
+            let session = AnalysisWorker::with_executor(Arc::clone(&executor));
+            let label = format!("deferred-{index}");
+            assert_eq!(
+                session
+                    .submit(
+                        index as u64 + 20,
+                        Box::new(move |_, _, revision| {
+                            Some(labeled_analysis_result(&format!("{label}@{revision}")))
+                        }),
+                    )
+                    .unwrap(),
+                AnalysisAdmission::Deferred
+            );
+            deferred.push(session);
+        }
+        let mut admissions = Vec::new();
+        for revision in 2..=64 {
+            let latest_grammar = grammar.clone();
+            let latest_lexer = lexer.clone();
+            let latest_probes = Arc::clone(&probes);
+            admissions.push(active.submit(
+                revision,
+                Box::new(move |session, cache, actual_revision| {
+                    let started = std::time::Instant::now();
+                    let analysis = analyze_with_session(
+                        session,
+                        cache,
+                        actual_revision,
+                        &latest_grammar,
+                        &latest_lexer,
+                        " x",
+                    );
+                    latest_probes.lock().unwrap().push(Probe {
+                        revision: actual_revision,
+                        returned_analysis: analysis.is_some(),
+                        elapsed: started.elapsed(),
+                        parser_hits: cache.stats.parser_hits,
+                        parser_misses: cache.stats.parser_misses,
+                        scanner_hits: cache.stats.scanner_hits,
+                        scanner_misses: cache.stats.scanner_misses,
+                        parser_preparation: cache.stats.parser_build_time,
+                        scanner_preparation: cache.stats.scanner_build_time,
+                        analyzed_revisions: cache.stats.analyzed_revisions.clone(),
+                        retained_source_bytes: cache.retained_source_bytes(),
+                        retained_plan_count: cache.prepared_plan_count(),
+                        rss_bytes: process_rss_bytes(),
+                    });
+                    let analysis = analysis?;
+                    Some(AnalysisResult {
+                        analysis,
+                        ..AnalysisResult::default()
+                    })
+                }),
+            ));
+        }
+        let admission_elapsed = admission_started.elapsed();
+        let latest_accepted_at = std::time::Instant::now();
+        assert!(admissions
+            .into_iter()
+            .all(|result| { matches!(result, Ok(AnalysisAdmission::Deferred)) }));
+        assert_eq!(
+            executor.queued_session_count(),
+            MAX_PENDING_ANALYSIS_SESSIONS
+        );
+        assert_eq!(
+            executor.deferred_session_count(),
+            MAX_DEFERRED_ANALYSIS_SESSIONS
+        );
+        {
+            let state = active.session.state.lock().unwrap();
+            assert!(!state.queued && state.deferred);
+            assert_eq!(
+                state.pending.as_ref().map(|request| request.revision),
+                Some(64)
+            );
+        }
+        let first_finished_during_admission = match first_done_rx.try_recv() {
+            Ok(()) => true,
+            Err(mpsc::TryRecvError::Empty) => false,
+            Err(mpsc::TryRecvError::Disconnected) => panic!("active probe disconnected"),
+        };
+        assert!(
+            !first_finished_during_admission,
+            "all admissions must complete while the measured parser build is still active"
+        );
+
+        let surplus = AnalysisWorker::with_executor(Arc::clone(&executor));
+        let refusal = surplus
+            .submit(
+                99,
+                Box::new(|_, _, _| Some(labeled_analysis_result("surplus"))),
+            )
+            .expect_err("work beyond both bounded registries is visibly refused");
+        assert!(refusal.contains("4 queued + 4 deferred"));
+        assert!(surplus.session.state.lock().unwrap().pending.is_none());
+
+        let (revision, result) = active
+            .wait_for_result_timeout(Duration::from_secs(60))
+            .expect("the coalesced latest snapshot eventually runs without another edit");
+        let latest_to_result = latest_accepted_at.elapsed();
+        assert_eq!(revision, 64);
+        assert_eq!(result.analysis.diagnostic, None);
+        assert!(active.take_latest_result().is_none());
+        assert_eq!(first_done_rx.try_recv(), Ok(()));
+        for (index, session) in queued.iter().enumerate() {
+            let (queued_revision, result) = session
+                .wait_for_result()
+                .expect("every admitted primary snapshot runs");
+            assert_eq!(queued_revision, index as u64 + 10);
+            assert_eq!(
+                analysis_result_label(&result),
+                format!("queued-{index}@{queued_revision}")
+            );
+        }
+        for (index, session) in deferred.iter().enumerate() {
+            let (deferred_revision, result) = session
+                .wait_for_result()
+                .expect("every admitted deferred snapshot runs automatically");
+            assert_eq!(deferred_revision, index as u64 + 20);
+            assert_eq!(
+                analysis_result_label(&result),
+                format!("deferred-{index}@{deferred_revision}")
+            );
+        }
+
+        let probes = probes.lock().unwrap().clone();
+        assert_eq!(
+            probes.len(),
+            2,
+            "only the active and latest snapshot ran analysis"
+        );
+        assert_eq!(probes[0].revision, 1);
+        assert!(
+            !probes[0].returned_analysis,
+            "the stale snapshot stops after generation"
+        );
+        assert_eq!(probes[0].parser_misses, 1);
+        assert_eq!(probes[0].scanner_hits, 0);
+        assert_eq!(probes[0].scanner_misses, 0);
+        assert_eq!(probes[1].revision, 64);
+        assert!(probes[1].returned_analysis);
+        assert_eq!(probes[1].parser_hits, 1);
+        assert_eq!(probes[1].parser_misses, 1);
+        assert_eq!(probes[1].scanner_hits, 0);
+        assert_eq!(probes[1].scanner_misses, 1);
+        assert_eq!(probes[1].analyzed_revisions, vec![1, 64]);
+        assert_eq!(probes[1].retained_plan_count, 2);
+        assert_eq!(probes[1].retained_source_bytes, grammar.len() + lexer.len());
+        assert!(admission_elapsed < probes[0].parser_preparation);
+
+        let shared = Arc::clone(&executor.shared);
+        drop(active);
+        drop(queued);
+        drop(deferred);
+        drop(surplus);
+        drop(executor);
+        shared.wait_for_thread_exit();
+        let rss_after_worker_drop = process_rss_bytes();
+        eprintln!(
+            "exploratory-under-load stale-to-latest probe: {RULES} rules / {} definition bytes; parser build={:?}, stale-task time={:?}, latest reanalysis={:?} (scanner prep={:?}), latest acceptance-to-result={latest_to_result:?}; 4 queued + 4 deferred admissions/coalescing (63 edits) took {admission_elapsed:?} while build ran; executed analysis revisions={:?}; logical retention={} key bytes / {} plans; VmRSS before/parser-only/two-plans/after-worker-drop={rss_before:?}/{:?}/{:?}/{rss_after_worker_drop:?} (post-drop RSS may include allocator-retained pages)",
+            grammar.len() + lexer.len(),
+            probes[0].parser_preparation,
+            probes[0].elapsed,
+            probes[1].elapsed,
+            probes[1].scanner_preparation,
+            probes[1].analyzed_revisions,
+            probes[1].retained_source_bytes,
+            probes[1].retained_plan_count,
+            probes[0].rss_bytes,
+            probes[1].rss_bytes
+        );
     }
 
     #[test]
