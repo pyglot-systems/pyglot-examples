@@ -16,9 +16,10 @@ use pyglot::parser::{
 };
 use pyglot::pilot::token::TargetSpan;
 use pyglot::pilot::types::{NoTokenCause, TokenSource};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use structural_query::{
     EmbeddingId, PatternOccurrenceId, StructuralQueryStatus, StructuralQueryViewModel,
@@ -107,6 +108,338 @@ struct Analysis {
 struct AnalysisResult {
     analysis: Analysis,
     csharp_frontend: Option<Arc<CSharpFrontend>>,
+    worker_error: Option<String>,
+}
+
+type AnalysisTask =
+    Box<dyn FnOnce(&AnalysisSession, u64) -> Option<AnalysisResult> + Send + 'static>;
+
+struct AnalysisRequest {
+    revision: u64,
+    task: AnalysisTask,
+}
+
+// A session retains only its newest pending snapshot and one deliverable result.
+// `queued` tracks membership in the shared scheduler, not active execution; the
+// worker clears it before running a task so one newer request can queue behind it.
+#[derive(Default)]
+struct AnalysisSessionState {
+    latest_revision: u64,
+    pending: Option<AnalysisRequest>,
+    result: Option<(u64, AnalysisResult)>,
+    queued: bool,
+    disposed: bool,
+}
+
+struct AnalysisSession {
+    state: Mutex<AnalysisSessionState>,
+    result_ready: Condvar,
+}
+
+impl AnalysisSession {
+    fn is_current(&self, revision: u64) -> bool {
+        let state = self.state.lock().expect("analysis session lock poisoned");
+        !state.disposed && state.latest_revision == revision
+    }
+}
+
+const MAX_PENDING_ANALYSIS_SESSIONS: usize = 4;
+
+#[derive(Default)]
+struct AnalysisExecutorQueue {
+    sessions: VecDeque<Weak<AnalysisSession>>,
+    stopping: bool,
+    active_jobs: usize,
+    maximum_active_jobs: usize,
+    live_threads: usize,
+    maximum_live_threads: usize,
+}
+
+struct AnalysisExecutorShared {
+    queue: Mutex<AnalysisExecutorQueue>,
+    work_ready: Condvar,
+    thread_exited: Condvar,
+}
+
+/// One process-wide thread serves bounded per-Workbench mailboxes. The queue holds
+/// at most one weak session entry per pending Workbench; disposal removes that entry
+/// and clears both request and result state without waiting for an active analysis.
+struct AnalysisExecutor {
+    shared: Arc<AnalysisExecutorShared>,
+    _thread: JoinHandle<()>,
+}
+
+static GLOBAL_ANALYSIS_EXECUTOR: OnceLock<Result<Arc<AnalysisExecutor>, String>> = OnceLock::new();
+
+impl AnalysisExecutor {
+    fn new() -> Result<Self, String> {
+        let shared = Arc::new(AnalysisExecutorShared {
+            queue: Mutex::new(AnalysisExecutorQueue::default()),
+            work_ready: Condvar::new(),
+            thread_exited: Condvar::new(),
+        });
+        let worker_shared = Arc::clone(&shared);
+        let thread = thread::Builder::new()
+            .name("pyglot-source-analysis".into())
+            .spawn(move || run_analysis_executor(worker_shared))
+            .map_err(|error| format!("could not start source-analysis worker: {error}"))?;
+        Ok(Self {
+            shared,
+            _thread: thread,
+        })
+    }
+
+    fn submit(
+        &self,
+        session: &Arc<AnalysisSession>,
+        revision: u64,
+        task: AnalysisTask,
+    ) -> Result<(), String> {
+        // Lock order is queue then session everywhere a submission/disposal touches
+        // both. The worker releases the queue lock before taking a session lock.
+        let mut queue = self
+            .shared
+            .queue
+            .lock()
+            .expect("analysis queue lock poisoned");
+        let mut state = session
+            .state
+            .lock()
+            .expect("analysis session lock poisoned");
+        if queue.stopping || state.disposed {
+            return Err("source-analysis worker is shutting down".into());
+        }
+        state.latest_revision = revision;
+        state.result = None;
+        state.pending = Some(AnalysisRequest { revision, task });
+        if !state.queued {
+            if queue.sessions.len() >= MAX_PENDING_ANALYSIS_SESSIONS {
+                state.pending = None;
+                return Err(format!(
+                    "source-analysis queue is full ({MAX_PENDING_ANALYSIS_SESSIONS} pending sessions)"
+                ));
+            }
+            state.queued = true;
+            queue.sessions.push_back(Arc::downgrade(session));
+            self.shared.work_ready.notify_one();
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn queued_session_count(&self) -> usize {
+        self.shared
+            .queue
+            .lock()
+            .expect("analysis queue lock poisoned")
+            .sessions
+            .len()
+    }
+
+    #[cfg(test)]
+    fn metrics(&self) -> (usize, usize, usize) {
+        let queue = self
+            .shared
+            .queue
+            .lock()
+            .expect("analysis queue lock poisoned");
+        (
+            queue.live_threads,
+            queue.maximum_live_threads,
+            queue.maximum_active_jobs,
+        )
+    }
+}
+
+impl AnalysisExecutorShared {
+    #[cfg(test)]
+    fn wait_for_thread_exit(&self) {
+        let mut queue = self.queue.lock().expect("analysis queue lock poisoned");
+        while queue.live_threads != 0 {
+            queue = self
+                .thread_exited
+                .wait(queue)
+                .expect("analysis queue lock poisoned while waiting for worker exit");
+        }
+    }
+}
+
+impl Drop for AnalysisExecutor {
+    fn drop(&mut self) {
+        let mut queue = self
+            .shared
+            .queue
+            .lock()
+            .expect("analysis queue lock poisoned");
+        queue.stopping = true;
+        queue.sessions.clear();
+        drop(queue);
+        self.shared.work_ready.notify_all();
+    }
+}
+
+fn global_analysis_executor() -> Result<Arc<AnalysisExecutor>, String> {
+    match GLOBAL_ANALYSIS_EXECUTOR.get_or_init(|| AnalysisExecutor::new().map(Arc::new)) {
+        Ok(executor) => Ok(Arc::clone(executor)),
+        Err(error) => Err(error.clone()),
+    }
+}
+
+fn run_analysis_executor(shared: Arc<AnalysisExecutorShared>) {
+    {
+        let mut queue = shared.queue.lock().expect("analysis queue lock poisoned");
+        queue.live_threads += 1;
+        queue.maximum_live_threads = queue.maximum_live_threads.max(queue.live_threads);
+    }
+    loop {
+        let session = {
+            let mut queue = shared.queue.lock().expect("analysis queue lock poisoned");
+            loop {
+                if queue.stopping {
+                    queue.live_threads -= 1;
+                    shared.thread_exited.notify_all();
+                    return;
+                }
+                if let Some(session) = queue.sessions.pop_front() {
+                    break session;
+                }
+                queue = shared
+                    .work_ready
+                    .wait(queue)
+                    .expect("analysis queue lock poisoned while waiting");
+            }
+        };
+        let Some(session) = session.upgrade() else {
+            continue;
+        };
+        let request = {
+            let mut state = session
+                .state
+                .lock()
+                .expect("analysis session lock poisoned");
+            state.queued = false;
+            if state.disposed {
+                state.pending = None;
+                None
+            } else {
+                state.pending.take()
+            }
+        };
+        let Some(request) = request else {
+            continue;
+        };
+        let revision = request.revision;
+        {
+            let mut queue = shared.queue.lock().expect("analysis queue lock poisoned");
+            queue.active_jobs += 1;
+            queue.maximum_active_jobs = queue.maximum_active_jobs.max(queue.active_jobs);
+        }
+        let outcome = catch_unwind(AssertUnwindSafe(|| (request.task)(&session, revision)));
+        let result = match outcome {
+            Ok(result) => result,
+            Err(_) => Some(AnalysisResult {
+                worker_error: Some(
+                    "source-analysis worker panicked while analyzing a snapshot".into(),
+                ),
+                ..AnalysisResult::default()
+            }),
+        };
+        {
+            let mut queue = shared.queue.lock().expect("analysis queue lock poisoned");
+            queue.active_jobs -= 1;
+        }
+        if let Some(result) = result {
+            let mut state = session
+                .state
+                .lock()
+                .expect("analysis session lock poisoned");
+            if !state.disposed && state.latest_revision == revision {
+                state.result = Some((revision, result));
+                session.result_ready.notify_all();
+            }
+        }
+    }
+}
+
+/// A Workbench-owned mailbox in the process-wide fixed-capacity analysis executor.
+struct AnalysisWorker {
+    executor: Arc<AnalysisExecutor>,
+    session: Arc<AnalysisSession>,
+}
+
+impl AnalysisWorker {
+    fn new() -> Result<Self, String> {
+        Ok(Self::with_executor(global_analysis_executor()?))
+    }
+
+    fn with_executor(executor: Arc<AnalysisExecutor>) -> Self {
+        Self {
+            executor,
+            session: Arc::new(AnalysisSession {
+                state: Mutex::new(AnalysisSessionState::default()),
+                result_ready: Condvar::new(),
+            }),
+        }
+    }
+
+    fn submit(&self, revision: u64, task: AnalysisTask) -> Result<(), String> {
+        self.executor.submit(&self.session, revision, task)
+    }
+
+    fn take_latest_result(&self) -> Option<(u64, AnalysisResult)> {
+        self.session
+            .state
+            .lock()
+            .expect("analysis session lock poisoned")
+            .result
+            .take()
+    }
+
+    #[cfg(test)]
+    fn wait_for_result(&self) -> Option<(u64, AnalysisResult)> {
+        let state = self
+            .session
+            .state
+            .lock()
+            .expect("analysis session lock poisoned");
+        let (mut state, _) = self
+            .session
+            .result_ready
+            .wait_timeout_while(state, Duration::from_secs(5), |state| {
+                state.result.is_none() && !state.disposed
+            })
+            .expect("analysis session lock poisoned while waiting");
+        state.result.take()
+    }
+}
+
+impl Drop for AnalysisWorker {
+    fn drop(&mut self) {
+        let mut queue = self
+            .executor
+            .shared
+            .queue
+            .lock()
+            .expect("analysis queue lock poisoned");
+        let mut state = self
+            .session
+            .state
+            .lock()
+            .expect("analysis session lock poisoned");
+        state.disposed = true;
+        state.pending = None;
+        state.result = None;
+        state.queued = false;
+        queue.sessions.retain(|candidate| {
+            candidate
+                .upgrade()
+                .is_some_and(|queued| !Arc::ptr_eq(&queued, &self.session))
+        });
+        drop(state);
+        drop(queue);
+        self.session.result_ready.notify_all();
+        self.executor.shared.work_ready.notify_one();
+    }
 }
 
 /// Rebuilds the authored scanner/parser plans and observes one complete input.
@@ -429,16 +762,17 @@ struct Workbench {
     selected_csharp_navigation: Option<csharp_modernize::NavigationTarget>,
     revision: u64,
     analyzed_revision: u64,
-    sender: Sender<(u64, AnalysisResult)>,
-    receiver: Receiver<(u64, AnalysisResult)>,
+    analysis_worker: Option<AnalysisWorker>,
+    analysis_worker_error: Option<String>,
     pending: bool,
-    latest_revision: Arc<AtomicU64>,
 }
 
 impl Default for Workbench {
     fn default() -> Self {
-        let (sender, receiver) = mpsc::channel();
-        let latest_revision = Arc::new(AtomicU64::new(0));
+        let (analysis_worker, analysis_worker_error) = match AnalysisWorker::new() {
+            Ok(worker) => (Some(worker), None),
+            Err(error) => (None, Some(error)),
+        };
         let (csharp_examples, csharp_load_error) = match load_capability_examples() {
             Ok(examples) => (examples, None),
             Err(error) => (Vec::new(), Some(error)),
@@ -489,10 +823,9 @@ impl Default for Workbench {
             selected_csharp_navigation: None,
             revision: 0,
             analyzed_revision: u64::MAX,
-            sender,
-            receiver,
+            analysis_worker,
+            analysis_worker_error,
             pending: false,
-            latest_revision,
         };
         app.regenerate();
         app
@@ -788,26 +1121,18 @@ impl Workbench {
         self.selected_csharp_navigation = None;
         self.pending = true;
         let revision = self.revision;
-        self.latest_revision.store(revision, Ordering::Relaxed);
         self.sync_structural_worker();
-        let latest_revision = Arc::clone(&self.latest_revision);
         let grammar = self.grammar.clone();
         let lexer = self.lexer.clone();
         let input = self.input.clone();
         let mode = self.mode;
         let csharp_frontend = self.csharp_frontend.clone();
-        let sender = self.sender.clone();
-        std::thread::spawn(move || {
-            // Coalesce rapid edits before doing expensive plan construction. An
-            // already-running older job may finish, but its revision is rejected.
-            std::thread::sleep(Duration::from_millis(100));
-            if latest_revision.load(Ordering::Relaxed) != revision {
-                return;
-            }
+        let task: AnalysisTask = Box::new(move |session, request_revision| {
             let result = match mode {
                 WorkbenchMode::Grammar => AnalysisResult {
                     analysis: analyze(&grammar, &lexer, &input),
                     csharp_frontend: None,
+                    worker_error: None,
                 },
                 WorkbenchMode::CSharp if input.len() > MAX_CSHARP_INPUT_BYTES => {
                     AnalysisResult {
@@ -821,7 +1146,8 @@ impl Workbench {
                             }),
                             ..Analysis::default()
                         },
-                        csharp_frontend: csharp_frontend,
+                        csharp_frontend,
+                        worker_error: None,
                     }
                 }
                 WorkbenchMode::CSharp => {
@@ -831,8 +1157,8 @@ impl Workbench {
                     };
                     match frontend {
                         Ok(frontend) => {
-                            if latest_revision.load(Ordering::Relaxed) != revision {
-                                return;
+                            if !session.is_current(request_revision) {
+                                return None;
                             }
                             let csharp = analyze_csharp(&frontend, &input);
                             AnalysisResult {
@@ -841,6 +1167,7 @@ impl Workbench {
                                     ..Analysis::default()
                                 },
                                 csharp_frontend: Some(frontend),
+                                worker_error: None,
                             }
                         }
                         Err(error) => AnalysisResult {
@@ -853,51 +1180,73 @@ impl Workbench {
                                 ..Analysis::default()
                             },
                             csharp_frontend: None,
+                            worker_error: None,
                         },
                     }
                 }
             };
-            let _ = sender.send((revision, result));
+            Some(result)
         });
+        let submitted = match &self.analysis_worker {
+            Some(worker) => worker.submit(revision, task),
+            None => Err(self
+                .analysis_worker_error
+                .clone()
+                .unwrap_or_else(|| "source-analysis worker is unavailable".into())),
+        };
+        match submitted {
+            Ok(()) => self.analysis_worker_error = None,
+            Err(error) => {
+                self.pending = false;
+                self.analysis_worker_error = Some(error);
+            }
+        }
     }
 
     fn collect_analysis(&mut self) {
-        while let Ok((revision, result)) = self.receiver.try_recv() {
-            if result_matches_revision(revision, self.revision) {
-                let AnalysisResult {
-                    analysis,
-                    csharp_frontend,
-                } = result;
-                if csharp_frontend.is_some() {
-                    self.csharp_frontend = csharp_frontend;
-                }
-                self.expanded_tree_nodes = analysis
-                    .tree
-                    .as_ref()
-                    .map(|tree| {
-                        tree.nodes
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, node)| {
-                                node.kind == DerivNodeKind::Component && !node.children.is_empty()
-                            })
-                            .map(|(index, _)| index)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                self.csharp_highlights = analysis
-                    .csharp
-                    .as_ref()
-                    .map(csharp_highlights)
-                    .unwrap_or_default();
-                self.analysis = analysis;
-                self.tree_selection = None;
-                self.visible_graph = None;
-                self.pilot_matches = None;
-                self.analyzed_revision = revision;
-                self.pending = false;
-            }
+        let Some(worker) = &self.analysis_worker else {
+            return;
+        };
+        let Some((revision, result)) = worker.take_latest_result() else {
+            return;
+        };
+        if !result_matches_revision(revision, self.revision) {
+            return;
         }
+        let AnalysisResult {
+            analysis,
+            csharp_frontend,
+            worker_error,
+        } = result;
+        self.analysis_worker_error = worker_error;
+        if csharp_frontend.is_some() {
+            self.csharp_frontend = csharp_frontend;
+        }
+        self.expanded_tree_nodes = analysis
+            .tree
+            .as_ref()
+            .map(|tree| {
+                tree.nodes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, node)| {
+                        node.kind == DerivNodeKind::Component && !node.children.is_empty()
+                    })
+                    .map(|(index, _)| index)
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.csharp_highlights = analysis
+            .csharp
+            .as_ref()
+            .map(csharp_highlights)
+            .unwrap_or_default();
+        self.analysis = analysis;
+        self.tree_selection = None;
+        self.visible_graph = None;
+        self.pilot_matches = None;
+        self.analyzed_revision = revision;
+        self.pending = false;
     }
 
     fn select_event(&mut self, index: usize) {
@@ -2671,6 +3020,11 @@ impl eframe::App for Workbench {
             ui.separator();
             if self.pending {
                 ui.colored_label(egui::Color32::YELLOW, "Analyzing current source revision; previous results are not attributed to this source.");
+            } else if let Some(error) = &self.analysis_worker_error {
+                ui.colored_label(
+                    egui::Color32::LIGHT_RED,
+                    format!("Source analysis unavailable: {error}"),
+                );
             } else if self.mode == WorkbenchMode::CSharp {
                 if let Some(analysis) = self.analysis.csharp.as_ref() {
                     if let Some(message) = &analysis.input_limit {
@@ -3166,6 +3520,9 @@ fn main() -> eframe::Result {
 mod tests {
     use super::*;
     use pyglot::parser::ParserBuildError;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{mpsc, Barrier};
+    use std::time::Duration;
 
     #[test]
     fn real_parentheses_run_emits_spanned_tokens_and_postorder_reductions() {
@@ -3311,8 +3668,256 @@ mod tests {
         assert!(log.truncated);
     }
 
+    fn labeled_analysis_result(label: &str) -> AnalysisResult {
+        AnalysisResult {
+            analysis: Analysis {
+                diagnostic: Some(Diagnostic::Grammar(label.to_owned())),
+                ..Analysis::default()
+            },
+            ..AnalysisResult::default()
+        }
+    }
+
+    fn analysis_result_label(result: &AnalysisResult) -> &str {
+        match result.analysis.diagnostic.as_ref() {
+            Some(Diagnostic::Grammar(label)) => label,
+            other => panic!("expected a labeled test result, got {other:?}"),
+        }
+    }
+
     #[test]
-    fn stale_async_results_are_rejected_after_definition_changes() {
+    fn source_analysis_coalesces_edits_and_delivers_only_latest_on_one_worker() {
+        let executor = Arc::new(AnalysisExecutor::new().expect("start local test executor"));
+        let worker = AnalysisWorker::with_executor(Arc::clone(&executor));
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let executed = Arc::new(Mutex::new(Vec::new()));
+        let first_entered = Arc::clone(&entered);
+        let first_release = Arc::clone(&release);
+        let first_executed = Arc::clone(&executed);
+        worker
+            .submit(
+                1,
+                Box::new(move |_, revision| {
+                    first_executed.lock().unwrap().push(revision);
+                    first_entered.wait();
+                    first_release.wait();
+                    Some(labeled_analysis_result(&format!("revision-{revision}")))
+                }),
+            )
+            .unwrap();
+        entered.wait();
+
+        let mut later_submissions = Vec::new();
+        for revision in 2..=64 {
+            let executed = Arc::clone(&executed);
+            later_submissions.push(worker.submit(
+                revision,
+                Box::new(move |_, actual_revision| {
+                    executed.lock().unwrap().push(actual_revision);
+                    Some(labeled_analysis_result(&format!(
+                        "revision-{actual_revision}"
+                    )))
+                }),
+            ));
+        }
+        let queued_sessions = executor.queued_session_count();
+        let queued_revision = worker
+            .session
+            .state
+            .lock()
+            .unwrap()
+            .pending
+            .as_ref()
+            .map(|request| request.revision);
+
+        release.wait();
+        let (revision, result) = worker
+            .wait_for_result()
+            .expect("latest result is delivered");
+        assert_eq!(queued_sessions, 1);
+        assert_eq!(queued_revision, Some(64));
+        assert!(later_submissions
+            .into_iter()
+            .all(|submission| submission.is_ok()));
+        assert_eq!(revision, 64);
+        assert_eq!(analysis_result_label(&result), "revision-64");
+        assert_eq!(*executed.lock().unwrap(), vec![1, 64]);
+        let (live_threads, max_live_threads, max_active_jobs) = executor.metrics();
+        assert_eq!(live_threads, 1);
+        assert_eq!(max_live_threads, 1);
+        assert_eq!(max_active_jobs, 1);
+
+        let shared = Arc::clone(&executor.shared);
+        drop(worker);
+        drop(executor);
+        shared.wait_for_thread_exit();
+    }
+
+    #[test]
+    fn analysis_queue_has_a_fixed_session_bound_and_disposal_clears_entries() {
+        let executor = Arc::new(AnalysisExecutor::new().expect("start local test executor"));
+        let active = AnalysisWorker::with_executor(Arc::clone(&executor));
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let job_entered = Arc::clone(&entered);
+        let job_release = Arc::clone(&release);
+        active
+            .submit(
+                1,
+                Box::new(move |_, revision| {
+                    job_entered.wait();
+                    job_release.wait();
+                    Some(labeled_analysis_result(&format!("active-{revision}")))
+                }),
+            )
+            .unwrap();
+        entered.wait();
+
+        let mut queued = Vec::new();
+        let mut enqueue_results = Vec::new();
+        for revision in 0..MAX_PENDING_ANALYSIS_SESSIONS {
+            let worker = AnalysisWorker::with_executor(Arc::clone(&executor));
+            enqueue_results.push(worker.submit(
+                revision as u64,
+                Box::new(move |_, _| Some(labeled_analysis_result("queued"))),
+            ));
+            queued.push(worker);
+        }
+        let queue_at_bound = executor.queued_session_count();
+
+        let refused = AnalysisWorker::with_executor(Arc::clone(&executor));
+        let refused_submit = refused.submit(
+            99,
+            Box::new(|_, _| Some(labeled_analysis_result("must-not-be-retained"))),
+        );
+        let refused_has_no_retained_work = {
+            let state = refused.session.state.lock().unwrap();
+            state.pending.is_none() && state.result.is_none()
+        };
+
+        drop(queued);
+        let queue_after_disposal = executor.queued_session_count();
+        release.wait();
+        let active_result = active.wait_for_result();
+        assert_eq!(queue_at_bound, MAX_PENDING_ANALYSIS_SESSIONS);
+        assert!(enqueue_results.into_iter().all(|result| result.is_ok()));
+        let error = refused_submit.expect_err("executor refuses work beyond its fixed queue bound");
+        assert!(error.contains(&MAX_PENDING_ANALYSIS_SESSIONS.to_string()));
+        assert!(refused_has_no_retained_work);
+        assert_eq!(queue_after_disposal, 0);
+        let (revision, result) = active_result.expect("active current result arrives");
+        assert_eq!(revision, 1);
+        assert_eq!(analysis_result_label(&result), "active-1");
+
+        let shared = Arc::clone(&executor.shared);
+        drop(active);
+        drop(refused);
+        drop(executor);
+        shared.wait_for_thread_exit();
+    }
+
+    #[test]
+    fn disposed_session_discards_inflight_result_and_new_session_gets_only_its_own() {
+        let executor = Arc::new(AnalysisExecutor::new().expect("start local test executor"));
+        let old = AnalysisWorker::with_executor(Arc::clone(&executor));
+        let old_session = Arc::downgrade(&old.session);
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let job_entered = Arc::clone(&entered);
+        let job_release = Arc::clone(&release);
+        old.submit(
+            1,
+            Box::new(move |_, _| {
+                job_entered.wait();
+                job_release.wait();
+                Some(labeled_analysis_result("disposed-session"))
+            }),
+        )
+        .unwrap();
+        entered.wait();
+
+        let stale_pending_runs = Arc::new(AtomicUsize::new(0));
+        let stale_pending_count = Arc::clone(&stale_pending_runs);
+        let old_pending_submit = old.submit(
+            2,
+            Box::new(move |_, _| {
+                stale_pending_count.fetch_add(1, Ordering::SeqCst);
+                Some(labeled_analysis_result("disposed-pending"))
+            }),
+        );
+        let queue_before_disposal = executor.queued_session_count();
+
+        let (dropped_tx, dropped_rx) = mpsc::channel();
+        let dropper = thread::spawn(move || {
+            drop(old);
+            dropped_tx.send(()).unwrap();
+        });
+        // The timeout only converts a blocking-drop regression into a test failure;
+        // the barrier, not elapsed time, controls the in-flight analysis.
+        let dropped_without_waiting = dropped_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+        if !dropped_without_waiting {
+            release.wait();
+            dropper.join().unwrap();
+            panic!("disposing a Workbench session waited for active analysis");
+        }
+        let old_session_retained_while_active = old_session.upgrade().is_some();
+        let queue_after_disposal = executor.queued_session_count();
+
+        let current = AnalysisWorker::with_executor(Arc::clone(&executor));
+        let current_submitted = current
+            .submit(
+                7,
+                Box::new(|_, _| Some(labeled_analysis_result("new-session"))),
+            )
+            .is_ok();
+        let queue_after_new_submission = executor.queued_session_count();
+        release.wait();
+        let current_result = if current_submitted {
+            current.wait_for_result()
+        } else {
+            None
+        };
+        dropper.join().unwrap();
+        assert!(old_pending_submit.is_ok());
+        assert_eq!(queue_before_disposal, 1);
+        assert!(old_session_retained_while_active);
+        assert_eq!(queue_after_disposal, 0);
+        assert!(current_submitted);
+        assert_eq!(queue_after_new_submission, 1);
+        let (revision, result) =
+            current_result.expect("new session receives its own current result");
+        assert_eq!(revision, 7);
+        assert_eq!(analysis_result_label(&result), "new-session");
+        assert_eq!(stale_pending_runs.load(Ordering::SeqCst), 0);
+        assert!(
+            old_session.upgrade().is_none(),
+            "disposed mailbox is released after the job exits"
+        );
+        assert_eq!(executor.queued_session_count(), 0);
+        let (live_threads, max_live_threads, max_active_jobs) = executor.metrics();
+        assert_eq!(live_threads, 1);
+        assert_eq!(max_live_threads, 1);
+        assert_eq!(max_active_jobs, 1);
+
+        let shared = Arc::clone(&executor.shared);
+        drop(current);
+        drop(executor);
+        shared.wait_for_thread_exit();
+    }
+
+    #[test]
+    fn global_analysis_executor_is_singleton_across_workbench_lifetimes() {
+        let first = global_analysis_executor().expect("global executor starts");
+        let second = global_analysis_executor().expect("global executor is reused");
+        assert!(Arc::ptr_eq(&first, &second));
+        let first_session = AnalysisWorker::with_executor(Arc::clone(&first));
+        let next_session = AnalysisWorker::with_executor(Arc::clone(&second));
+        assert!(Arc::ptr_eq(&first_session.executor, &next_session.executor));
+    }
+
+    #[test]
+    fn revision_guard_rejects_mismatched_result_tags() {
         assert!(!result_matches_revision(4, 5));
         assert!(result_matches_revision(5, 5));
     }
