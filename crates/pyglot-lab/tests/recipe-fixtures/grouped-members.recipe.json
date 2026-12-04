@@ -1,0 +1,42 @@
+{
+  "format": "pyglot-search-recipe",
+  "format_version": 1,
+  "id": "json.members",
+  "version": 1,
+  "language": "json",
+  "limits": {
+    "result_limit": 32,
+    "work_limit": 20000
+  },
+  "rules": [
+    {
+      "id": "numeric-member-pairs",
+      "query_revision": 1,
+      "message": "Find each numeric JSON member with its key.",
+      "severity": "info",
+      "evidence": "syntactic_pattern_only",
+      "source": {
+        "kind": "structural_query_v1",
+        "query": "(component:Member (terminal:STRING) @key (component:Value (terminal:NUMBER)) @value)"
+      },
+      "captures": [
+        { "name": "key", "min": 1, "max": 1 },
+        { "name": "value", "min": 1, "max": 1 }
+      ]
+    },
+    {
+      "id": "ordered-member-pairs",
+      "query_revision": 2,
+      "message": "Find ordered pairs of immediate object members.",
+      "severity": "info",
+      "evidence": "syntactic_pattern_only",
+      "source": {
+        "kind": "structural_query_v1",
+        "query": "(component:Members (component:Member) @item (component:Member) @item)"
+      },
+      "captures": [
+        { "name": "item", "min": 2, "max": 2 }
+      ]
+    }
+  ]
+}

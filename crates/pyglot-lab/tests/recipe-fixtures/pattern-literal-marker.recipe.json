@@ -1,0 +1,23 @@
+{
+  "format": "pyglot-search-recipe",
+  "format_version": 1,
+  "id": "json.pattern-literal-marker",
+  "version": 1,
+  "language": "json",
+  "rules": [
+    {
+      "id": "literal-marker-key",
+      "query_revision": 1,
+      "message": "Match a literal key that resembles a typed-hole marker.",
+      "severity": "info",
+      "evidence": "syntactic_pattern_only",
+      "source": {
+        "kind": "bounded_json_pattern_v1",
+        "pattern": "{ \"$${key:terminal:STRING}\": ${value:component:Value} }"
+      },
+      "captures": [
+        { "name": "value", "min": 1, "max": 1 }
+      ]
+    }
+  ]
+}

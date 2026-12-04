@@ -1,0 +1,24 @@
+{
+  "format": "pyglot-search-recipe",
+  "format_version": 1,
+  "id": "json.pattern-member",
+  "version": 1,
+  "language": "json",
+  "rules": [
+    {
+      "id": "typed-member-hole",
+      "query_revision": 1,
+      "message": "Match one JSON member with typed key and value holes.",
+      "severity": "info",
+      "evidence": "syntactic_pattern_only",
+      "source": {
+        "kind": "bounded_json_pattern_v1",
+        "pattern": "{ \"${key:terminal:STRING}\": ${value:component:Value} }"
+      },
+      "captures": [
+        { "name": "key", "min": 1, "max": 1 },
+        { "name": "value", "min": 1, "max": 1 }
+      ]
+    }
+  ]
+}
