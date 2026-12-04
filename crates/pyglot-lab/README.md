@@ -43,6 +43,8 @@ Use `--query-file FILE` to maintain a query separately; `#` starts a line commen
 
 A guard rejection means a uniquely bound capture failed its closed predicate. A guard-unavailable result means required binding/contract or guard evidence is missing; it is distinct from a no-match result, where there is no embedding to guard. Each proposed edit is reparsed independently, then the combined per-document batch is checked atomically; conflicts reject the whole batch. Previews never write input files and establish syntax only, not semantic equivalence.
 
+The future shared `CheckedEdit` extraction is gated on two independent consumers: recipe previews are consumer #1; task-115's `grammar_self` rename is consumer #2.
+
 The `bounded_json_pattern_v1` experiment supports a typed JSON member (`STRING` key hole or string-key literal, with a `Value` hole) and a whole `Members` list hole with explicit finite cardinality `1..=8`. Other scalar hole types, nested/array shapes, zero/unbounded/partial/multiple list holes, literal value constraints, and implicit repeated-hole equality are rejected. Repeated labels group capture occurrences but do not compare their values. See the tutorial for fixtures and exact syntax.
 
 ## Reproducible corpus runner
