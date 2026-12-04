@@ -3755,6 +3755,56 @@ mod tests {
     }
 
     #[test]
+    fn panicking_analysis_task_reports_error_and_worker_recovers_for_next_request() {
+        let executor = Arc::new(AnalysisExecutor::new().expect("start local test executor"));
+        let worker = AnalysisWorker::with_executor(Arc::clone(&executor));
+        worker
+            .submit(
+                1,
+                Box::new(|_, _| panic!("intentional analysis task panic")),
+            )
+            .unwrap();
+
+        let (revision, panic_result) = worker
+            .wait_for_result()
+            .expect("panic is converted into a result");
+        assert_eq!(revision, 1);
+        assert_eq!(
+            panic_result.worker_error.as_deref(),
+            Some("source-analysis worker panicked while analyzing a snapshot")
+        );
+        {
+            let queue = executor.shared.queue.lock().unwrap();
+            assert_eq!(queue.active_jobs, 0, "panic releases the active job slot");
+            assert!(queue.sessions.is_empty());
+        }
+
+        worker
+            .submit(
+                2,
+                Box::new(|_, revision| {
+                    Some(labeled_analysis_result(&format!("revision-{revision}")))
+                }),
+            )
+            .unwrap();
+        let (revision, result) = worker
+            .wait_for_result()
+            .expect("the same worker delivers the next successful request");
+        assert_eq!(revision, 2);
+        assert_eq!(analysis_result_label(&result), "revision-2");
+        assert_eq!(result.worker_error, None);
+        let (live_threads, max_live_threads, max_active_jobs) = executor.metrics();
+        assert_eq!(live_threads, 1);
+        assert_eq!(max_live_threads, 1);
+        assert_eq!(max_active_jobs, 1);
+
+        let shared = Arc::clone(&executor.shared);
+        drop(worker);
+        drop(executor);
+        shared.wait_for_thread_exit();
+    }
+
+    #[test]
     fn analysis_queue_has_a_fixed_session_bound_and_disposal_clears_entries() {
         let executor = Arc::new(AnalysisExecutor::new().expect("start local test executor"));
         let active = AnalysisWorker::with_executor(Arc::clone(&executor));
