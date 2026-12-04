@@ -154,7 +154,7 @@ fn did_open(stdin: &mut impl Write, path: &Path, text: &str) -> String {
             "method": "textDocument/didOpen",
             "params": { "textDocument": {
                 "uri": uri,
-                "languageId": "cs",
+                "languageId": "csharp",
                 "version": 1,
                 "text": text
             } }

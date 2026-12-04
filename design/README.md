@@ -19,6 +19,7 @@ The scripts require the exact Typst version and pin package versions in the sour
 ## Source files and claims
 
 - `visualizer-concept.typ`: illustrative UI composition. It is not a screenshot or generated parser state graph.
+- `grammar-navigation-architecture.typ`: source-backed architecture boundary for the shared Rust grammar-description symbol index and editor adapters. It is not a runtime trace or a claim that either editor builds a second index.
 - `observed-derivation.typ`: actual event order captured from the pinned Pyglot parser over the nested-parentheses fixture. Its numbered nodes are timeline positions, not parser states.
 - `representation-boundaries.typ`: actual public consumer lifecycle and the fields intentionally omitted from the source observer.
 - `cetz-layout-study.typ`: hand-authored procedural layout comparison; not generated output.

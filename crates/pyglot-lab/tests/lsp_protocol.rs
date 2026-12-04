@@ -209,6 +209,21 @@ fn request(stdin: &mut impl Write, id: i64, method: &str, params: Value) {
     );
 }
 
+fn position_of(source: &str, needle: &str, occurrence: usize) -> Value {
+    let byte = source
+        .match_indices(needle)
+        .nth(occurrence)
+        .expect("source contains requested token")
+        .0;
+    let prefix = &source[..byte];
+    let line = prefix.bytes().filter(|value| *value == b'\n').count() as u32;
+    let line_start = prefix.rfind('\n').map_or(0, |index| index + 1);
+    json!({
+        "line": line,
+        "character": source[line_start..byte].encode_utf16().count() as u32
+    })
+}
+
 #[test]
 fn persistent_server_handles_multiple_languages_and_live_edits() {
     let _test_guard = LSP_TEST_LOCK
@@ -259,17 +274,121 @@ fn persistent_server_handles_multiple_languages_and_live_edits() {
     let grammar_path = root.join("crates/pyglot-lab/grammars/json.pyglot");
     let lexer_path = root.join("crates/pyglot-lab/grammars/json.lex");
     let input_path = root.join("crates/pyglot-lab/fixtures/editor-example.json");
-    let grammar_uri = did_open(
+    let grammar_source = std::fs::read_to_string(&grammar_path).unwrap();
+    let lexer_source = std::fs::read_to_string(&lexer_path).unwrap();
+    let grammar_uri = did_open(&mut stdin, &grammar_path, "pyglot", grammar_source.clone());
+    let lexer_uri = did_open(&mut stdin, &lexer_path, "pyglotlex", lexer_source.clone());
+
+    request(
         &mut stdin,
-        &grammar_path,
-        "pyglot",
-        std::fs::read_to_string(&grammar_path).unwrap(),
+        20,
+        "textDocument/definition",
+        json!({
+            "textDocument": {"uri": grammar_uri},
+            "position": position_of(&grammar_source, "Object", 0)
+        }),
     );
-    let lexer_uri = did_open(
+    let object_definition =
+        receive_until(&messages, |message| message.get("id") == Some(&json!(20)));
+    assert_eq!(object_definition["result"][0]["range"]["start"]["line"], 16);
+    assert_eq!(
+        object_definition["result"][0]["range"]["start"]["character"],
+        0
+    );
+
+    request(
         &mut stdin,
-        &lexer_path,
-        "pyglotlex",
-        std::fs::read_to_string(&lexer_path).unwrap(),
+        21,
+        "textDocument/references",
+        json!({
+            "textDocument": {"uri": grammar_uri},
+            "position": position_of(&grammar_source, "Object", 0),
+            "context": {"includeDeclaration": true}
+        }),
+    );
+    let object_references =
+        receive_until(&messages, |message| message.get("id") == Some(&json!(21)));
+    assert_eq!(object_references["result"].as_array().unwrap().len(), 2);
+
+    request(
+        &mut stdin,
+        22,
+        "textDocument/hover",
+        json!({
+            "textDocument": {"uri": grammar_uri},
+            "position": position_of(&grammar_source, "Object", 0)
+        }),
+    );
+    let object_hover = receive_until(&messages, |message| message.get("id") == Some(&json!(22)));
+    assert!(object_hover["result"]["contents"]["value"]
+        .as_str()
+        .unwrap()
+        .contains("grammar component"));
+
+    request(
+        &mut stdin,
+        23,
+        "textDocument/prepareRename",
+        json!({
+            "textDocument": {"uri": grammar_uri},
+            "position": position_of(&grammar_source, "Object", 0)
+        }),
+    );
+    let prepared_rename = receive_until(&messages, |message| message.get("id") == Some(&json!(23)));
+    assert_eq!(prepared_rename["result"]["placeholder"], "Object");
+
+    request(
+        &mut stdin,
+        24,
+        "textDocument/rename",
+        json!({
+            "textDocument": {"uri": grammar_uri},
+            "position": position_of(&grammar_source, "Object", 0),
+            "newName": "Map"
+        }),
+    );
+    let object_rename = receive_until(&messages, |message| message.get("id") == Some(&json!(24)));
+    assert_eq!(
+        object_rename["result"]["documentChanges"][0]["textDocument"]["version"],
+        1
+    );
+    assert_eq!(
+        object_rename["result"]["documentChanges"][0]["edits"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    request(
+        &mut stdin,
+        25,
+        "textDocument/rename",
+        json!({
+            "textDocument": {"uri": grammar_uri},
+            "position": position_of(&grammar_source, "Object", 0),
+            "newName": "Value"
+        }),
+    );
+    let collision_rename =
+        receive_until(&messages, |message| message.get("id") == Some(&json!(25)));
+    assert!(collision_rename["result"].is_null());
+
+    request(
+        &mut stdin,
+        26,
+        "textDocument/definition",
+        json!({
+            "textDocument": {"uri": lexer_uri},
+            "position": position_of(&lexer_source, "STRING", 1)
+        }),
+    );
+    let emitted_terminal_definition =
+        receive_until(&messages, |message| message.get("id") == Some(&json!(26)));
+    assert_eq!(emitted_terminal_definition["result"][0]["uri"], grammar_uri);
+    assert_eq!(
+        emitted_terminal_definition["result"][0]["range"]["start"]["line"],
+        7
     );
     let input_uri = did_open(
         &mut stdin,
@@ -387,6 +506,7 @@ fn persistent_server_handles_multiple_languages_and_live_edits() {
     );
     let lexer_tokens = receive_until(&messages, |message| message.get("id") == Some(&json!(7)));
     assert!(has_token_type(&lexer_tokens, "regexp"));
+    assert!(has_token_type(&lexer_tokens, "operator"));
     assert!(has_token_type(&lexer_tokens, "comment"));
 
     let external_grammar_uri = did_open(
@@ -493,7 +613,8 @@ fn persistent_server_handles_multiple_languages_and_live_edits() {
                 .is_some_and(Vec::is_empty)
     });
 
-    did_change(&mut stdin, &grammar_uri, 2, "axiom Value\nValue =\n@");
+    let incomplete_grammar = "axiom Value\nValue =\n@";
+    did_change(&mut stdin, &grammar_uri, 2, incomplete_grammar);
     let grammar_error = receive_until(&messages, |message| {
         message["method"] == "textDocument/publishDiagnostics"
             && message["params"]["uri"] == grammar_uri
@@ -509,6 +630,18 @@ fn persistent_server_handles_multiple_languages_and_live_edits() {
     assert!(grammar_diagnostics
         .iter()
         .any(|diagnostic| diagnostic["code"] == "lexical_failure"));
+    request(
+        &mut stdin,
+        30,
+        "textDocument/definition",
+        json!({
+            "textDocument": {"uri": grammar_uri},
+            "position": position_of(incomplete_grammar, "Value", 0)
+        }),
+    );
+    let incomplete_definition =
+        receive_until(&messages, |message| message.get("id") == Some(&json!(30)));
+    assert!(incomplete_definition["result"].is_null());
     request(
         &mut stdin,
         8,
