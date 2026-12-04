@@ -72,6 +72,21 @@ fn report(output: &Output) -> serde_json::Value {
     })
 }
 
+fn recipe_error(output: &Output, expected_kind: &str) -> serde_json::Value {
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let error = report(output);
+    assert_eq!(error["protocol"], 2);
+    assert_eq!(error["mode"], "search_recipe");
+    assert_eq!(error["ok"], false);
+    assert_eq!(error["kind"], expected_kind);
+    error
+}
+
 #[test]
 fn recipe_results_keep_capture_pairs_and_repeated_labels_within_each_embedding() {
     let output = run(
@@ -344,6 +359,96 @@ fn overlapping_individually_valid_edits_reject_the_whole_batch() {
     assert_eq!(
         std::fs::read_to_string("fixtures/editor-example.json").unwrap(),
         original
+    );
+}
+
+#[test]
+fn unknown_source_kind_discriminator_is_rejected_fail_closed() {
+    let output = run(
+        "tests/recipe-fixtures/unknown-source-kind.recipe.json",
+        DUPLICATES,
+    );
+    let error = recipe_error(&output, "recipe_format");
+    assert!(error["message"]
+        .as_str()
+        .unwrap()
+        .contains("unknown variant"));
+}
+
+#[test]
+fn malformed_recipe_and_input_documents_are_protocol_errors() {
+    let malformed_recipe = run("tests/recipe-fixtures/malformed.recipe.json", DUPLICATES);
+    recipe_error(&malformed_recipe, "recipe_format");
+
+    let malformed_input = run(
+        "tests/recipe-fixtures/no-null.recipe.json",
+        "tests/recipe-fixtures/malformed-input.json",
+    );
+    recipe_error(&malformed_input, "unexpected_token");
+}
+
+#[test]
+fn query_schema_mismatch_is_not_reported_as_a_non_match() {
+    let output = run(
+        "tests/recipe-fixtures/schema-mismatch.recipe.json",
+        DUPLICATES,
+    );
+    let error = recipe_error(&output, "recipe_query_schema");
+    assert!(error["message"]
+        .as_str()
+        .unwrap()
+        .contains("DefinitelyNotAJsonKind"));
+}
+
+#[test]
+fn guard_unavailable_is_distinct_from_rejection_and_no_match() {
+    let unavailable = run(
+        "tests/recipe-fixtures/guard-unavailable.recipe.json",
+        DUPLICATES,
+    );
+    assert!(unavailable.status.success());
+    let unavailable = report(&unavailable);
+    let unavailable_rule = &unavailable["documents"][0]["rules"][0];
+    assert_eq!(unavailable_rule["match_count"], 3);
+    for matched in unavailable_rule["matches"].as_array().unwrap() {
+        assert_eq!(matched["capture_contract"]["status"], "violated");
+        assert_eq!(matched["transformation"]["status"], "guard_unavailable");
+        assert!(matched["transformation"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("capture contract did not pass"));
+        assert_ne!(matched["transformation"]["status"], "guard_rejected");
+    }
+    assert_eq!(
+        unavailable["documents"][0]["transformation_batch"]["status"],
+        "no_edits"
+    );
+
+    let rejected = run(
+        "tests/recipe-fixtures/rename-key.recipe.json",
+        "fixtures/editor-example.json",
+    );
+    let rejected = report(&rejected);
+    assert!(rejected["documents"][0]["rules"][0]["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|matched| matched["transformation"]["status"] == "guard_rejected"));
+
+    let no_match = run(
+        "tests/recipe-fixtures/no-null.recipe.json",
+        "tests/recipe-fixtures/no-null.json",
+    );
+    assert_eq!(no_match.status.code(), Some(1));
+    let no_match = report(&no_match);
+    assert_eq!(no_match["match_count"], 0);
+    assert!(no_match["documents"][0]["rules"][0]["matches"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert_ne!(
+        unavailable_rule["matches"][0]["transformation"]["status"],
+        "guard_rejected"
     );
 }
 
