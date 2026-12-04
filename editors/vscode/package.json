@@ -72,7 +72,8 @@
     "watch": "tsc -w -p ./",
     "smoke": "node ./scripts/smoke.mjs",
     "test:manifest": "node ./scripts/test-manifest.mjs",
-    "test": "npm run compile && npm run test:manifest && npm run smoke",
+    "test:custom-smoke": "node ./scripts/test-custom-smoke.mjs",
+    "test": "npm run compile && npm run test:manifest && npm run test:custom-smoke && npm run smoke",
     "vscode:prepublish": "npm run compile"
   },
   "dependencies": {

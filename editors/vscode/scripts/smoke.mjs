@@ -6,9 +6,12 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const extensionDirectory = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const workspaceRoot = path.resolve(extensionDirectory, "../..");
 const configuredBinary = process.env.PYGLOT_LSP_BIN;
+const manifestPath = process.env.PYGLOT_SMOKE_MANIFEST ?? "crates/pyglot-lab/languages.json";
+const documentExtension = process.env.PYGLOT_SMOKE_EXTENSION ?? "json";
+const languageId = process.env.PYGLOT_SMOKE_LANGUAGE_ID ?? "json";
 const command = configuredBinary ? path.resolve(workspaceRoot, configuredBinary) : "cargo";
 const args = configuredBinary
-  ? ["--root", workspaceRoot, "--manifest", "crates/pyglot-lab/languages.json"]
+  ? ["--root", workspaceRoot, "--manifest", manifestPath]
   : [
       "run",
       "--quiet",
@@ -23,7 +26,7 @@ const args = configuredBinary
       "--root",
       workspaceRoot,
       "--manifest",
-      "crates/pyglot-lab/languages.json"
+      manifestPath
     ];
 
 class LspFrames {
@@ -121,7 +124,7 @@ const exited = new Promise((resolve, reject) => {
 });
 
 try {
-  const documentUri = pathToFileURL("/tmp/pyglot-vscode-smoke.json").toString();
+  const documentUri = pathToFileURL(`/tmp/pyglot-vscode-smoke.${documentExtension}`).toString();
   send(child, {
     jsonrpc: "2.0",
     id: 1,
@@ -153,7 +156,7 @@ try {
     params: {
       textDocument: {
         uri: documentUri,
-        languageId: "json",
+        languageId,
         version: 1,
         text: '{"x": }'
       }
