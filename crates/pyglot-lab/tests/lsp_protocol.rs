@@ -748,6 +748,115 @@ fn persistent_server_handles_multiple_languages_and_live_edits() {
     let paren_symbols = receive_until(&messages, |message| message.get("id") == Some(&json!(4)));
     assert_eq!(paren_symbols["result"][0]["name"], "Document");
 
+    // Duplicate declarations have no resolved identity, but their names remain occupied for
+    // collision checks and their ambiguity diagnostics must not be hidden with those identities.
+    let rule_start = grammar_source.find("Value =").unwrap();
+    let mut ambiguous_grammar = grammar_source[..rule_start].to_owned();
+    ambiguous_grammar.push_str("terminal DuplicateTerminal\nterminal DuplicateTerminal\n");
+    ambiguous_grammar.push_str(&grammar_source[rule_start..]);
+    ambiguous_grammar.push_str(
+        "\nDuplicateComponent = Value\nDuplicateComponent = Value\nUseDuplicateTerminal = DuplicateTerminal\nUseDuplicateComponent = DuplicateComponent\n",
+    );
+    let ambiguous_lexer = format!(
+        "{lexer_source}\nDuplicateRule = \"x\" -> STRING\nDuplicateRule = \"y\" -> STRING\n"
+    );
+    did_change(&mut stdin, &grammar_uri, 4, &ambiguous_grammar);
+    did_change(&mut stdin, &lexer_uri, 4, &ambiguous_lexer);
+
+    let grammar_duplicate_diagnostics = receive_until(&messages, |message| {
+        message["method"] == "textDocument/publishDiagnostics"
+            && message["params"]["uri"] == grammar_uri
+            && message["params"]["diagnostics"]
+                .as_array()
+                .is_some_and(|diagnostics| {
+                    diagnostics.iter().any(|diagnostic| {
+                        diagnostic["code"] == "symbol_duplicate"
+                            && diagnostic["message"]
+                                .as_str()
+                                .unwrap_or("")
+                                .contains("DuplicateTerminal")
+                    }) && diagnostics.iter().any(|diagnostic| {
+                        diagnostic["code"] == "symbol_duplicate"
+                            && diagnostic["message"]
+                                .as_str()
+                                .unwrap_or("")
+                                .contains("DuplicateComponent")
+                    }) && diagnostics
+                        .iter()
+                        .filter(|diagnostic| diagnostic["code"] == "symbol_ambiguous")
+                        .count()
+                        >= 2
+                })
+    });
+    assert!(grammar_duplicate_diagnostics["params"]["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|diagnostic| diagnostic["code"] == "symbol_ambiguous"));
+    let lexer_duplicate_diagnostics = receive_until(&messages, |message| {
+        message["method"] == "textDocument/publishDiagnostics"
+            && message["params"]["uri"] == lexer_uri
+            && message["params"]["diagnostics"]
+                .as_array()
+                .is_some_and(|diagnostics| {
+                    diagnostics.iter().any(|diagnostic| {
+                        diagnostic["code"] == "symbol_duplicate"
+                            && diagnostic["message"]
+                                .as_str()
+                                .unwrap_or("")
+                                .contains("DuplicateRule")
+                    })
+                })
+    });
+    assert!(lexer_duplicate_diagnostics["params"]["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|diagnostic| diagnostic["code"] == "symbol_duplicate"));
+
+    for (id, uri, source, needle, occurrence, new_name) in [
+        (
+            60,
+            grammar_uri.as_str(),
+            ambiguous_grammar.as_str(),
+            "Object",
+            1,
+            "DuplicateTerminal",
+        ),
+        (
+            61,
+            grammar_uri.as_str(),
+            ambiguous_grammar.as_str(),
+            "Object",
+            1,
+            "DuplicateComponent",
+        ),
+        (
+            62,
+            lexer_uri.as_str(),
+            ambiguous_lexer.as_str(),
+            "LBRACE",
+            0,
+            "DuplicateRule",
+        ),
+    ] {
+        request(
+            &mut stdin,
+            id,
+            "textDocument/rename",
+            json!({
+                "textDocument": {"uri": uri},
+                "position": position_of(source, needle, occurrence),
+                "newName": new_name
+            }),
+        );
+        let rename = receive_until(&messages, |message| message.get("id") == Some(&json!(id)));
+        assert!(
+            rename["result"].is_null(),
+            "renamed into occupied name {new_name}"
+        );
+    }
+
     request(&mut stdin, 5, "shutdown", json!(null));
     receive_until(&messages, |message| message.get("id") == Some(&json!(5)));
     send(&mut stdin, notification("exit", json!(null)));

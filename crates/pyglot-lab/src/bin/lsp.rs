@@ -939,9 +939,11 @@ impl Workspace {
             return Value::Null;
         }
         let declaration_kind = declaration.kind;
-        let collision = index.declarations.iter().any(|other_index| {
-            let other = &index.occurrences[*other_index];
-            other.name == new_name
+        // Collision detection must inspect the full occupied namespace, not just unique resolved
+        // identities: duplicate declarations deliberately have no symbol id but still reserve names.
+        let collision = index.occurrences.iter().any(|other| {
+            other.role == OccurrenceRole::Declaration
+                && other.name == new_name
                 && other.symbol != Some(symbol)
                 && (declaration_kind != GrammarSymbolKind::LexerRule
                     || other.kind == GrammarSymbolKind::LexerRule)
