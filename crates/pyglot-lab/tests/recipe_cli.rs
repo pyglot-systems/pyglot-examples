@@ -1,5 +1,10 @@
 use std::process::{Command, Output};
 
+use pyglot_lab::recipe::{
+    RecipeDocumentSnapshot, RecipeRunInput, RecipeRunOptions, RecipeRunOutcome,
+    RecipeSchemaIdentity, RecipeSet,
+};
+
 const GRAMMAR: &str = "grammars/json.pyglot";
 const LEXER: &str = "grammars/json.lex";
 const DUPLICATES: &str = "tests/recipe-fixtures/duplicates.json";
@@ -85,6 +90,37 @@ fn recipe_error(output: &Output, expected_kind: &str) -> serde_json::Value {
     assert_eq!(error["ok"], false);
     assert_eq!(error["kind"], expected_kind);
     error
+}
+
+#[test]
+fn protocol_two_document_projection_matches_the_public_facade_byte_for_byte() {
+    let recipe_path = "tests/recipe-fixtures/rename-key.recipe.json";
+    let source = std::fs::read_to_string(DUPLICATES).unwrap();
+    let grammar = std::fs::read_to_string(GRAMMAR).unwrap();
+    let lexer = std::fs::read_to_string(LEXER).unwrap();
+    let recipes = RecipeSet::load(recipe_path).unwrap();
+    let snapshot = RecipeDocumentSnapshot::new(DUPLICATES, 0, source);
+    let RecipeRunOutcome::Complete(facade) = recipes
+        .run(RecipeRunInput {
+            grammar_source: Some(&grammar),
+            lexer_source: Some(&lexer),
+            snapshot: &snapshot,
+            schema_identity: RecipeSchemaIdentity::new(GRAMMAR, 0, LEXER, 0),
+            options: RecipeRunOptions::default(),
+        })
+        .unwrap()
+    else {
+        panic!("the CLI fixture has all required inputs");
+    };
+
+    let output = run(recipe_path, DUPLICATES);
+    assert!(output.status.success());
+    let cli = report(&output);
+    assert_eq!(cli["protocol"], 2);
+    assert_eq!(
+        cli["documents"][0].to_string(),
+        facade.protocol_value().to_string()
+    );
 }
 
 #[test]

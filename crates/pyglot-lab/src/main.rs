@@ -15,10 +15,10 @@ use pyglot::pilot::types::{NoTokenCause, TokenSource};
 use pyglot::structural::{
     compile_query, query, StructuralDocument, StructuralError, StructuralPlan,
 };
+use pyglot_lab::recipe::{self, RecipeRunError};
 use serde_json::{json, Value};
 
 mod corpus;
-mod recipe;
 
 const USAGE: &str = "Usage:\n  pyglot-lab check GRAMMAR.pyglot [--format text|json]\n  pyglot-lab scan LEXER_SOURCE --input FILE|- [--format text|json]\n  pyglot-lab parse GRAMMAR.pyglot --lexer LEXER_SOURCE --input FILE|- [--format text|json]\n  pyglot-lab search --grammar FILE --lexer FILE (--query EXPR|--query-file FILE|--recipe FILE) --input FILE_OR_DIR [--input FILE_OR_DIR ...] [--captures-only] [--format text|json]\n  pyglot-lab corpus CORPUS.json [--format text|json]\n\nGrammar and lexer descriptions are read from files. Search recursively expands input directories\nin deterministic path order and reuses one language plan and prepared query across the inputs.\nQuery files allow # line comments. Text output preserves ordered match/capture groups;\n--captures-only emits capture text for piping. Use --input - for stdin (alone). Legacy query JSON\nuses protocol version 1; saved recipe execution uses its separate versioned protocol. Search exits\n0 on matches, 1 on no matches, and 2 on query, grammar, lexical, or input errors.\n";
 
@@ -587,7 +587,7 @@ impl Report {
                 })
                 .collect(),
             Self::Corpus(value) => corpus::text(value),
-            Self::RecipeSearch(value) => recipe::text_report(value),
+            Self::RecipeSearch(value) => recipe::cli::text_report(value),
             Self::Search {
                 matches,
                 captures_only,
@@ -828,6 +828,24 @@ fn search_inputs(
     Ok(records)
 }
 
+fn recipe_run_error_to_tool(error: RecipeRunError) -> ToolError {
+    // Grammar-source diagnostics gain a typed span in the library API, but the
+    // established CLI protocol did not emit one for parser-build failures.
+    let span = match &error {
+        RecipeRunError::GrammarBuild { .. } | RecipeRunError::LexerSourceInvalid { .. } => None,
+        _ => error.span().map(|span| TargetSpan {
+            start: span.start,
+            end: span.end,
+        }),
+    };
+    ToolError {
+        kind: error.code(),
+        message: error.message().to_owned(),
+        span,
+        details: error.details().cloned(),
+    }
+}
+
 fn execute(command: &Command) -> Result<Report, ToolError> {
     match command {
         Command::Corpus { manifest, .. } => corpus::run(manifest).map(Report::Corpus),
@@ -842,7 +860,9 @@ fn execute(command: &Command) -> Result<Report, ToolError> {
             ..
         } => {
             if let Some(recipe_file) = recipe_file {
-                recipe::search_inputs(grammar, lexer, recipe_file, inputs).map(Report::RecipeSearch)
+                recipe::cli::search_inputs(grammar, lexer, recipe_file, inputs)
+                    .map_err(recipe_run_error_to_tool)
+                    .map(Report::RecipeSearch)
             } else {
                 let query_text = query_source(query, query_file)?;
                 let matches = search_inputs(grammar, lexer, &query_text, inputs)?;

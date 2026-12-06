@@ -5,20 +5,23 @@
 //! capture contracts, and a closed set of typed guards/edits; every query is still
 //! compiled and prepared against the grammar explicitly selected by the caller.
 
+mod api;
 pub(crate) mod checked_edit;
+#[doc(hidden)]
+pub mod cli;
 mod concrete;
+
+pub use api::*;
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use checked_edit::{CheckedEdit, CheckedEditError, EditSet, SourceSnapshot};
-use std::fs;
 
 use pyglot::lex::GlobalScannerPlan;
-use pyglot::parser::ParserPlan;
 use pyglot::structural::{
     compile_query, query_with_budgets, QueryFailureCause, QueryMatch, StructuralDocument,
-    StructuralError, StructuralPlan, StructuralQuery,
+    StructuralPlan, StructuralQuery,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -31,6 +34,7 @@ const MAX_CAPTURE_CONTRACTS: usize = 32;
 const MAX_CAPTURE_BINDINGS: usize = 64;
 const MAX_QUERY_BYTES: usize = 16 * 1024;
 const MAX_RESULT_LIMIT: usize = 10_000;
+const MAX_PAGE_SIZE: usize = MAX_RESULT_LIMIT;
 const MAX_WORK_LIMIT: usize = 1_000_000;
 const MAX_TOTAL_MATCHES_PER_DOCUMENT: usize = 10_000;
 const MAX_TRANSFORM_SOURCE_BYTES: usize = 1_000_000;
@@ -230,15 +234,6 @@ impl RecipeError {
             kind,
             message: message.into(),
             details: Some(details),
-        }
-    }
-
-    fn into_tool_error(self) -> super::ToolError {
-        super::ToolError {
-            kind: self.kind,
-            message: self.message,
-            span: None,
-            details: self.details,
         }
     }
 }
@@ -562,13 +557,13 @@ impl PreparedPack {
     fn evaluate_document(
         &self,
         document: &StructuralDocument,
+        snapshot: &SourceSnapshot,
         source_path: &str,
-        document_revision: usize,
+        document_revision: u64,
         structural: &StructuralPlan<'_>,
         scanner: &GlobalScannerPlan,
     ) -> Result<Value, RecipeError> {
         let source = document.source();
-        let snapshot = SourceSnapshot::new(source.to_owned());
         let tree = document.tree();
         let mut rule_results = Vec::with_capacity(self.rules.len());
         let mut candidates = Vec::new();
@@ -619,14 +614,14 @@ impl PreparedPack {
                     .map(|(name, node)| {
                         json!({
                             "name": name,
-                            "node": super::structural_node_json(document, *node),
+                            "node": structural_node_json(document, *node),
                         })
                     })
                     .collect::<Vec<_>>();
                 let matched_nodes = matched
                     .matched_nodes
                     .iter()
-                    .map(|node| super::structural_node_json(document, *node))
+                    .map(|node| structural_node_json(document, *node))
                     .collect::<Vec<_>>();
                 let mut record = json!({
                     "embedding_id": {
@@ -637,7 +632,7 @@ impl PreparedPack {
                         "query_revision": prepared.recipe.query_revision,
                         "ordinal": embedding_ordinal,
                     },
-                    "root": super::structural_node_json(document, matched.root),
+                    "root": structural_node_json(document, matched.root),
                     "matched_nodes": matched_nodes,
                     "captures": capture_rows,
                     "capture_contract": capture_contract,
@@ -704,7 +699,7 @@ impl PreparedPack {
                                     transform,
                                     node_id,
                                     document,
-                                    &snapshot,
+                                    snapshot,
                                 );
                                 match candidate {
                                     Ok(candidate) => {
@@ -715,13 +710,13 @@ impl PreparedPack {
                                             matches.len(),
                                             transform,
                                             document,
-                                            &snapshot,
+                                            snapshot,
                                         );
                                         let individual = validation
                                             .map_err(|error| error.to_string())
                                             .and_then(|()| {
                                                 checked_edit::apply(
-                                                    &snapshot,
+                                                    snapshot,
                                                     std::slice::from_ref(&candidate.edit),
                                                 )
                                                 .map_err(|error| {
@@ -791,7 +786,7 @@ impl PreparedPack {
         }
 
         let transformation_batch = validate_batch(
-            &snapshot,
+            snapshot,
             document,
             document_revision,
             self,
@@ -947,7 +942,7 @@ struct CandidateIdentity {
     rule_id: String,
     query_revision: u32,
     source_kind: &'static str,
-    document_revision: usize,
+    document_revision: u64,
     schema_identity: Arc<()>,
 }
 
@@ -955,7 +950,7 @@ impl CandidateIdentity {
     fn new(
         recipe: &RecipePack,
         prepared: &PreparedRule,
-        document_revision: usize,
+        document_revision: u64,
         schema_identity: &Arc<()>,
     ) -> Self {
         Self {
@@ -1133,7 +1128,7 @@ fn make_candidate(
 fn validate_batch(
     snapshot: &SourceSnapshot,
     document: &StructuralDocument,
-    document_revision: usize,
+    document_revision: u64,
     prepared_pack: &PreparedPack,
     structural: &StructuralPlan<'_>,
     scanner: &GlobalScannerPlan,
@@ -1318,135 +1313,19 @@ fn set_match_transform_status(
     }
 }
 
-fn read_recipe(path: &str) -> Result<RecipePack, super::ToolError> {
-    let metadata = fs::metadata(path).map_err(|error| {
-        super::ToolError::new("io", format!("could not inspect recipe {path:?}: {error}"))
-    })?;
-    if !metadata.is_file() {
-        return Err(super::ToolError::new(
-            "io",
-            format!("recipe {path:?} is not a regular file"),
-        ));
-    }
-    if metadata.len() > MAX_RECIPE_BYTES as u64 {
-        return Err(super::ToolError::new(
-            "recipe_limit",
-            format!("recipe exceeds the {MAX_RECIPE_BYTES}-byte limit"),
-        ));
-    }
-    let bytes = fs::read(path).map_err(|error| {
-        super::ToolError::new("io", format!("could not read recipe {path:?}: {error}"))
-    })?;
-    RecipePack::parse(&bytes).map_err(RecipeError::into_tool_error)
-}
-
-/// Execute one recipe pack against all explicitly supplied, deterministically expanded inputs.
-/// A recipe has its own protocol and never changes the legacy inline/query-file result shape.
-pub(super) fn search_inputs(
-    grammar_path: &str,
-    lexer_path: &str,
-    recipe_path: &str,
-    inputs: &[String],
-) -> Result<Value, super::ToolError> {
-    let expanded_inputs = super::expand_search_inputs(inputs)?;
-    let recipe = read_recipe(recipe_path)?;
-    let grammar_source = super::read_file(grammar_path, "grammar")?;
-    let lexer_source = super::read_file(lexer_path, "lexer source")?;
-    let parser = ParserPlan::build(&grammar_source).map_err(super::build_error)?;
-    let structural = StructuralPlan::new(&parser);
-    let scanner = super::scanner_plan(&lexer_source)?;
-    let prepared = PreparedPack::new(recipe, &structural).map_err(RecipeError::into_tool_error)?;
-    let mut documents = Vec::with_capacity(expanded_inputs.len());
-    let mut total_matches = 0usize;
-
-    for (document_revision, path) in expanded_inputs.iter().enumerate() {
-        let source = super::read_input(path)?;
-        let document = StructuralDocument::parse(&structural, &scanner, source).map_err(
-            |error| match error {
-                StructuralError::Parse(failure) => super::parse_failure(failure),
-                other => super::ToolError::new("structural_view", other.to_string()),
-            },
-        )?;
-        let result = prepared
-            .evaluate_document(&document, path, document_revision, &structural, &scanner)
-            .map_err(RecipeError::into_tool_error)?;
-        total_matches += result["match_count"].as_u64().unwrap_or(0) as usize;
-        documents.push(result);
-    }
-
-    Ok(json!({
-        "protocol": 2,
-        "mode": "search_recipe",
-        "ok": true,
-        "recipe": {
-            "id": prepared.recipe.id,
-            "version": prepared.recipe.version,
-            "format_version": prepared.recipe.format_version,
-            "language": prepared.recipe.language,
-            "path": recipe_path,
-        },
-        "schema_selection": {
-            "grammar": grammar_path,
-            "lexer": lexer_path,
-            "note": "the CLI-selected grammar and lexer are authoritative; every rule was schema-checked against them",
-        },
-        "document_count": documents.len(),
-        "match_count": total_matches,
-        "documents": documents,
-    }))
-}
-
-pub(super) fn text_report(report: &Value) -> String {
-    let mut output = format!(
-        "recipe {} v{}: {} match(es) across {} input(s)\n",
-        report["recipe"]["id"].as_str().unwrap_or("?"),
-        report["recipe"]["version"].as_u64().unwrap_or(0),
-        report["match_count"].as_u64().unwrap_or(0),
-        report["document_count"].as_u64().unwrap_or(0),
-    );
-    for document in report["documents"].as_array().into_iter().flatten() {
-        let source = document["source"].as_str().unwrap_or("<input>");
-        for rule in document["rules"].as_array().into_iter().flatten() {
-            let rule_id = rule["rule_id"].as_str().unwrap_or("?");
-            for matched in rule["matches"].as_array().into_iter().flatten() {
-                let root = &matched["root"];
-                let span = match (root["span"]["start"].as_u64(), root["span"]["end"].as_u64()) {
-                    (Some(start), Some(end)) => format!("{start}..{end}"),
-                    _ => "span unavailable".to_owned(),
-                };
-                output.push_str(&format!(
-                    "{}:{} {} {}\n",
-                    super::display_line_safe_text(source),
-                    span,
-                    rule_id,
-                    root["kind"].as_str().unwrap_or("?"),
-                ));
-                for capture in matched["captures"].as_array().into_iter().flatten() {
-                    let node = &capture["node"];
-                    output.push_str(&format!(
-                        "  @{} {} = {}\n",
-                        capture["name"].as_str().unwrap_or("?"),
-                        super::capture_span_text(node),
-                        super::display_line_safe_text(node["text"].as_str().unwrap_or("")),
-                    ));
-                }
-                if let Some(status) = matched["transformation"]["status"].as_str() {
-                    output.push_str(&format!("  transformation: {status}\n"));
-                }
-            }
-        }
-        let batch = &document["transformation_batch"];
-        if let Some(status) = batch["status"].as_str() {
-            output.push_str(&format!("  edit batch: {status}\n"));
-            if let Some(preview) = batch["preview"].as_str() {
-                output.push_str(&format!(
-                    "  preview: {}\n",
-                    super::display_line_safe_text(preview)
-                ));
-            }
-        }
-    }
-    output
+fn structural_node_json(document: &StructuralDocument, id: usize) -> Value {
+    let tree = document.tree();
+    let node = tree.node(id).expect("query node belongs to this tree");
+    let span = node
+        .span()
+        .map(|span| json!({"start": span.start, "end": span.end}));
+    json!({
+        "id": id,
+        "kind": tree.kind(id),
+        "category": if tree.is_terminal(id) == Some(true) { "terminal" } else { "component" },
+        "span": span,
+        "text": document.text(id),
+    })
 }
 
 #[cfg(test)]
@@ -1460,9 +1339,12 @@ mod tests {
     fn missing_guard_binding_is_unavailable_not_rejected() {
         let grammar_source = std::fs::read_to_string("grammars/json.pyglot").unwrap();
         let lexer_source = std::fs::read_to_string("grammars/json.lex").unwrap();
-        let parser = super::ParserPlan::build(&grammar_source).unwrap();
+        let parser = pyglot::parser::ParserPlan::build(&grammar_source).unwrap();
         let structural = super::StructuralPlan::new(&parser);
-        let scanner = super::super::scanner_plan(&lexer_source).unwrap();
+        let scanner = pyglot::lex::GlobalScannerPlan::build_default(
+            &pyglot::lexer_source::parse(&lexer_source).unwrap(),
+        )
+        .unwrap();
         let document =
             super::StructuralDocument::parse(&structural, &scanner, "{}".to_owned()).unwrap();
         let guard = GuardSpec::CaptureTextEquals {
@@ -1509,10 +1391,14 @@ mod tests {
     fn candidate_validation_binds_recipe_schema_snapshot_and_expected_bytes() {
         let grammar_source = std::fs::read_to_string("grammars/json.pyglot").unwrap();
         let lexer_source = std::fs::read_to_string("grammars/json.lex").unwrap();
-        let parser = super::ParserPlan::build(&grammar_source).unwrap();
+        let parser = pyglot::parser::ParserPlan::build(&grammar_source).unwrap();
         let structural = super::StructuralPlan::new(&parser);
-        let scanner = super::super::scanner_plan(&lexer_source).unwrap();
-        let recipe = super::read_recipe("tests/recipe-fixtures/rename-key.recipe.json").unwrap();
+        let scanner = pyglot::lex::GlobalScannerPlan::build_default(
+            &pyglot::lexer_source::parse(&lexer_source).unwrap(),
+        )
+        .unwrap();
+        let recipe_bytes = std::fs::read("tests/recipe-fixtures/rename-key.recipe.json").unwrap();
+        let recipe = RecipePack::parse(&recipe_bytes).unwrap();
         let prepared = PreparedPack::new(recipe, &structural).unwrap();
         let rule = &prepared.rules[0];
         let transform = rule.recipe.transform.as_ref().unwrap();

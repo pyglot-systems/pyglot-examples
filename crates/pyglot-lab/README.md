@@ -49,6 +49,51 @@ Expected old bytes must exactly cover the half-open UTF-8 byte range. Exact dupl
 
 The `bounded_json_pattern_v1` experiment supports a typed JSON member (`STRING` key hole or string-key literal, with a `Value` hole) and a whole `Members` list hole with explicit finite cardinality `1..=8`. Other scalar hole types, nested/array shapes, zero/unbounded/partial/multiple list holes, literal value constraints, and implicit repeated-hole equality are rejected. Repeated labels group capture occurrences but do not compare their values. See the tutorial for fixtures and exact syntax.
 
+### In-memory Rust API
+
+`pyglot_lab::recipe` is the typed facade shared by the CLI and editor consumers. `RecipeSet::load(path)` loads one explicitly selected pack; `RecipeSet::parse_json(bytes)` parses an explicit source. `RecipeSet::metadata()` exposes recipe/rule identities and preserves each rule's exact `StructuralQueryV1.query` or `BoundedJsonPatternV1.pattern` text. There is no fixture/catalog discovery.
+
+```rust,no_run
+use pyglot_lab::recipe::{
+    RecipeDocumentSnapshot, RecipeRunInput, RecipeRunOptions, RecipeRunOutcome,
+    RecipeSchemaIdentity, RecipeSet,
+};
+
+fn inspect(
+    pack_bytes: &[u8],
+    grammar: &str,
+    lexer: &str,
+    source: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let recipes = RecipeSet::parse_json(pack_bytes)?;
+    let snapshot = RecipeDocumentSnapshot::new("buffer://current", 42, source);
+    let schema = RecipeSchemaIdentity::new("grammar", 7, "lexer", 3);
+    let outcome = recipes.run(RecipeRunInput {
+        grammar_source: Some(grammar),
+        lexer_source: Some(lexer),
+        snapshot: &snapshot,
+        schema_identity: schema,
+        options: RecipeRunOptions::default(),
+    })?;
+    if let RecipeRunOutcome::Complete(run) = outcome {
+        for rule in run.rules {
+            for matched in rule.matches {
+                for capture in matched.captures {
+                    if let Some(span) = capture.node.span {
+                        println!("{}: {}..{}", capture.name, span.start, span.end);
+                    }
+                }
+            }
+        }
+        // `run.page` reports returned/total/omitted matches. Typed guard,
+        // capture-contract, transformation and batch enums are independent of text.
+    }
+    Ok(())
+}
+```
+
+`RecipeRunError` separates malformed/unsupported packs, grammar/lexer/parse failures, query compile/schema failures, and budget/limit failures; spans are retained when the underlying parser supplies them. A missing grammar or lexer is `RecipeRunOutcome::Withheld`, not a malformed-recipe error. `RecipeRunOptions` clamps declared result/work limits to caller and hard caps; paging occurs after bounded evaluation, so totals stay exact for completed runs. `RecipeSet::prepare` reuses parser/scanner plans for multiple document snapshots; each run resolves query objects against the exact structural-plan schema they will evaluate against. Snapshots retain caller-owned names/revisions but use exact `Arc::ptr_eq` source-buffer identity, while `RecipeSchemaIdentity` is a separate opaque caller-owned generation token. The CLI continues to use the facade's protocol-2 compatibility projection; `protocol_two_document_projection_matches_the_public_facade_byte_for_byte` guards serialized per-document parity as the zero-behavior-change proof.
+
 ## Reproducible corpus runner
 
 A corpus is a JSON manifest with grammar and lexer paths relative to the manifest, plus ordered cases. Every referenced file must remain inside the manifest directory: absolute paths, `..` traversal, and symlinks resolving outside are rejected before referenced files are read. Each case has a nonempty unique name and an input path relative to the manifest; accepted cases cannot include failure expectations, while rejected cases require a supported `failure_kind` (`unexpected_token`, `early_eof`, `lexical_failure`, `parse_conflict`, or `internal`). The optional `span` is a half-open UTF-8 byte range; endpoints must be ordered, in range, and on UTF-8 boundaries. Extra observed tree/structure assertions are intentionally not offered: the public source parse observer reports terminal/reduction events, not a constructed syntax tree.
