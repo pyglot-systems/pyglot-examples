@@ -19,6 +19,7 @@ use pyglot_lab::recipe::{self, RecipeRunError};
 use serde_json::{json, Value};
 
 mod corpus;
+mod grammar_diff;
 
 const USAGE: &str = "Usage:\n  pyglot-lab check GRAMMAR.pyglot [--format text|json]\n  pyglot-lab scan LEXER_SOURCE --input FILE|- [--format text|json]\n  pyglot-lab parse GRAMMAR.pyglot --lexer LEXER_SOURCE --input FILE|- [--format text|json]\n  pyglot-lab search --grammar FILE --lexer FILE (--query EXPR|--query-file FILE|--recipe FILE) --input FILE_OR_DIR [--input FILE_OR_DIR ...] [--captures-only] [--format text|json]\n  pyglot-lab corpus CORPUS.json [--format text|json]\n\nGrammar and lexer descriptions are read from files. Search recursively expands input directories\nin deterministic path order and reuses one language plan and prepared query across the inputs.\nQuery files allow # line comments. Text output preserves ordered match/capture groups;\n--captures-only emits capture text for piping. Use --input - for stdin (alone). Legacy query JSON\nuses protocol version 1; saved recipe execution uses its separate versioned protocol. Search exits\n0 on matches, 1 on no matches, and 2 on query, grammar, lexical, or input errors.\n";
 
