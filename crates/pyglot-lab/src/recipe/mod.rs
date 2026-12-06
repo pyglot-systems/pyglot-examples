@@ -5,9 +5,13 @@
 //! capture contracts, and a closed set of typed guards/edits; every query is still
 //! compiled and prepared against the grammar explicitly selected by the caller.
 
+pub(crate) mod checked_edit;
 mod concrete;
 
 use std::collections::HashMap;
+use std::sync::Arc;
+
+use checked_edit::{CheckedEdit, CheckedEditError, EditSet, SourceSnapshot};
 use std::fs;
 
 use pyglot::lex::GlobalScannerPlan;
@@ -195,6 +199,12 @@ impl TransformSpec {
     fn guard(&self) -> &GuardSpec {
         match self {
             Self::ReplaceCapture { guard, .. } => guard,
+        }
+    }
+
+    fn replacement(&self) -> &str {
+        match self {
+            Self::ReplaceCapture { replacement, .. } => replacement,
         }
     }
 }
@@ -506,6 +516,8 @@ struct PreparedRule {
 struct PreparedPack {
     recipe: RecipePack,
     rules: Vec<PreparedRule>,
+    /// A per-preparation token keeps candidates bound to this exact schema context.
+    schema_identity: Arc<()>,
 }
 
 impl PreparedPack {
@@ -540,7 +552,11 @@ impl PreparedPack {
                 },
             });
         }
-        Ok(Self { recipe, rules })
+        Ok(Self {
+            recipe,
+            rules,
+            schema_identity: Arc::new(()),
+        })
     }
 
     fn evaluate_document(
@@ -552,6 +568,7 @@ impl PreparedPack {
         scanner: &GlobalScannerPlan,
     ) -> Result<Value, RecipeError> {
         let source = document.source();
+        let snapshot = SourceSnapshot::new(source.to_owned());
         let tree = document.tree();
         let mut rule_results = Vec::with_capacity(self.rules.len());
         let mut candidates = Vec::new();
@@ -674,17 +691,43 @@ impl PreparedPack {
                                 });
                                 push_unique_batch_error(&mut batch_errors, reason);
                             } else {
+                                let identity = CandidateIdentity::new(
+                                    &self.recipe,
+                                    prepared,
+                                    document_revision,
+                                    &self.schema_identity,
+                                );
                                 let candidate = make_candidate(
+                                    identity.clone(),
                                     rule_index,
                                     embedding_ordinal,
                                     transform,
                                     node_id,
                                     document,
+                                    &snapshot,
                                 );
                                 match candidate {
                                     Ok(candidate) => {
-                                        let individual =
-                                            apply_edits(source, std::slice::from_ref(&candidate));
+                                        let validation = candidate.validate(
+                                            &identity,
+                                            rule_index,
+                                            embedding_ordinal,
+                                            matches.len(),
+                                            transform,
+                                            document,
+                                            &snapshot,
+                                        );
+                                        let individual = validation
+                                            .map_err(|error| error.to_string())
+                                            .and_then(|()| {
+                                                checked_edit::apply(
+                                                    &snapshot,
+                                                    std::slice::from_ref(&candidate.edit),
+                                                )
+                                                .map_err(|error| {
+                                                    format!("{}: {}", error.code(), error.message())
+                                                })
+                                            });
                                         match individual {
                                             Ok(preview) => match StructuralDocument::parse(
                                                 structural, scanner, preview,
@@ -719,7 +762,8 @@ impl PreparedPack {
                                             }
                                         }
                                     }
-                                    Err(reason) => {
+                                    Err(error) => {
+                                        let reason = error.to_string();
                                         record["transformation"] = json!({
                                             "status": "edit_invalid",
                                             "reason": reason,
@@ -747,7 +791,10 @@ impl PreparedPack {
         }
 
         let transformation_batch = validate_batch(
-            source,
+            &snapshot,
+            document,
+            document_revision,
+            self,
             structural,
             scanner,
             &mut candidates,
@@ -893,87 +940,201 @@ fn evaluate_guard(
 }
 
 #[derive(Clone)]
+struct CandidateIdentity {
+    recipe_id: String,
+    recipe_version: u32,
+    format_version: u32,
+    rule_id: String,
+    query_revision: u32,
+    source_kind: &'static str,
+    document_revision: usize,
+    schema_identity: Arc<()>,
+}
+
+impl CandidateIdentity {
+    fn new(
+        recipe: &RecipePack,
+        prepared: &PreparedRule,
+        document_revision: usize,
+        schema_identity: &Arc<()>,
+    ) -> Self {
+        Self {
+            recipe_id: recipe.id.clone(),
+            recipe_version: recipe.version,
+            format_version: recipe.format_version,
+            rule_id: prepared.recipe.id.clone(),
+            query_revision: prepared.recipe.query_revision,
+            source_kind: prepared.source.kind,
+            document_revision,
+            schema_identity: Arc::clone(schema_identity),
+        }
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        self.recipe_id == other.recipe_id
+            && self.recipe_version == other.recipe_version
+            && self.format_version == other.format_version
+            && self.rule_id == other.rule_id
+            && self.query_revision == other.query_revision
+            && self.source_kind == other.source_kind
+            && self.document_revision == other.document_revision
+            && Arc::ptr_eq(&self.schema_identity, &other.schema_identity)
+    }
+}
+
+#[derive(Clone)]
 struct CandidateEdit {
+    identity: CandidateIdentity,
     rule_index: usize,
     match_index: usize,
-    start: usize,
-    end: usize,
+    node_id: usize,
+    edit: CheckedEdit,
     expected: String,
-    replacement: String,
     capture: String,
 }
 
+#[derive(Debug)]
+enum CandidateValidationError {
+    IdentityMismatch,
+    EmbeddingMismatch,
+    SourceSnapshotMismatch,
+    TargetNodeUnavailable,
+    TargetSpanUnavailable,
+    EmptyCaptureSpan,
+    TargetSpanMismatch,
+    CaptureTextMismatch,
+    CheckedEdit(CheckedEditError),
+}
+
+impl CandidateValidationError {
+    fn code(&self) -> &'static str {
+        match self {
+            Self::IdentityMismatch => "candidate_identity_mismatch",
+            Self::EmbeddingMismatch => "candidate_embedding_mismatch",
+            Self::SourceSnapshotMismatch => "candidate_snapshot_mismatch",
+            Self::TargetNodeUnavailable => "candidate_node_unavailable",
+            Self::TargetSpanUnavailable => "candidate_span_unavailable",
+            Self::EmptyCaptureSpan => "empty_capture_span",
+            Self::TargetSpanMismatch => "candidate_span_mismatch",
+            Self::CaptureTextMismatch => "candidate_capture_text_mismatch",
+            Self::CheckedEdit(error) => error.code(),
+        }
+    }
+
+    fn message(&self) -> &'static str {
+        match self {
+            Self::IdentityMismatch => "candidate recipe, rule, or schema identity changed",
+            Self::EmbeddingMismatch => "candidate embedding no longer belongs to this rule result",
+            Self::SourceSnapshotMismatch => "candidate document is not the checked source snapshot",
+            Self::TargetNodeUnavailable => "capture target is absent from the source snapshot",
+            Self::TargetSpanUnavailable => "capture has no complete source span",
+            Self::EmptyCaptureSpan => "recipe capture replacement requires a non-empty source span",
+            Self::TargetSpanMismatch => "capture span no longer matches the checked edit range",
+            Self::CaptureTextMismatch => "capture text does not match the checked expected bytes",
+            Self::CheckedEdit(error) => error.message(),
+        }
+    }
+}
+
+impl std::fmt::Display for CandidateValidationError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}: {}", self.code(), self.message())
+    }
+}
+
+impl CandidateEdit {
+    /// Recheck complete recipe/schema/document identity before the shared byte contract.
+    fn validate(
+        &self,
+        identity: &CandidateIdentity,
+        rule_index: usize,
+        expected_match_index: usize,
+        match_count: usize,
+        transform: &TransformSpec,
+        document: &StructuralDocument,
+        snapshot: &SourceSnapshot,
+    ) -> Result<(), CandidateValidationError> {
+        if !self.identity.matches(identity)
+            || self.rule_index != rule_index
+            || self.capture != transform.capture()
+            || self.edit.replacement() != transform.replacement()
+        {
+            return Err(CandidateValidationError::IdentityMismatch);
+        }
+        if self.match_index != expected_match_index || self.match_index >= match_count {
+            return Err(CandidateValidationError::EmbeddingMismatch);
+        }
+        if document.source() != snapshot.text() {
+            return Err(CandidateValidationError::SourceSnapshotMismatch);
+        }
+        self.edit
+            .validate(snapshot)
+            .map_err(CandidateValidationError::CheckedEdit)?;
+        if self.edit.range().start == self.edit.range().end {
+            return Err(CandidateValidationError::EmptyCaptureSpan);
+        }
+        let node = document
+            .tree()
+            .node(self.node_id)
+            .ok_or(CandidateValidationError::TargetNodeUnavailable)?;
+        let span = node
+            .span()
+            .ok_or(CandidateValidationError::TargetSpanUnavailable)?;
+        if self.edit.range() != &(span.start..span.end) {
+            return Err(CandidateValidationError::TargetSpanMismatch);
+        }
+        let text = document
+            .text(self.node_id)
+            .ok_or(CandidateValidationError::TargetNodeUnavailable)?;
+        if text != self.expected || text.as_bytes() != self.edit.expected_bytes() {
+            return Err(CandidateValidationError::CaptureTextMismatch);
+        }
+        Ok(())
+    }
+}
+
 fn make_candidate(
+    identity: CandidateIdentity,
     rule_index: usize,
     match_index: usize,
     transform: &TransformSpec,
     node_id: usize,
     document: &StructuralDocument,
-) -> Result<CandidateEdit, String> {
-    let source = document.source();
+    snapshot: &SourceSnapshot,
+) -> Result<CandidateEdit, CandidateValidationError> {
     let node = document
         .tree()
         .node(node_id)
-        .ok_or_else(|| "capture target is absent from the source snapshot".to_owned())?;
+        .ok_or(CandidateValidationError::TargetNodeUnavailable)?;
     let span = node
         .span()
-        .ok_or_else(|| "capture has no complete source span".to_owned())?;
-    if span.start >= span.end
-        || span.end > source.len()
-        || !source.is_char_boundary(span.start)
-        || !source.is_char_boundary(span.end)
-    {
-        return Err("capture span is empty, outside the snapshot, or not UTF-8 aligned".to_owned());
-    }
-    let expected = source
-        .get(span.start..span.end)
-        .ok_or_else(|| "capture span is not a checked source slice".to_owned())?;
-    if document.text(node_id) != Some(expected) {
-        return Err("capture text does not belong to this exact source snapshot".to_owned());
-    }
-    let TransformSpec::ReplaceCapture {
-        capture,
-        replacement,
-        ..
-    } = transform;
+        .ok_or(CandidateValidationError::TargetSpanUnavailable)?;
+    let expected = document
+        .text(node_id)
+        .ok_or(CandidateValidationError::TargetNodeUnavailable)?
+        .to_owned();
+    let edit = CheckedEdit::new(
+        snapshot.clone(),
+        span.start..span.end,
+        expected.as_bytes().to_vec(),
+        transform.replacement().to_owned(),
+    );
     Ok(CandidateEdit {
+        identity,
         rule_index,
         match_index,
-        start: span.start,
-        end: span.end,
-        expected: expected.to_owned(),
-        replacement: replacement.clone(),
-        capture: capture.clone(),
+        node_id,
+        edit,
+        expected,
+        capture: transform.capture().to_owned(),
     })
 }
 
-fn apply_edits(source: &str, edits: &[CandidateEdit]) -> Result<String, String> {
-    let mut ordered = edits.iter().collect::<Vec<_>>();
-    ordered.sort_by_key(|edit| (edit.start, edit.end));
-    for edit in &ordered {
-        if edit.start >= edit.end
-            || edit.end > source.len()
-            || !source.is_char_boundary(edit.start)
-            || !source.is_char_boundary(edit.end)
-            || source.get(edit.start..edit.end) != Some(edit.expected.as_str())
-        {
-            return Err("edit no longer addresses its checked source slice".to_owned());
-        }
-    }
-    for pair in ordered.windows(2) {
-        if pair[0].end > pair[1].start || pair[0].start == pair[1].start {
-            return Err("edit batch contains overlapping or same-position edits".to_owned());
-        }
-    }
-    let mut output = source.to_owned();
-    for edit in ordered.into_iter().rev() {
-        output.replace_range(edit.start..edit.end, &edit.replacement);
-    }
-    Ok(output)
-}
-
 fn validate_batch(
-    source: &str,
+    snapshot: &SourceSnapshot,
+    document: &StructuralDocument,
+    document_revision: usize,
+    prepared_pack: &PreparedPack,
     structural: &StructuralPlan<'_>,
     scanner: &GlobalScannerPlan,
     candidates: &mut [CandidateEdit],
@@ -987,55 +1148,133 @@ fn validate_batch(
     if candidates.is_empty() && errors.is_empty() {
         return json!({"status": "no_edits", "edits": []});
     }
+
     if errors.is_empty() {
-        let mut ordered = candidates.iter().collect::<Vec<_>>();
-        ordered.sort_by_key(|edit| (edit.start, edit.end));
-        for pair in ordered.windows(2) {
-            if pair[0].end > pair[1].start || pair[0].start == pair[1].start {
-                errors.push(format!(
-                    "overlap between {}:{}..{} and {}:{}..{}",
-                    pair[0].capture,
-                    pair[0].start,
-                    pair[0].end,
-                    pair[1].capture,
-                    pair[1].start,
-                    pair[1].end
-                ));
+        for candidate in candidates.iter() {
+            let Some(prepared_rule) = prepared_pack.rules.get(candidate.rule_index) else {
+                push_unique_batch_error(
+                    errors,
+                    "candidate refers to an unknown recipe rule".to_owned(),
+                );
+                continue;
+            };
+            let Some(transform) = prepared_rule.recipe.transform.as_ref() else {
+                push_unique_batch_error(
+                    errors,
+                    "candidate refers to a rule without a transformation".to_owned(),
+                );
+                continue;
+            };
+            let identity = CandidateIdentity::new(
+                &prepared_pack.recipe,
+                prepared_rule,
+                document_revision,
+                &prepared_pack.schema_identity,
+            );
+            let Some(match_records) = rule_results
+                .get(candidate.rule_index)
+                .and_then(|rule| rule["matches"].as_array())
+            else {
+                push_unique_batch_error(
+                    errors,
+                    CandidateValidationError::EmbeddingMismatch.to_string(),
+                );
+                continue;
+            };
+            let match_count = match_records.len();
+            let Some(report_ordinal) = match_records
+                .get(candidate.match_index)
+                .and_then(|record| record["embedding_id"]["ordinal"].as_u64())
+                .and_then(|ordinal| usize::try_from(ordinal).ok())
+            else {
+                push_unique_batch_error(
+                    errors,
+                    CandidateValidationError::EmbeddingMismatch.to_string(),
+                );
+                continue;
+            };
+            if report_ordinal != candidate.match_index {
+                push_unique_batch_error(
+                    errors,
+                    CandidateValidationError::EmbeddingMismatch.to_string(),
+                );
+                continue;
+            }
+            if let Err(error) = candidate.validate(
+                &identity,
+                candidate.rule_index,
+                report_ordinal,
+                match_count,
+                transform,
+                document,
+                snapshot,
+            ) {
+                push_unique_batch_error(errors, error.to_string());
             }
         }
     }
-    if errors.is_empty() {
-        match apply_edits(source, candidates) {
-            Ok(preview) => match StructuralDocument::parse(structural, scanner, preview.clone()) {
-                Ok(_) => {
-                    for edit in candidates.iter() {
-                        set_match_transform_status(rule_results, edit, "preview_validated", None);
-                    }
-                    let edits = candidates
-                        .iter()
-                        .map(|edit| {
-                            json!({
-                                "rule_index": edit.rule_index,
-                                "match_index": edit.match_index,
-                                "capture": edit.capture,
-                                "span": {"start": edit.start, "end": edit.end},
-                                "expected": edit.expected,
-                                "replacement": edit.replacement,
-                            })
-                        })
-                        .collect::<Vec<_>>();
-                    return json!({
-                        "status": "preview_validated",
-                        "edit_count": edits.len(),
-                        "edits": edits,
-                        "preview": preview,
-                    });
+
+    let edit_set = if errors.is_empty() {
+        let proposals = candidates
+            .iter()
+            .map(|candidate| candidate.edit.clone())
+            .collect::<Vec<_>>();
+        match EditSet::validate(snapshot, &proposals) {
+            Ok(edit_set) => Some(edit_set),
+            Err(error) => {
+                push_unique_batch_error(errors, format!("{}: {}", error.code(), error.message()));
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    if let Some(edit_set) = edit_set {
+        let preview = edit_set.apply();
+        match StructuralDocument::parse(structural, scanner, preview.clone()) {
+            Ok(_) => {
+                for edit in candidates.iter() {
+                    set_match_transform_status(rule_results, edit, "preview_validated", None);
                 }
-                Err(error) => errors.push(format!("combined preview did not parse: {error}")),
-            },
-            Err(error) => errors.push(error),
+                let edits = edit_set
+                    .edits()
+                    .iter()
+                    .zip(edit_set.origins())
+                    .map(|(edit, origins)| {
+                        let representative = &candidates[origins[0]];
+                        json!({
+                            "rule_index": representative.rule_index,
+                            "match_index": representative.match_index,
+                            "capture": representative.capture,
+                            "span": {"start": edit.range().start, "end": edit.range().end},
+                            "expected": representative.expected,
+                            "replacement": edit.replacement(),
+                            "proposals": origins.iter().map(|origin| {
+                                let proposal = &candidates[*origin];
+                                json!({
+                                    "rule_index": proposal.rule_index,
+                                    "match_index": proposal.match_index,
+                                    "capture": proposal.capture,
+                                })
+                            }).collect::<Vec<_>>(),
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                return json!({
+                    "status": "preview_validated",
+                    "edit_count": edits.len(),
+                    "proposal_count": candidates.len(),
+                    "edits": edits,
+                    "preview": preview,
+                });
+            }
+            Err(error) => {
+                push_unique_batch_error(errors, format!("combined preview did not parse: {error}"))
+            }
         }
     }
+
     for edit in candidates.iter() {
         set_match_transform_status(
             rule_results,
@@ -1047,13 +1286,14 @@ fn validate_batch(
     json!({
         "status": "rejected",
         "edit_count": candidates.len(),
+        "proposal_count": candidates.len(),
         "edits": candidates.iter().map(|edit| json!({
             "rule_index": edit.rule_index,
             "match_index": edit.match_index,
             "capture": edit.capture,
-            "span": {"start": edit.start, "end": edit.end},
+            "span": {"start": edit.edit.range().start, "end": edit.edit.range().end},
             "expected": edit.expected,
-            "replacement": edit.replacement,
+            "replacement": edit.edit.replacement(),
         })).collect::<Vec<_>>(),
         "errors": errors,
     })
@@ -1211,7 +1451,10 @@ pub(super) fn text_report(report: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_edits, evaluate_guard, CandidateEdit, GuardOutcome, GuardSpec, RecipePack};
+    use super::{
+        evaluate_guard, CandidateEdit, CandidateIdentity, CandidateValidationError, CheckedEdit,
+        CheckedEditError, GuardOutcome, GuardSpec, PreparedPack, RecipePack, SourceSnapshot,
+    };
 
     #[test]
     fn missing_guard_binding_is_unavailable_not_rejected() {
@@ -1263,34 +1506,112 @@ mod tests {
     }
 
     #[test]
-    fn edit_batches_require_snapshot_exact_slices_and_reject_overlap() {
-        let source = "aλz";
-        let good = CandidateEdit {
-            rule_index: 0,
-            match_index: 0,
-            start: 1,
-            end: 3,
-            expected: "λ".to_owned(),
-            replacement: "x".to_owned(),
-            capture: "name".to_owned(),
-        };
-        assert_eq!(
-            apply_edits(source, std::slice::from_ref(&good)).unwrap(),
-            "axz"
+    fn candidate_validation_binds_recipe_schema_snapshot_and_expected_bytes() {
+        let grammar_source = std::fs::read_to_string("grammars/json.pyglot").unwrap();
+        let lexer_source = std::fs::read_to_string("grammars/json.lex").unwrap();
+        let parser = super::ParserPlan::build(&grammar_source).unwrap();
+        let structural = super::StructuralPlan::new(&parser);
+        let scanner = super::super::scanner_plan(&lexer_source).unwrap();
+        let recipe = super::read_recipe("tests/recipe-fixtures/rename-key.recipe.json").unwrap();
+        let prepared = PreparedPack::new(recipe, &structural).unwrap();
+        let rule = &prepared.rules[0];
+        let transform = rule.recipe.transform.as_ref().unwrap();
+        let document =
+            super::StructuralDocument::parse(&structural, &scanner, r#"{"name":1}"#.to_owned())
+                .unwrap();
+        let query_syntax =
+            super::compile_query("(component:Member (terminal:STRING) @key)").unwrap();
+        let query = structural.prepare_query(&query_syntax).unwrap();
+        let matches = super::query_with_budgets(document.tree(), &query, 16, 100).unwrap();
+        let node_id = matches[0]
+            .captures
+            .iter()
+            .find(|(name, _)| name == "key")
+            .unwrap()
+            .1;
+        let snapshot = SourceSnapshot::new(document.source().to_owned());
+        let identity = CandidateIdentity::new(&prepared.recipe, rule, 0, &prepared.schema_identity);
+        let candidate = super::make_candidate(
+            identity.clone(),
+            0,
+            0,
+            transform,
+            node_id,
+            &document,
+            &snapshot,
+        )
+        .unwrap();
+        assert!(candidate
+            .validate(
+                &identity,
+                0,
+                0,
+                matches.len(),
+                transform,
+                &document,
+                &snapshot
+            )
+            .is_ok());
+
+        let other_prepared = PreparedPack::new(prepared.recipe.clone(), &structural).unwrap();
+        let other_identity = CandidateIdentity::new(
+            &other_prepared.recipe,
+            &other_prepared.rules[0],
+            0,
+            &other_prepared.schema_identity,
         );
+        assert!(matches!(
+            candidate.validate(
+                &other_identity,
+                0,
+                0,
+                matches.len(),
+                transform,
+                &document,
+                &snapshot
+            ),
+            Err(CandidateValidationError::IdentityMismatch)
+        ));
 
+        let foreign_snapshot = SourceSnapshot::new(document.source().to_owned());
+        assert!(matches!(
+            candidate.validate(
+                &identity,
+                0,
+                0,
+                matches.len(),
+                transform,
+                &document,
+                &foreign_snapshot
+            ),
+            Err(CandidateValidationError::CheckedEdit(
+                CheckedEditError::SnapshotMismatch
+            ))
+        ));
+
+        let stale_edit = CheckedEdit::new(
+            snapshot.clone(),
+            candidate.edit.range().clone(),
+            vec![b'X'; candidate.edit.expected_bytes().len()],
+            candidate.edit.replacement().to_owned(),
+        );
         let stale = CandidateEdit {
-            expected: "y".to_owned(),
-            ..good.clone()
+            edit: stale_edit,
+            ..candidate.clone()
         };
-        assert!(apply_edits(source, &[stale]).is_err());
-
-        let overlapping = CandidateEdit {
-            start: 2,
-            end: 3,
-            expected: "z".to_owned(),
-            ..good
-        };
-        assert!(apply_edits(source, &[overlapping.clone(), overlapping]).is_err());
+        assert!(matches!(
+            stale.validate(
+                &identity,
+                0,
+                0,
+                matches.len(),
+                transform,
+                &document,
+                &snapshot
+            ),
+            Err(CandidateValidationError::CheckedEdit(
+                CheckedEditError::StaleExpectedSlice
+            ))
+        ));
     }
 }

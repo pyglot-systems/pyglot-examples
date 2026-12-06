@@ -1,0 +1,53 @@
+{
+  "format": "pyglot-search-recipe",
+  "format_version": 1,
+  "id": "json.duplicate-edit-proposals",
+  "version": 1,
+  "language": "json",
+  "rules": [
+    {
+      "id": "rename-name-a",
+      "query_revision": 1,
+      "message": "Propose the same guarded key replacement, first rule.",
+      "severity": "warning",
+      "evidence": "syntactic_pattern_only",
+      "source": {
+        "kind": "structural_query_v1",
+        "query": "(component:Member (terminal:STRING) @key)"
+      },
+      "captures": [{ "name": "key", "min": 1, "max": 1 }],
+      "transform": {
+        "kind": "replace_capture",
+        "capture": "key",
+        "replacement": "\"label\"",
+        "guard": {
+          "kind": "capture_text_equals",
+          "capture": "key",
+          "expected": "\"name\""
+        }
+      }
+    },
+    {
+      "id": "rename-name-b",
+      "query_revision": 1,
+      "message": "Propose the same guarded key replacement, second rule.",
+      "severity": "warning",
+      "evidence": "syntactic_pattern_only",
+      "source": {
+        "kind": "structural_query_v1",
+        "query": "(component:Member (terminal:STRING) @key)"
+      },
+      "captures": [{ "name": "key", "min": 1, "max": 1 }],
+      "transform": {
+        "kind": "replace_capture",
+        "capture": "key",
+        "replacement": "\"label\"",
+        "guard": {
+          "kind": "capture_text_equals",
+          "capture": "key",
+          "expected": "\"name\""
+        }
+      }
+    }
+  ]
+}

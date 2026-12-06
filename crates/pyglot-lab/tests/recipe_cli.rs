@@ -336,6 +336,34 @@ fn each_guarded_candidate_and_the_combined_multi_edit_preview_are_validated() {
 }
 
 #[test]
+fn identical_proposals_deduplicate_by_content_and_keep_rule_provenance() {
+    let output = run(
+        "tests/recipe-fixtures/duplicate-edits.recipe.json",
+        "fixtures/editor-example.json",
+    );
+    assert!(output.status.success());
+    let result = report(&output);
+    let document = &result["documents"][0];
+    let batch = &document["transformation_batch"];
+    assert_eq!(batch["status"], "preview_validated");
+    assert_eq!(batch["edit_count"], 1);
+    assert_eq!(batch["proposal_count"], 2);
+    assert_eq!(batch["edits"].as_array().unwrap().len(), 1);
+    let proposals = batch["edits"][0]["proposals"].as_array().unwrap();
+    assert_eq!(proposals.len(), 2);
+    assert_eq!(proposals[0]["rule_index"], 0);
+    assert_eq!(proposals[1]["rule_index"], 1);
+    assert!(batch["preview"].as_str().unwrap().contains("\"label\""));
+    for rule in document["rules"].as_array().unwrap() {
+        assert!(rule["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|matched| matched["transformation"]["status"] == "preview_validated"));
+    }
+}
+
+#[test]
 fn overlapping_individually_valid_edits_reject_the_whole_batch() {
     let original = std::fs::read_to_string("fixtures/editor-example.json").unwrap();
     let output = run(
