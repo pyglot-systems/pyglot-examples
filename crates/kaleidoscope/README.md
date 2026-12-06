@@ -1,6 +1,6 @@
 # Kaleidoscope: Pyglot frontend, Rust interpreter, optional LLVM
 
-An independently written, deliberately small companion to the [official LLVM Kaleidoscope tutorial](https://llvm.org/docs/tutorial/MyFirstLanguageFrontend/index.html). Its own manifest and lockfile pin the public `pyglot` Git dependency and make this a separately buildable consumer. Build the lexer specification, scanner plan, grammar and parser plan in `parse`, then observe parser events to assemble an application-owned AST for top-level definitions, externs, and expressions, including prototype and call nodes. The interpreter and IR emitter consume that AST independently.
+An independently written, deliberately small companion to the [official LLVM Kaleidoscope tutorial](https://llvm.org/docs/tutorial/MyFirstLanguageFrontend/index.html). It uses the public `pyglot` Git dependency; its own manifest and lockfile make this a separately buildable consumer. Build the lexer specification, scanner plan, grammar and parser plan in `parse`, then observe parser events to assemble an application-owned AST for top-level definitions, externs, and expressions, including prototype and call nodes. The interpreter and IR emitter consume that AST independently.
 
 ## Run
 

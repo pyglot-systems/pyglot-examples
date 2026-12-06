@@ -46,10 +46,10 @@
 //!   (`fragment`) are inventoried but not compared, and lexical rule identity uses
 //!   authored provenance because `LexicalRuleId` is snapshot-local and is never
 //!   emitted in output.
-//! * `authored_roles_unavailable` — the role section is always empty at pinned
-//!   core `ad351a40`, because the repo's meta grammars have no `@role` syntax; an
+//! * `authored_roles_unavailable` — the role section is empty because the
+//!   repository's meta grammars do not support `@role` syntax. An
 //!   `@`-annotated authored grammar therefore fails meta parsing and its snapshot
-//!   is withheld with a named reason. Re-check at re-pin.
+//!   is withheld with a named reason.
 
 // snapshot projection and comparison in snapshot.rs
 pub mod snapshot;

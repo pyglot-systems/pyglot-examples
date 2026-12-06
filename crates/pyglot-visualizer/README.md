@@ -81,4 +81,4 @@ belonging to the original source only. The shared sample is labeled
 
 ## Dependency
 
-The workspace manifest and lockfile pin Pyglot, including `ParserPlan::inspect` and the public structural-query API. No local path override is required.
+The Pyglot dependency pinned in the workspace manifest provides `ParserPlan::inspect` and the public structural-query API. No local path override is required.

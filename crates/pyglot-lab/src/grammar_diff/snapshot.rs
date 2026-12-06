@@ -679,10 +679,9 @@ pub struct SchemaEvidence {
     pub components: Vec<String>,
     /// Declared terminals, sorted for the same reason as [`Self::components`].
     pub terminals: Vec<String>,
-    /// Authored role descriptors, always empty at pinned core ad351a40: the
-    /// repository's meta grammars have no `@role` syntax, so the report states the
+    /// Authored role descriptors, empty while the repository's meta grammars
+    /// do not support `@role` syntax. The report states the
     /// `authored_roles_unavailable` limitation instead of claiming role-level equality.
-    /// Re-check at re-pin.
     pub roles: Result<Vec<Value>, PlanFailure>,
 }
 
