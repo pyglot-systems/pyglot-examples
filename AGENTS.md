@@ -28,8 +28,14 @@ Keep the lockfile in sync with the pinned Pyglot Git revision and run the suite 
 ## Development and integration workflow
 
 - Use `draft` as the development and integration branch.
-- Develop independently where appropriate and integrate completed,
-  reviewed changes continuously into `draft`.
+- Develop independently where appropriate.
+- Integrate useful, coherent, reviewed and sufficiently verified development
+  increments regularly, even when the overall feature is not yet complete.
+  Continue subsequent development after integration. Maintain an advancing
+  common development branch containing the best coherent current
+  implementation. Verify the combined state after each integration. The
+  coordinator is responsible for integration, not the user. Distinguish
+  integration readiness, feature completeness and release readiness.
 - Prefer linear history and fast-forward integration where practical.
   Use merges when required to preserve meaningful history.
 - Validate the integrated development revision, including relevant
@@ -80,7 +86,13 @@ integral parts of feature completion, not a later phase.
 - Provide representative runnable examples or practical usage workflows
   where appropriate, preferably executable and covered by regression tests
   so documented behavior cannot go stale. Add diagrams or figures only where
-  they materially improve understanding.
+  they materially improve understanding; prefer editable Typst sources for
+  authored figures, reusing this repository's existing Typst rendering
+  infrastructure. Never commit generated figure renderings (SVG, PNG, PDF)
+  or generated-output branches; commit figure sources, rendering scripts and
+  dependency specifications, and generate outputs into ignored build
+  directories. Persistent hosted-figure infrastructure is a deferred
+  post-promotion task.
 - Document important assumptions, invariants, trade-offs, design rationale
   and unresolved issues in the owning design documentation.
 - Keep capabilities discoverable from the README, documentation index and
@@ -143,17 +155,46 @@ proposals.
 
 - Use isolated workspaces for parallel development where needed.
 - Coordinators own integration ordering, dependency coordination,
-  conflict resolution and combined verification.
-- Regularly integrate completed, reviewed work into the canonical
-  local development line throughout a campaign. Do not accumulate
-  independent branches or defer integration unnecessarily.
-- After integration, verify the combined implementation, documentation
-  and examples, not only the individual change.
-- Retire completed workspaces and obsolete local campaign bookmarks
-  once their useful work is integrated, workers no longer depend
-  on them and unique local material is preserved.
+  conflict resolution and combined verification, including verifying the
+  combined implementation, documentation and examples after each
+  integration.
+- Resolve outstanding development work by integrating useful changes or
+  discarding superseded, redundant or unsuccessful implementations.
+  Preserve valuable findings, including negative research results, in
+  their appropriate canonical documentation and tests. Do not retain
+  obsolete branches, bookmarks, workspaces, clones or recovery artifacts
+  by default. Temporary retention requires a concrete purpose and an
+  explicit removal condition or deadline. Review and remove temporary
+  development artifacts once their purpose has been fulfilled. The
+  coordinator is responsible for completing this cleanup as part of
+  integration, while preserving unique useful work and respecting
+  existing safeguards.
 - Reconcile retained workspaces after history rewriting before
   resuming work.
+
+### Test-suite performance
+
+Test-suite performance is part of implementation quality. Keep the normal
+build and test feedback cycle fast. Measure test execution and compilation
+costs when introducing substantial tests or noticing slow verification.
+Investigate disproportionate costs rather than allowing them to accumulate.
+Prefer small discriminating fixtures, shared immutable preparation,
+deterministic operation-count assertions and inexpensive boundary tests.
+Separate genuinely expensive stress tests, exhaustive experiments and
+benchmarks from the frequent development test suite, while retaining
+documented execution and appropriate verification coverage. Never improve
+test performance by silently weakening correctness assertions or removing
+valuable coverage.
+
+### Technical communication
+
+Source code, technical documentation and commit descriptions should
+communicate substantive engineering knowledge: algorithms, semantics,
+architectural decisions, invariants, motivation, verification, limitations
+and usage. Keep internal coordination, administrative classifications,
+publication-approval procedures and temporary workspace references out of
+public-facing technical material. Preserve necessary operational policies in
+their appropriate instruction or workflow documentation.
 
 ### Execution and verification
 
