@@ -1,0 +1,28 @@
+{
+  "format": "pyglot-search-recipe",
+  "format_version": 1,
+  "id": "pyglot.parentheses-groups",
+  "version": 1,
+  "language": "pyglot-visualizer",
+  "limits": {
+    "result_limit": 5000,
+    "work_limit": 500000
+  },
+  "rules": [
+    {
+      "id": "group-delimiters",
+      "query_revision": 1,
+      "message": "Show source-backed delimiters for each parenthesized group.",
+      "severity": "info",
+      "evidence": "syntactic_pattern_only",
+      "source": {
+        "kind": "structural_query_v1",
+        "query": "(component:Group (terminal:LEFT) @open (terminal:RIGHT) @close)"
+      },
+      "captures": [
+        { "name": "open", "min": 1, "max": 1 },
+        { "name": "close", "min": 1, "max": 1 }
+      ]
+    }
+  ]
+}

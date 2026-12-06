@@ -2118,6 +2118,7 @@ dependencies = [
  "eframe",
  "egui_graphs",
  "pyglot",
+ "pyglot-lab",
  "serde_json",
  "state-machine-dsl",
 ]

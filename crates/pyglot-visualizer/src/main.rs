@@ -1,4 +1,5 @@
 mod csharp_mode;
+mod recipe_results;
 mod state_machine_mode;
 mod structural_query;
 mod structural_worker;
@@ -110,6 +111,7 @@ struct AnalysisResult {
     analysis: Analysis,
     csharp_frontend: Option<Arc<CSharpFrontend>>,
     state_machine: Option<state_machine_mode::Analysis>,
+    recipe_result: Option<recipe_results::RecipeExecutionOutcome>,
     worker_error: Option<String>,
 }
 
@@ -1110,6 +1112,7 @@ enum Pane {
     Captures,
     Diagnostics,
     Preview,
+    RecipeResults,
     StateMachine,
 }
 
@@ -1149,6 +1152,7 @@ struct Workbench {
     structural_selected_occurrence: Option<PatternOccurrenceId>,
     structural_selected_capture: Option<usize>,
     structural_source_selection: Option<TargetSpan>,
+    recipe_results: recipe_results::ViewState,
     csharp_examples: Vec<CapabilityExample>,
     csharp_load_error: Option<String>,
     selected_csharp_example: Option<usize>,
@@ -1214,6 +1218,7 @@ impl Default for Workbench {
             structural_selected_occurrence: None,
             structural_selected_capture: None,
             structural_source_selection: None,
+            recipe_results: recipe_results::ViewState::default(),
             csharp_examples,
             csharp_load_error,
             selected_csharp_example: None,
@@ -1622,6 +1627,16 @@ impl Workbench {
     }
 
     fn regenerate(&mut self) {
+        self.recipe_results.reset_page();
+        self.regenerate_snapshot();
+    }
+
+    fn regenerate_recipe_page(&mut self, offset: usize) {
+        self.recipe_results.change_page(offset);
+        self.regenerate_snapshot();
+    }
+
+    fn regenerate_snapshot(&mut self) {
         self.revision = self.revision.wrapping_add(1);
         self.analysis = Analysis::default();
         self.state_machine_analysis = None;
@@ -1654,6 +1669,15 @@ impl Workbench {
         let lexer = self.lexer.clone();
         let input = self.input.clone();
         let mode = self.mode;
+        // Only the explicitly selected Recipe results pane submits a loaded set;
+        // recipe work shares the existing bounded worker rather than a side process.
+        let recipe_request = if mode == WorkbenchMode::Grammar && self.pane == Pane::RecipeResults {
+            self.recipe_results
+                .begin_run(&grammar, &lexer, &input, revision)
+        } else {
+            self.recipe_results.clear_inactive();
+            None
+        };
         let csharp_frontend = self.csharp_frontend.clone();
         let task: AnalysisTask = Box::new(move |session, plan_cache, request_revision| {
             let result = match mode {
@@ -1666,11 +1690,25 @@ impl Workbench {
                         &lexer,
                         &input,
                     )?;
+                    let recipe_result = if let Some(request) = &recipe_request {
+                        // The request checks 64 KiB source caps before facade preparation;
+                        // once the bounded run starts it is not cancellable, so reject stale work
+                        // immediately before and after the synchronous typed call.
+                        if !session.is_current(request_revision) {
+                            return None;
+                        }
+                        let result = request.run(&grammar, &lexer, &input);
+                        if !session.is_current(request_revision) {
+                            return None;
+                        }
+                        Some(result)
+                    } else {
+                        None
+                    };
                     AnalysisResult {
                         analysis,
-                        csharp_frontend: None,
-                        state_machine: None,
-                        worker_error: None,
+                        recipe_result,
+                        ..AnalysisResult::default()
                     }
                 }
                 WorkbenchMode::CSharp if input.len() > MAX_CSHARP_INPUT_BYTES => {
@@ -1687,6 +1725,7 @@ impl Workbench {
                         },
                         csharp_frontend,
                         state_machine: None,
+                        recipe_result: None,
                         worker_error: None,
                     }
                 }
@@ -1711,6 +1750,7 @@ impl Workbench {
                                 },
                                 csharp_frontend: Some(frontend),
                                 state_machine: None,
+                                recipe_result: None,
                                 worker_error: None,
                             }
                         }
@@ -1725,6 +1765,7 @@ impl Workbench {
                             },
                             csharp_frontend: None,
                             state_machine: None,
+                            recipe_result: None,
                             worker_error: None,
                         },
                     }
@@ -1777,6 +1818,7 @@ impl Workbench {
             analysis,
             csharp_frontend,
             state_machine,
+            recipe_result,
             worker_error,
         } = result;
         self.analysis_worker_error = worker_error;
@@ -1785,6 +1827,9 @@ impl Workbench {
         }
         if let Some(state_machine) = state_machine {
             self.state_machine_analysis = Some(state_machine);
+        }
+        if let Some(recipe_result) = recipe_result {
+            self.recipe_results.install_result(recipe_result, revision);
         }
         self.expanded_tree_nodes = analysis
             .tree
@@ -3554,11 +3599,20 @@ impl eframe::App for Workbench {
                     } else {
                         false
                     };
+                    let recipe_loaded = if self.pane == Pane::RecipeResults {
+                        ui.add_space(8.0);
+                        self.recipe_results.show_file_picker(ui)
+                    } else {
+                        false
+                    };
                     if g.response.changed() || l.response.changed() || input_changed {
                         self.regenerate();
                     }
                     if query_changed {
                         self.update_structural_query();
+                    }
+                    if recipe_loaded {
+                        self.regenerate();
                     }
                     if self.pane == Pane::StructuralQuery && i.response.has_focus() {
                         if let Some(span) = input_cursor
@@ -3612,6 +3666,7 @@ impl eframe::App for Workbench {
                     ui.selectable_value(&mut self.pane, Pane::Derivation, "Observer events");
                     ui.selectable_value(&mut self.pane, Pane::Tree, "Component tree");
                     ui.selectable_value(&mut self.pane, Pane::StructuralQuery, "Structural query");
+                    ui.selectable_value(&mut self.pane, Pane::RecipeResults, "Recipe results");
                     ui.separator();
                     ui.label(format!("{} tokens | {} observations", self.analysis.tokens.len(), self.analysis.events.len()));
                     ui.add_sized(
@@ -3642,6 +3697,9 @@ impl eframe::App for Workbench {
             });
             if self.pane != pane_before_tabs {
                 self.sync_structural_worker();
+                if self.pane == Pane::RecipeResults {
+                    self.regenerate();
+                }
             }
             ui.separator();
             if waiting_for_capacity {
@@ -3869,6 +3927,34 @@ impl eframe::App for Workbench {
                         }
                         Some(StructuralUiAction::Capture { embedding, index }) => {
                             self.select_structural_capture(embedding, index);
+                        }
+                        None => {}
+                    }
+                }
+                Pane::RecipeResults => {
+                    let action = self.recipe_results.show_results(
+                        ui,
+                        &self.input,
+                        self.revision,
+                        self.pending,
+                        self.analysis_worker_error.as_deref(),
+                    );
+                    match action {
+                        Some(recipe_results::UiAction::SelectSource(selection)) => {
+                            // Graph transition IDs belong to one exact source snapshot, while
+                            // recipe match ordinals belong to one run; neither is a persistent
+                            // source identity. Publish a span only after document and schema
+                            // identities match the current editor state.
+                            if let Some(span) = self.recipe_results.validate_selection(
+                                &selection,
+                                self.revision,
+                                &self.input,
+                            ) {
+                                self.selected_span = Some(span);
+                            }
+                        }
+                        Some(recipe_results::UiAction::ChangePage(offset)) => {
+                            self.regenerate_recipe_page(offset);
                         }
                         None => {}
                     }
@@ -4187,6 +4273,96 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{mpsc, Barrier};
     use std::time::Duration;
+
+    fn recipe_test_workbench() -> Workbench {
+        let mut workbench = Workbench::default();
+        let executor = Arc::new(AnalysisExecutor::new().expect("start isolated test executor"));
+        workbench.analysis_worker = Some(AnalysisWorker::with_executor(executor));
+        workbench.pane = Pane::RecipeResults;
+        let recipe_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("recipes/parentheses-groups.recipe.json");
+        assert!(workbench
+            .recipe_results
+            .load_path(recipe_path.to_str().unwrap()));
+        workbench
+    }
+
+    #[test]
+    fn recipe_results_run_on_the_analysis_worker_for_the_current_snapshot() {
+        let mut workbench = recipe_test_workbench();
+        workbench.regenerate();
+        let expected_revision = workbench.revision;
+
+        let (revision, mut result) = workbench
+            .analysis_worker
+            .as_ref()
+            .expect("analysis worker is available")
+            .wait_for_result_timeout(Duration::from_secs(10))
+            .expect("recipe result is published to the current session");
+        assert_eq!(revision, expected_revision);
+        let outcome = result
+            .recipe_result
+            .take()
+            .expect("recipe pane requested a run");
+        let recipe_results::RecipeExecutionOutcome::Facade(Ok(
+            pyglot_lab::recipe::RecipeRunOutcome::Complete(outcome),
+        )) = outcome
+        else {
+            panic!("default grammar and lexer are available and within the workbench source caps")
+        };
+        assert_eq!(outcome.snapshot.revision(), expected_revision);
+        assert_eq!(outcome.snapshot.source(), workbench.input);
+        assert!(outcome.total_matches > 0);
+        assert_eq!(outcome.rules[0].metadata.id, "group-delimiters");
+    }
+
+    #[test]
+    fn recipe_worker_withholds_each_oversized_source_before_facade_parsing() {
+        let mut workbench = recipe_test_workbench();
+        for source_kind in [
+            recipe_results::RecipeSourceKind::Input,
+            recipe_results::RecipeSourceKind::Grammar,
+            recipe_results::RecipeSourceKind::Lexer,
+        ] {
+            let expected_limit_bytes = match source_kind {
+                recipe_results::RecipeSourceKind::Input => MAX_INPUT_BYTES,
+                recipe_results::RecipeSourceKind::Grammar
+                | recipe_results::RecipeSourceKind::Lexer => MAX_DEFINITION_BYTES,
+            };
+            let oversized = "x".repeat(expected_limit_bytes + 1);
+            workbench.grammar = GRAMMAR.to_owned();
+            workbench.lexer = LEXER.to_owned();
+            workbench.input = INPUT.to_owned();
+            match source_kind {
+                recipe_results::RecipeSourceKind::Grammar => workbench.grammar = oversized,
+                recipe_results::RecipeSourceKind::Lexer => workbench.lexer = oversized,
+                recipe_results::RecipeSourceKind::Input => workbench.input = oversized,
+            }
+            workbench.regenerate();
+            let expected_revision = workbench.revision;
+            let (revision, mut result) = workbench
+                .analysis_worker
+                .as_ref()
+                .unwrap()
+                .wait_for_result_timeout(Duration::from_secs(10))
+                .expect("active recipe pane returns a typed preflight outcome");
+            assert_eq!(revision, expected_revision);
+            let outcome = result
+                .recipe_result
+                .take()
+                .expect("recipe pane was active and the recipe was loaded");
+            assert!(matches!(
+                outcome,
+                recipe_results::RecipeExecutionOutcome::SourceLimitExceeded {
+                    source,
+                    actual_bytes,
+                    limit_bytes: reported_limit,
+                } if source == source_kind
+                    && actual_bytes == expected_limit_bytes + 1
+                    && reported_limit == expected_limit_bytes
+            ));
+        }
+    }
 
     #[test]
     fn state_machine_event_rename_publishes_valid_snapshot_and_undoes_original() {
