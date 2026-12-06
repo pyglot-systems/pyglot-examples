@@ -1137,8 +1137,12 @@ mod tests {
     };
     use pyglot::parser::{ParserBuildError, ParserConflictKind, ParserPlan, UnsupportedGrammar};
 
-    fn frontend() -> CSharpFrontend {
-        CSharpFrontend::new().expect("authored scanner and grammar compile")
+    /// Shared immutable preparation: the C# subset plan build dominates this
+    /// crate's test cost, and every query below is read-only against it.
+    fn frontend() -> &'static CSharpFrontend {
+        static FRONTEND: std::sync::OnceLock<CSharpFrontend> = std::sync::OnceLock::new();
+        FRONTEND
+            .get_or_init(|| CSharpFrontend::new().expect("authored scanner and grammar compile"))
     }
 
     #[test]

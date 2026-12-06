@@ -716,8 +716,15 @@ mod tests {
     use super::*;
     use crate::CSharpFrontend;
 
+    /// Shared immutable preparation; the frontend plan build dominates this
+    /// module's test cost and is read-only here.
+    fn frontend() -> &'static CSharpFrontend {
+        static FRONTEND: std::sync::OnceLock<CSharpFrontend> = std::sync::OnceLock::new();
+        FRONTEND.get_or_init(|| CSharpFrontend::new().expect("C# frontend builds"))
+    }
+
     fn input_for(source: &str) -> Result<RoslynProgramInput, RoslynAdapterError> {
-        let frontend = CSharpFrontend::new().expect("C# frontend builds");
+        let frontend = frontend();
         let report = frontend.parse(source);
         RoslynAdapter::from_report(&report)
     }
