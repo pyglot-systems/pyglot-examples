@@ -9,3 +9,5 @@
 /experiments/csharp-roslyn/dotnet/bin/
 /experiments/csharp-roslyn/dotnet/obj/
 /experiments/csharp-roslyn/dotnet/.cache/
+
+/crates/kaleidoscope/tutorial/figures/pyglot-kaleidoscope-pipeline.png

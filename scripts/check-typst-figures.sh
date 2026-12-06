@@ -20,9 +20,4 @@ for artifact in \
   fi
 done
 
-if [ ! -s "$ROOT/crates/kaleidoscope/tutorial/figures/pyglot-kaleidoscope-pipeline.png" ]; then
-  echo "The tracked Kaleidoscope PNG preview is missing or empty." >&2
-  exit 1
-fi
-
 printf 'Typst figures and parser-evidence replay passed. Artifacts are under target/typst/.\n'
