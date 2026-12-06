@@ -4,6 +4,7 @@
 //! integrations; its protocol-2 JSON view is retained for CLI compatibility.
 
 pub mod analysis;
+pub mod grammar_self;
 pub mod grammar_symbols;
 pub mod highlighting;
 pub mod query_editor;

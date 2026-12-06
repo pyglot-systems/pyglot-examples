@@ -94,7 +94,7 @@ end-to-end commands see the [bridge README](experiments/csharp-roslyn/README.md)
 
 ## Build a language
 
-Start by changing the [parentheses grammar](crates/pyglot-lab/grammars/parentheses.pyglot) and its [scanner rules](crates/pyglot-lab/grammars/parentheses.lex), then check and run the result with `pyglot-lab`. This recursive grammar recognizes nested groups while keeping scanner declarations independent. The authored grammar and lexer texts currently use distinct source frontends; their `.pyglot`/`.lex` suffixes are not a self-identifying combined language format.
+Start by changing the [parentheses grammar](crates/pyglot-lab/grammars/parentheses.pyglot) and its [scanner rules](crates/pyglot-lab/grammars/parentheses.lex), then check and run the result with `pyglot-lab`. This recursive grammar recognizes nested groups while keeping scanner declarations independent. The authored grammar and lexer texts currently use distinct source frontends; their `.pyglot`/`.lex` suffixes are not a self-identifying combined language format. For a checked, preview-only rename of a resolved nonterminal, see the [grammar-engineering tutorial](docs/tutorial/grammar-engineering/README.md).
 
 The gallery currently includes:
 

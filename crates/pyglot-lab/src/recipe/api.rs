@@ -85,7 +85,7 @@ impl RecipeDocumentSnapshot {
         Arc::ptr_eq(&self.source, &other.source)
     }
 
-    fn checked_snapshot(&self) -> SourceSnapshot {
+    pub(crate) fn checked_snapshot(&self) -> SourceSnapshot {
         SourceSnapshot::new(Arc::clone(&self.source))
     }
 }

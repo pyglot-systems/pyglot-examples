@@ -905,6 +905,12 @@ fn execute(command: &Command) -> Result<Report, ToolError> {
 
 fn main() -> ExitCode {
     let arguments = env::args().skip(1).collect::<Vec<_>>();
+    if arguments
+        .first()
+        .is_some_and(|argument| argument == "grammar-self")
+    {
+        return pyglot_lab::grammar_self::cli::run(&arguments[1..]);
+    }
     match parse_arguments(&arguments) {
         Ok(None) => {
             print!("{USAGE}");

@@ -43,7 +43,11 @@ Use `--query-file FILE` to maintain a query separately; `#` starts a line commen
 
 A guard rejection means a uniquely bound capture failed its closed predicate. A guard-unavailable result means required binding/contract or guard evidence is missing; it is distinct from a no-match result, where there is no embedding to guard. Each proposed edit is reparsed independently, then the combined per-document batch is checked atomically; conflicts reject the whole batch. Previews never write input files and establish syntax only, not semantic equivalence.
 
-The shared `CheckedEdit` reuse rule requires two independent consumers: recipe previews are consumer #1; task-115's `grammar_self` rename is consumer #2 and will consume this module rather than maintain a local duplicate. The primitive owns snapshot-bound byte safety; consumers own semantic refusals such as unresolved/ambiguous symbols, target-name collisions, and re-resolution proof.
+The shared `CheckedEdit` primitive now has two consumers: recipe previews and `grammar_self`'s resolved-nonterminal rename. It owns snapshot-bound byte safety; each consumer owns its semantic refusals such as unresolved/ambiguous symbols, target-name collisions, and re-resolution proof.
+
+## Grammar self-analysis
+
+`grammar-self rename GRAMMAR.pyglot LEXER.lex OLD_NAME NEW_NAME [--preview]` prints a checked, re-resolved preview and never writes input files. It uses the existing generated description-language symbol index; ambiguous, unresolved, invalid, reserved, no-op, or colliding renames are typed refusals. See the [grammar-engineering tutorial](../../docs/tutorial/grammar-engineering/README.md) for the API, invariants, runnable command, and limitations.
 
 Expected old bytes must exactly cover the half-open UTF-8 byte range. Exact duplicate edits coalesce by snapshot, range, expected bytes, and replacement (never by provenance), while origins remain reportable. Other overlaps reject atomically. Distinct insertions at one coordinate and insertions touching a replacement range conflict; no ordering is applied while that conflict policy is active. If explicit insertion ordering is opted into later, its total order is `(range.start, edit-sequence ordinal)`. An empty edit batch is a neutral preview of the unchanged source; consumers decide whether zero proposals are semantically acceptable.
 
