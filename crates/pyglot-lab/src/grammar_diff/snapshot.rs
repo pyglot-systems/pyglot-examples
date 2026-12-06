@@ -11,9 +11,11 @@
 
 use pyglot::lex::GlobalScannerPlan;
 use pyglot::parser::ParserPlan;
-use pyglot_lab::analysis::{ByteSpan, DefinitionCache};
+use pyglot_lab::analysis::{
+    AnalysisDiagnostic, ByteSpan, DefinitionCache, InspectionReport, StructureNode,
+};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 /// Protocol version of the `grammar-diff` report envelope.
 pub const PROTOCOL: u32 = 1;
@@ -83,7 +85,21 @@ pub enum ProjectionError {
     /// scaffold entry point fails closed with this variant, so an unimplemented
     /// projection can never be mistaken for an empty snapshot that compares equal.
     NotImplemented(&'static str),
+    /// One of the repository's own meta grammars did not compile, named by its
+    /// language key. Nothing can be projected then, so a caller must report an error
+    /// rather than a comparison result.
+    MetaGrammar(&'static str),
 }
+
+/// Language keys and authored sources of the two meta grammars every snapshot is
+/// projected through. These are the repository's own descriptions, shipped next to
+/// this crate, not copies of them.
+const GRAMMAR_META_KEY: &str = "pyglot-grammar-meta";
+const LEXER_META_KEY: &str = "pyglot-lexer-meta";
+const GRAMMAR_META_SOURCE: &str = include_str!("../../grammars/pyglot-grammar.pyglot");
+const GRAMMAR_META_LEXER: &str = include_str!("../../grammars/pyglot-grammar.lex");
+const LEXER_META_SOURCE: &str = include_str!("../../grammars/pyglot-lexer.pyglot");
+const LEXER_META_LEXER: &str = include_str!("../../grammars/pyglot-lexer.lex");
 
 /// Owns the two Pyglot meta grammars that every authored description is projected
 /// through: `pyglot-grammar-meta` (`grammars/pyglot-grammar.pyglot` plus its sibling
@@ -101,8 +117,305 @@ pub struct MetaParsers {
 
 impl MetaParsers {
     /// Configure both meta languages before any authored file is opened.
+    ///
+    /// Both keys are configured up front even though a grammar-only projection needs
+    /// only one of them: a half-configured parser set would let a lexical comparison
+    /// silently fall back to a grammar projection, which would read as a lexical
+    /// agreement.
     pub fn prepare() -> Result<Self, ProjectionError> {
-        Err(ProjectionError::NotImplemented("meta parser configuration"))
+        let mut cache = DefinitionCache::default();
+        for (language, grammar_source, lexer_source) in [
+            (GRAMMAR_META_KEY, GRAMMAR_META_SOURCE, GRAMMAR_META_LEXER),
+            (LEXER_META_KEY, LEXER_META_SOURCE, LEXER_META_LEXER),
+        ] {
+            if !cache
+                .configure(language, grammar_source, lexer_source)
+                .ready
+            {
+                return Err(ProjectionError::MetaGrammar(language));
+            }
+        }
+        Ok(Self { cache })
+    }
+
+    /// Project one authored description through `language`, accepting a missing final
+    /// line ending and keeping every exposed span within `source`.
+    fn inspect(&mut self, language: &str, source: &str) -> InspectionReport {
+        self.cache.inspect_description(language, source)
+    }
+}
+
+/// Collect every component node labelled `name` in authored observation order.
+///
+/// Nested matches are kept because `Expression` nests inside a parenthesised `Atom`;
+/// the labels used by this projection never nest, so the extra descent costs nothing
+/// and the helper stays correct for a nested label.
+fn collect_components<'a>(
+    nodes: &'a [StructureNode],
+    name: &str,
+    found: &mut Vec<&'a StructureNode>,
+) {
+    for node in nodes {
+        if node.kind == "component" && node.name == name {
+            found.push(node);
+        }
+        collect_components(&node.children, name, found);
+    }
+}
+
+/// Direct child components labelled `name`, in authored order.
+fn child_components<'a>(node: &'a StructureNode, name: &str) -> Vec<&'a StructureNode> {
+    node.children
+        .iter()
+        .filter(|child| child.kind == "component" && child.name == name)
+        .collect()
+}
+
+/// First direct child component labelled `name`.
+fn first_component<'a>(node: &'a StructureNode, name: &str) -> Option<&'a StructureNode> {
+    node.children
+        .iter()
+        .find(|child| child.kind == "component" && child.name == name)
+}
+
+/// First direct child terminal labelled `name`.
+fn first_terminal<'a>(node: &'a StructureNode, name: &str) -> Option<&'a StructureNode> {
+    node.children
+        .iter()
+        .find(|child| child.kind == "terminal" && child.name == name)
+}
+
+/// Whether `node` has a direct child terminal labelled `name`.
+fn has_terminal(node: &StructureNode, name: &str) -> bool {
+    node.children
+        .iter()
+        .any(|child| child.kind == "terminal" && child.name == name)
+}
+
+/// Slice a node's authored lexeme out of the source it was parsed from.
+///
+/// A structure label names a symbol; it is not the authored text. Only this slice is
+/// evidence of an authored name or literal, and a node with no usable span yields
+/// `None` so the caller records a projection gap instead of inventing a name.
+fn lexeme<'a>(node: &StructureNode, source: &'a str) -> Option<&'a str> {
+    let span = node.span.as_ref()?;
+    source.get(span.start..span.end)
+}
+
+/// Decode a meta `STRING` atom into the literal text it denotes.
+///
+/// The meta grammar carries the atom as source text including its quotation marks, so
+/// the sliced lexeme is unescaped here. An unknown escape or an unquoted lexeme yields
+/// `None`: an invented literal could produce a witness the author never wrote.
+fn decode_string_literal(lexeme: &str) -> Option<String> {
+    let inner = lexeme
+        .strip_prefix('"')
+        .and_then(|text| text.strip_suffix('"'))?;
+    let mut decoded = String::with_capacity(inner.len());
+    let mut characters = inner.chars();
+    while let Some(character) = characters.next() {
+        if character != '\\' {
+            decoded.push(character);
+            continue;
+        }
+        match characters.next()? {
+            'n' => decoded.push('\n'),
+            'r' => decoded.push('\r'),
+            't' => decoded.push('\t'),
+            '0' => decoded.push('\0'),
+            '\\' => decoded.push('\\'),
+            '"' => decoded.push('"'),
+            '\'' => decoded.push('\''),
+            _ => return None,
+        }
+    }
+    Some(decoded)
+}
+
+/// Project an `Expression` node: one sequence, or the authored alternation.
+fn project_expression(expression: &StructureNode, source: &str) -> Shape {
+    let sequences = child_components(expression, "Sequence");
+    if sequences.is_empty() {
+        return Shape::Unreadable;
+    }
+    let mut alternatives: Vec<Shape> = sequences
+        .into_iter()
+        .map(|sequence| project_sequence(sequence, source))
+        .collect();
+    if alternatives.len() == 1 {
+        return alternatives.pop().expect("one alternative was checked");
+    }
+    Shape::Choice { alternatives }
+}
+
+/// Project a `Sequence` node: one element, or juxtaposition in authored order.
+fn project_sequence(sequence: &StructureNode, source: &str) -> Shape {
+    let post_fixes = child_components(sequence, "Postfix");
+    if post_fixes.is_empty() {
+        return Shape::Unreadable;
+    }
+    let mut items: Vec<Shape> = post_fixes
+        .into_iter()
+        .map(|post_fix| project_postfix(post_fix, source))
+        .collect();
+    if items.len() == 1 {
+        return items.pop().expect("one element was checked");
+    }
+    Shape::Sequence { items }
+}
+
+/// Project a `Postfix` node, folding the quantifier into `Shape::Repeat`.
+fn project_postfix(post_fix: &StructureNode, source: &str) -> Shape {
+    let Some(atom) = first_component(post_fix, "Atom") else {
+        return Shape::Unreadable;
+    };
+    let body = project_atom(atom, source);
+    match first_component(post_fix, "Quantifier").and_then(quantifier_name) {
+        Some(quantifier) => Shape::Repeat {
+            quantifier,
+            body: Box::new(body),
+        },
+        None => body,
+    }
+}
+
+/// Closed quantifier name for a `Quantifier` node.
+fn quantifier_name(quantifier: &StructureNode) -> Option<&'static str> {
+    if has_terminal(quantifier, "OPTIONAL") {
+        Some("optional")
+    } else if has_terminal(quantifier, "STAR") {
+        Some("star")
+    } else if has_terminal(quantifier, "PLUS") {
+        Some("plus")
+    } else {
+        None
+    }
+}
+
+/// Project an `Atom` node: a reference, a decoded literal, or a parenthesised body.
+fn project_atom(atom: &StructureNode, source: &str) -> Shape {
+    if let Some(identifier) = first_terminal(atom, "IDENT") {
+        return lexeme(identifier, source)
+            .map(|name| Shape::Reference {
+                name: name.to_owned(),
+            })
+            .unwrap_or(Shape::Unreadable);
+    }
+    if let Some(literal) = first_terminal(atom, "STRING") {
+        return match lexeme(literal, source).and_then(decode_string_literal) {
+            Some(value) => Shape::Literal { value },
+            None => Shape::Unreadable,
+        };
+    }
+    if has_terminal(atom, "LPAREN") {
+        return first_component(atom, "Expression")
+            .map(|expression| project_expression(expression, source))
+            .unwrap_or(Shape::Unreadable);
+    }
+    Shape::Unreadable
+}
+
+/// Closed evidence for diagnostics that made a projection fail: categories, spans, and
+/// the core message text as evidence only.
+fn diagnostics_evidence(diagnostics: &[AnalysisDiagnostic]) -> Value {
+    Value::Array(
+        diagnostics
+            .iter()
+            .map(|diagnostic| {
+                json!({
+                    "category": diagnostic.category,
+                    "span": diagnostic.span,
+                    "detail": diagnostic.message,
+                })
+            })
+            .collect(),
+    )
+}
+
+impl GrammarSnapshot {
+    /// Project the authored structure of one grammar description.
+    ///
+    /// The projection runs only when the meta parse accepted the whole text. A partial
+    /// parse is not projected: a missing `RuleDefinition` node would otherwise be
+    /// reported as a deleted definition, which is the worst possible false claim for
+    /// this command, so the whole grammar layer is withheld with
+    /// `meta_parse_rejected` and its diagnostic evidence instead.
+    ///
+    /// `plan` and `schema` stay `None` here: those layers are attached by
+    /// [`Snapshot::build`], and until they land `None` means "not projected", which
+    /// covers both the withheld case and the not-yet-implemented case.
+    pub fn project(grammar_source: &str, meta: &mut MetaParsers) -> Self {
+        let report = meta.inspect(GRAMMAR_META_KEY, grammar_source);
+        if !report.accepted {
+            return Self {
+                withheld: Some(Withheld {
+                    reason: "meta_parse_rejected",
+                    evidence: json!({ "diagnostics": diagnostics_evidence(&report.diagnostics) }),
+                }),
+                axiom: None,
+                declared_terminals: Vec::new(),
+                rules: Vec::new(),
+                duplicate_authored_names: Vec::new(),
+                plan: None,
+                schema: None,
+            };
+        }
+        let mut headers = Vec::new();
+        collect_components(&report.structure, "HeaderDeclaration", &mut headers);
+        let mut axiom = None;
+        let mut declared_terminals = Vec::new();
+        for header in headers {
+            let kind = first_component(header, "DeclarationKind")
+                .and_then(|kind| first_terminal(kind, "IDENT"))
+                .and_then(|terminal| lexeme(terminal, grammar_source));
+            let name = first_component(header, "DeclarationName")
+                .and_then(|name| first_terminal(name, "IDENT"))
+                .and_then(|terminal| lexeme(terminal, grammar_source));
+            match (kind, name) {
+                // A repeated axiom or terminal declaration adds no authored identity;
+                // the plan layer reports the core's own duplicate diagnostics.
+                (Some("axiom"), Some(name)) if axiom.is_none() => axiom = Some(name.to_owned()),
+                (Some("terminal"), Some(name)) => declared_terminals.push(name.to_owned()),
+                _ => {}
+            }
+        }
+        let mut definitions = Vec::new();
+        collect_components(&report.structure, "RuleDefinition", &mut definitions);
+        let mut rules: Vec<AuthoredRule> = Vec::new();
+        let mut duplicate_authored_names = Vec::new();
+        for definition in definitions {
+            let Some(name) = first_terminal(definition, "IDENT")
+                .and_then(|name| lexeme(name, grammar_source))
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            if rules.iter().any(|rule| rule.name == name) {
+                duplicate_authored_names.push(name);
+                continue;
+            }
+            let body = first_component(definition, "Expression")
+                .map(|expression| project_expression(expression, grammar_source))
+                .unwrap_or(Shape::Unreadable);
+            rules.push(AuthoredRule {
+                name,
+                span: definition.span,
+                body,
+            });
+        }
+        // A repeated authored name is a set, so it is sorted rather than left in
+        // observation order; the rule lists above stay in authored order on purpose.
+        duplicate_authored_names.sort();
+        duplicate_authored_names.dedup();
+        Self {
+            withheld: None,
+            axiom,
+            declared_terminals,
+            rules,
+            duplicate_authored_names,
+            plan: None,
+            schema: None,
+        }
     }
 }
 
@@ -240,8 +553,8 @@ pub struct GrammarSnapshot {
     /// and is reported here as well so the authored projection is not silently
     /// truncated to the first definition.
     pub duplicate_authored_names: Vec<String>,
-    /// Plan layer, or `None` when it was not attempted because the structure was
-    /// withheld.
+    /// Plan layer. `None` means the layer was not projected: either the authored
+    /// structure was withheld, or the layer is not implemented yet.
     pub plan: Option<PlanState>,
     /// Structural layer, `None` under the same condition as [`Self::plan`].
     pub schema: Option<SchemaEvidence>,
@@ -321,19 +634,161 @@ impl Snapshot {
 
 #[cfg(test)]
 mod tests {
-    use super::{DifferenceCategory, IdentitySource, MetaParsers, ProjectionError};
+    use super::{
+        decode_string_literal, DifferenceCategory, GrammarSnapshot, IdentitySource, MetaParsers,
+        ProjectionError, Shape, Snapshot,
+    };
 
-    /// The scaffold fails closed: it reports a typed not-implemented state instead of
-    /// an empty snapshot, which a caller could misread as "the two grammars agree".
     #[test]
     fn scaffold_reports_not_implemented() {
-        let error = MetaParsers::prepare()
+        let mut meta = MetaParsers::prepare().expect("the repository meta grammars must compile");
+        let error = Snapshot::build("A = B\n", None, &mut meta)
             .err()
-            .expect("scaffold must not report prepared parsers");
+            .expect("the entry point stays fail-closed until both layers are projected");
         assert!(
-            matches!(&error, ProjectionError::NotImplemented(stage) if *stage == "meta parser configuration"),
+            matches!(&error, ProjectionError::NotImplemented(stage) if *stage == "snapshot projection"),
             "{error:?}"
         );
+    }
+
+    /// The repository's own JSON grammar is asserted structurally rather than as
+    /// rendered text, so reformatting the authored file cannot silently move these
+    /// expectations, and a projection that only looks right when printed cannot pass.
+    #[test]
+    fn json_grammar_projects_authored_structure() {
+        let source = include_str!("../../grammars/json.pyglot");
+        let mut meta = MetaParsers::prepare().expect("the repository meta grammars must compile");
+        let snapshot = GrammarSnapshot::project(source, &mut meta);
+        assert!(snapshot.withheld.is_none(), "{:?}", snapshot.withheld);
+        assert_eq!(snapshot.axiom.as_deref(), Some("Value"));
+        assert_eq!(
+            snapshot.declared_terminals.first().map(String::as_str),
+            Some("LBRACE")
+        );
+        assert_eq!(snapshot.declared_terminals.len(), 11);
+        assert!(snapshot.duplicate_authored_names.is_empty());
+        let array = snapshot
+            .rules
+            .iter()
+            .find(|rule| rule.name == "Array")
+            .expect("Array rule");
+        let expected = Shape::Sequence {
+            items: vec![
+                Shape::Reference {
+                    name: "LBRACKET".to_owned(),
+                },
+                Shape::Repeat {
+                    quantifier: "optional",
+                    body: Box::new(Shape::Reference {
+                        name: "Elements".to_owned(),
+                    }),
+                },
+                Shape::Reference {
+                    name: "RBRACKET".to_owned(),
+                },
+            ],
+        };
+        assert_eq!(array.body, expected);
+        let span = array.span.expect("rule span");
+        assert!(source
+            .get(span.start..span.end)
+            .expect("span inside source")
+            .starts_with("Array ="));
+        let value = snapshot
+            .rules
+            .iter()
+            .find(|rule| rule.name == "Value")
+            .expect("Value rule");
+        let Shape::Choice { alternatives } = &value.body else {
+            panic!("Value is an alternation: {:?}", value.body)
+        };
+        assert_eq!(alternatives.len(), 7);
+    }
+
+    /// Quantifiers and parenthesised groups are structure, and a literal atom is
+    /// decoded to the text it denotes instead of being kept as quoted source.
+    #[test]
+    fn quantifier_group_and_literal_are_projected() {
+        let source = "axiom Root\nRoot = A (B | C)* \"x\\ty\"\nA = B?\n";
+        let mut meta = MetaParsers::prepare().expect("the repository meta grammars must compile");
+        let snapshot = GrammarSnapshot::project(source, &mut meta);
+        assert!(snapshot.withheld.is_none(), "{:?}", snapshot.withheld);
+        let root = snapshot
+            .rules
+            .iter()
+            .find(|rule| rule.name == "Root")
+            .expect("Root rule");
+        let Shape::Sequence { items } = &root.body else {
+            panic!("Root is a sequence: {:?}", root.body)
+        };
+        assert_eq!(items.len(), 3);
+        assert_eq!(
+            items[1],
+            Shape::Repeat {
+                quantifier: "star",
+                body: Box::new(Shape::Choice {
+                    alternatives: vec![
+                        Shape::Reference {
+                            name: "B".to_owned()
+                        },
+                        Shape::Reference {
+                            name: "C".to_owned()
+                        },
+                    ]
+                }),
+            }
+        );
+        assert_eq!(
+            items[2],
+            Shape::Literal {
+                value: "x\ty".to_owned()
+            }
+        );
+        let a = snapshot
+            .rules
+            .iter()
+            .find(|rule| rule.name == "A")
+            .expect("A rule");
+        assert_eq!(
+            a.body,
+            Shape::Repeat {
+                quantifier: "optional",
+                body: Box::new(Shape::Reference {
+                    name: "B".to_owned()
+                }),
+            }
+        );
+    }
+
+    /// An `@` annotation is not syntax of the repository meta grammar, so the whole
+    /// grammar layer is withheld with a named reason instead of a partial projection
+    /// that would report the unreadable rules as deleted.
+    #[test]
+    fn annotated_grammar_withholds_the_whole_layer() {
+        let source = "axiom Member\nMember = @key STRING COLON Value\n";
+        let mut meta = MetaParsers::prepare().expect("the repository meta grammars must compile");
+        let snapshot = GrammarSnapshot::project(source, &mut meta);
+        let withheld = snapshot
+            .withheld
+            .expect("an @ annotation is not meta-grammar syntax");
+        assert_eq!(withheld.reason, "meta_parse_rejected");
+        assert!(
+            snapshot.rules.is_empty() && snapshot.axiom.is_none() && snapshot.plan.is_none(),
+            "a withheld layer claims nothing"
+        );
+    }
+
+    /// A literal that cannot be decoded stays a projection gap: an invented literal
+    /// could produce a witness the author never wrote.
+    #[test]
+    fn literal_decoding_rejects_unknown_escapes() {
+        assert_eq!(decode_string_literal("\"a\\nb\"").as_deref(), Some("a\nb"));
+        assert_eq!(
+            decode_string_literal("\"\\\"quoted\\\"\"").as_deref(),
+            Some("\"quoted\"")
+        );
+        assert_eq!(decode_string_literal("\"unclosed"), None);
+        assert_eq!(decode_string_literal("\"unknown \\q escape\""), None);
     }
 
     /// The snake_case codes are the report's contract with scripts, so the spelling is
