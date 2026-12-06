@@ -10,6 +10,8 @@ Prefer Rust for substantive implementation, reusable language analysis, and sour
 
 Maintain sufficient semantic and algorithmic commentary throughout complex implementations. Explain conceptual operations, semantic phases, motivation, invariants and correctness constraints rather than narrating mechanical code operations. The conceptual meaning of an algorithm should be understandable without reverse-engineering individual assignments, loops and data structures. Apply this to new implementations and to existing algorithms when substantially modifying them; comment density follows semantic complexity, not line count.
 
+Preserve substantive implementation understanding while it is available: before completing a subfeature, handing work to another agent, retiring a workspace, or losing the working context, capture algorithmic intent, representation choices, subtle invariants, correctness constraints, counterexamples, and important negative knowledge where a future maintainer could not cheaply reconstruct them. The scope covers all substantial work of the session's lifetime, not only the current campaign, including knowledge recovered from worker reports and design evidence. Verify recovered understanding against the current implementation before writing it down; comments state current semantics only, established guarantees stay distinguishable from hypotheses, and public/private knowledge boundaries apply. This is preservation at subfeature checkpoints, not a mechanical repository-wide pass, and it must not interrupt productive implementation.
+
 ## Checks
 
 From the workspace root:
@@ -66,6 +68,62 @@ every promotion. These rules apply independently of any external workflow config
   Extend canonical implementations and documentation rather than
   creating competing versions.
 
+### Feature completion, documentation and discoverability
+
+Implementation, verification, documentation, examples and discoverability are
+integral parts of feature completion, not a later phase.
+
+- For meaningful features and independently usable subfeatures, update the
+  applicable user-facing, API, CLI, configuration and architectural
+  documentation: what the feature does, how to use it, when it is
+  appropriate, and its limitations.
+- Provide representative runnable examples or practical usage workflows
+  where appropriate, preferably executable and covered by regression tests
+  so documented behavior cannot go stale. Add diagrams or figures only where
+  they materially improve understanding.
+- Document important assumptions, invariants, trade-offs, design rationale
+  and unresolved issues in the owning design documentation.
+- Keep capabilities discoverable from the README, documentation index and
+  tutorials. Maintain a capability overview distinguishing implemented,
+  integrated, verified, experimental and planned functionality.
+- Keep documentation proportional to the change; extend existing canonical
+  documentation and tutorials instead of creating redundant new documents.
+  Close significant documentation gaps in existing functionality
+  retrospectively at integration milestones.
+- For research and performance work, preserve reproducible experiments,
+  commands, environment information, results and primary literature
+  references.
+- For grammar-driven demonstrations, document syntax, semantics, supported
+  cases, limitations and representative grammar/input examples; keep the
+  example's demonstrated behavior distinguishable from aspirational claims.
+
+Editor and development-infrastructure specifics:
+
+- Document user-facing commands, keybindings, configuration options,
+  prerequisites and practical workflows.
+- For workspace restoration and agent integration, explain persistence
+  behavior, identity preservation, recovery procedures, limitations and
+  failure handling.
+- For language workflows, distinguish configured capabilities from
+  functionality actually verified through representative editing,
+  navigation, formatting, debugging or testing operations.
+- Maintain a concise, discoverable everyday user guide.
+
+### Supplied knowledge and designs
+
+Treat supplied research, brainstorming results, technical supplements,
+implementation proposals, algorithms, documentation drafts, examples and
+experimental evidence as substantive engineering inputs. Read and reuse them
+instead of repeating the research or reconstructing developed proposals. When
+delegating, transfer the concrete knowledge, design details, code, examples,
+constraints and acceptance criteria to the implementing worker instead of
+reducing a rich proposal to an abstract assignment. Preserve useful supplied
+knowledge, including research candidates and negative results that are not
+immediately implemented, in their canonical owner. Supplied designs may be
+corrected or improved based on source evidence, implementation experience or
+better alternatives; distinguish established requirements from exploratory
+proposals.
+
 ### Commits
 
 - Organize commits into coherent, reasonably sized engineering
@@ -89,6 +147,8 @@ every promotion. These rules apply independently of any external workflow config
 - Regularly integrate completed, reviewed work into the canonical
   local development line throughout a campaign. Do not accumulate
   independent branches or defer integration unnecessarily.
+- After integration, verify the combined implementation, documentation
+  and examples, not only the individual change.
 - Retire completed workspaces and obsolete local campaign bookmarks
   once their useful work is integrated, workers no longer depend
   on them and unique local material is preserved.
