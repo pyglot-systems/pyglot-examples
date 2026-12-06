@@ -64,6 +64,10 @@ struct VisibleGraph {
 #[derive(Debug)]
 pub enum UiAction {
     SelectSource(TargetSpan),
+    EditTransitionEvent {
+        id: TransitionId,
+        replacement: String,
+    },
 }
 
 pub struct ViewState {
@@ -71,6 +75,7 @@ pub struct ViewState {
     steps_to_show: usize,
     selected_state: Option<StateId>,
     selected_transition: Option<TransitionId>,
+    replacement_event: String,
     graph: Option<VisibleGraph>,
 }
 
@@ -81,6 +86,7 @@ impl Default for ViewState {
             steps_to_show: usize::MAX,
             selected_state: None,
             selected_transition: None,
+            replacement_event: String::new(),
             graph: None,
         }
     }
@@ -373,6 +379,7 @@ pub fn show(
                                     if let Some(transition) = machine.transition(id) {
                                         view.selected_state = None;
                                         view.selected_transition = Some(id.clone());
+                                        view.replacement_event = transition.event().to_owned();
                                         if let Some(span) = transition.declaration_span() {
                                             action = Some(UiAction::SelectSource(span));
                                         }
@@ -418,6 +425,19 @@ pub fn show(
                     .declaration_span()
                     .map(|span| (span.start, span.end))
             ));
+            ui.horizontal(|ui| {
+                ui.label("Rename event token in source:");
+                ui.add_sized(
+                    [180.0, 24.0],
+                    egui::TextEdit::singleline(&mut view.replacement_event).char_limit(64),
+                );
+                if ui.button("Apply checked event rename").clicked() {
+                    action = Some(UiAction::EditTransitionEvent {
+                        id: id.clone(),
+                        replacement: view.replacement_event.clone(),
+                    });
+                }
+            });
         }
     }
     action

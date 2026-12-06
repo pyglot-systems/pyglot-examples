@@ -1156,6 +1156,8 @@ struct Workbench {
     csharp_frontend: Option<Arc<CSharpFrontend>>,
     state_machine_analysis: Option<state_machine_mode::Analysis>,
     state_machine_view: state_machine_mode::ViewState,
+    state_machine_undo: Option<String>,
+    state_machine_edit_error: Option<String>,
     csharp_highlights: Vec<HighlightSpan>,
     selected_csharp_span: Option<ByteSpan>,
     selected_csharp_token: Option<usize>,
@@ -1219,6 +1221,8 @@ impl Default for Workbench {
             csharp_frontend: None,
             state_machine_analysis: None,
             state_machine_view: state_machine_mode::ViewState::default(),
+            state_machine_undo: None,
+            state_machine_edit_error: None,
             csharp_highlights: Vec::new(),
             selected_csharp_span: None,
             selected_csharp_token: None,
@@ -1433,7 +1437,109 @@ impl Workbench {
             state_machine_mode::UiAction::SelectSource(span) => {
                 self.selected_span = Some(span);
             }
+            state_machine_mode::UiAction::EditTransitionEvent { id, replacement } => {
+                self.apply_state_machine_event_rename(id, replacement);
+            }
         }
+    }
+
+    fn apply_state_machine_event_rename(
+        &mut self,
+        id: state_machine_dsl::TransitionId,
+        replacement: String,
+    ) {
+        let Some(next_revision) = self.revision.checked_add(1) else {
+            self.state_machine_edit_error = Some("Source revision counter is exhausted.".into());
+            return;
+        };
+        let current_revision = state_machine_dsl::SourceRevision::new(self.revision);
+        let outcome = self
+            .state_machine_analysis
+            .as_ref()
+            .filter(|analysis| analysis.revision == self.revision)
+            .and_then(|analysis| analysis.result.as_ref().ok())
+            .ok_or(state_machine_dsl::SourceEditError::StaleRevision)
+            .and_then(|machine| {
+                let edit = machine.plan_transition_event_rename(
+                    &self.input,
+                    current_revision,
+                    &id,
+                    &replacement,
+                )?;
+                machine.apply_transition_event_rename(
+                    &self.input,
+                    current_revision,
+                    state_machine_dsl::SourceRevision::new(next_revision),
+                    &edit,
+                )
+            });
+
+        match outcome {
+            Ok(candidate) => {
+                // The old complete source snapshot is the undo unit. The candidate
+                // and its validated machine publish together only after revalidation.
+                let undo_source = self.input.clone();
+                self.publish_validated_state_machine(
+                    candidate.source().to_owned(),
+                    next_revision,
+                    candidate.machine().clone(),
+                );
+                self.state_machine_undo = Some(undo_source);
+                self.state_machine_edit_error = None;
+            }
+            Err(error) => self.state_machine_edit_error = Some(error.to_string()),
+        }
+    }
+
+    fn undo_state_machine_event_rename(&mut self) {
+        let Some(source) = self.state_machine_undo.clone() else {
+            return;
+        };
+        let Some(next_revision) = self.revision.checked_add(1) else {
+            self.state_machine_edit_error = Some("Source revision counter is exhausted.".into());
+            return;
+        };
+        let analysis = state_machine_mode::analyze(&source, next_revision);
+        match analysis.result {
+            Ok(machine) => {
+                self.publish_validated_state_machine(source, next_revision, machine);
+                self.state_machine_undo = None;
+                self.state_machine_edit_error = None;
+            }
+            Err(message) => {
+                self.state_machine_edit_error = Some(format!(
+                    "Undo snapshot unexpectedly failed revalidation: {message}"
+                ));
+            }
+        }
+    }
+
+    fn publish_validated_state_machine(
+        &mut self,
+        source: String,
+        revision: u64,
+        machine: state_machine_dsl::StateMachine,
+    ) {
+        self.input = source;
+        self.revision = revision;
+        self.analysis = Analysis::default();
+        self.state_machine_analysis = Some(state_machine_mode::Analysis {
+            revision,
+            result: Ok(machine),
+        });
+        self.analyzed_revision = revision;
+        self.analysis_worker_error = None;
+        self.pending = false;
+        self.state_machine_view.reset_snapshot();
+        self.selected_span = None;
+        self.selected_token = None;
+        self.selected_event = None;
+        self.selected_state = None;
+        self.selected_transition = None;
+        self.visible_graph = None;
+        self.pilot_matches = None;
+        self.tree_selection = None;
+        self.sync_structural_worker();
     }
 
     fn set_mode(&mut self, mode: WorkbenchMode) {
@@ -1520,6 +1626,8 @@ impl Workbench {
         self.analysis = Analysis::default();
         self.state_machine_analysis = None;
         self.state_machine_view.reset_snapshot();
+        self.state_machine_undo = None;
+        self.state_machine_edit_error = None;
         self.csharp_highlights.clear();
         self.visible_graph = None;
         self.pilot_matches = None;
@@ -3358,7 +3466,7 @@ impl eframe::App for Workbench {
                 WorkbenchMode::CSharp => self.show_csharp_sidebar(ui),
                 WorkbenchMode::StateMachine => {
                     ui.heading("State-machine source");
-                    ui.label("Graph selection highlights the exact source declaration; graph layout remains visual only.");
+                    ui.label("Graph selection highlights the exact declaration; event renames revalidate before publishing, and node placement is visual only.");
                     let source = code_editor(
                         ui,
                         &mut self.input,
@@ -3373,6 +3481,14 @@ impl eframe::App for Workbench {
                     }
                     if let Some(span) = self.selected_span {
                         ui.small(format!("Selected source bytes {}..{}", span.start, span.end));
+                    }
+                    if let Some(error) = &self.state_machine_edit_error {
+                        ui.colored_label(egui::Color32::LIGHT_RED, error);
+                    }
+                    if self.state_machine_undo.is_some()
+                        && ui.button("Undo last graph event rename").clicked()
+                    {
+                        self.undo_state_machine_event_rename();
                     }
                     ui.add_space(8.0);
                     ui.label(format!(
@@ -4071,6 +4187,71 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{mpsc, Barrier};
     use std::time::Duration;
+
+    #[test]
+    fn state_machine_event_rename_publishes_valid_snapshot_and_undoes_original() {
+        let mut app = Workbench::default();
+        app.mode = WorkbenchMode::StateMachine;
+        app.input = state_machine_mode::DEFAULT_SOURCE.to_owned();
+        app.revision = 50;
+        let analysis = state_machine_mode::analyze(&app.input, app.revision);
+        let transition_id = analysis
+            .result
+            .as_ref()
+            .expect("default machine validates")
+            .transitions()[0]
+            .id()
+            .clone();
+        app.state_machine_analysis = Some(analysis);
+        app.pending = false;
+
+        app.handle_state_machine_action(state_machine_mode::UiAction::EditTransitionEvent {
+            id: transition_id,
+            replacement: "accept".into(),
+        });
+        assert_eq!(app.revision, 51);
+        assert!(app.input.contains("on accept;"));
+        assert_eq!(
+            app.state_machine_undo.as_deref(),
+            Some(state_machine_mode::DEFAULT_SOURCE)
+        );
+        let renamed = app
+            .state_machine_analysis
+            .as_ref()
+            .and_then(|analysis| analysis.result.as_ref().ok())
+            .expect("new source and machine publish together");
+        assert_eq!(
+            renamed.source_revision(),
+            state_machine_dsl::SourceRevision::new(51)
+        );
+        assert_eq!(renamed.transitions()[0].event(), "accept");
+        assert!(!app.pending);
+
+        app.undo_state_machine_event_rename();
+        assert_eq!(app.revision, 52);
+        assert_eq!(app.input, state_machine_mode::DEFAULT_SOURCE);
+        assert!(app.state_machine_undo.is_none());
+        let restored = app
+            .state_machine_analysis
+            .as_ref()
+            .and_then(|analysis| analysis.result.as_ref().ok())
+            .expect("undo snapshot is reparsed and validated before publication");
+        assert_eq!(
+            restored.source_revision(),
+            state_machine_dsl::SourceRevision::new(52)
+        );
+        assert_eq!(restored.transitions()[0].event(), "coin");
+
+        let before_invalid_edit = app.input.clone();
+        let invalid_id = restored.transitions()[0].id().clone();
+        app.handle_state_machine_action(state_machine_mode::UiAction::EditTransitionEvent {
+            id: invalid_id,
+            replacement: "state".into(),
+        });
+        assert_eq!(app.input, before_invalid_edit);
+        assert_eq!(app.revision, 52);
+        assert!(app.state_machine_edit_error.is_some());
+    }
 
     #[test]
     fn real_parentheses_run_emits_spanned_tokens_and_postorder_reductions() {

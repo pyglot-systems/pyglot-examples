@@ -1547,6 +1547,28 @@ mod tests {
     }
 
     #[test]
+    fn event_rename_rejects_source_event_conflicts_after_revalidation() {
+        let source = "machine conflict { state locked; state unlocked; initial locked; transition locked -> unlocked on coin; transition locked -> locked on key; }";
+        let revision = SourceRevision::new(88);
+        let machine = validate(&parse_source_with_revision(source, revision).unwrap()).unwrap();
+        let id = machine.transitions()[0].id();
+        let edit = machine
+            .plan_transition_event_rename(source, revision, id, "key")
+            .expect("identifier-shaped replacement is planned against exact event bytes");
+
+        assert!(matches!(
+            machine.apply_transition_event_rename(
+                source,
+                revision,
+                SourceRevision::new(89),
+                &edit
+            ),
+            Err(SourceEditError::CandidateRejected(message))
+                if message.contains("targets both")
+        ));
+    }
+
+    #[test]
     fn graph_serializers_are_deterministic_and_escape_dot_strings() {
         let machine = validate(&spec(concat!(
             env!("CARGO_MANIFEST_DIR"),
