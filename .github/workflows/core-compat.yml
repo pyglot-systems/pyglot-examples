@@ -30,62 +30,19 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Run the validator unit tests
+        working-directory: pyglot-examples
+        run: python3 -m unittest discover -s tests -p "test_*.py"
       - name: Install the examples' Cargo toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: nightly-2026-08-04
-      - name: Test workspace calculator against current core
+      - name: Test workspace consumers against current core
         working-directory: pyglot-examples
         run: >-
           python3 scripts/validate_local_core.py
           --source-root .
-          --manifest-path crates/calculator/Cargo.toml
-          --package calculator
-          --core-path ../pyglot/core
-          --action test
-      - name: Test workspace convergence consumer against current core
-        working-directory: pyglot-examples
-        run: >-
-          python3 scripts/validate_local_core.py
-          --source-root .
-          --manifest-path crates/convergence/Cargo.toml
-          --package convergence
-          --core-path ../pyglot/core
-          --action test
-      - name: Test pyglot-lab against current core
-        working-directory: pyglot-examples
-        run: >-
-          python3 scripts/validate_local_core.py
-          --source-root .
-          --manifest-path crates/pyglot-lab/Cargo.toml
-          --package pyglot-lab
-          --core-path ../pyglot/core
-          --action test
-      - name: Test pyglot-visualizer against current core
-        working-directory: pyglot-examples
-        run: >-
-          python3 scripts/validate_local_core.py
-          --source-root .
-          --manifest-path crates/pyglot-visualizer/Cargo.toml
-          --package pyglot-visualizer
-          --core-path ../pyglot/core
-          --action test
-      - name: Test token-source against current core
-        working-directory: pyglot-examples
-        run: >-
-          python3 scripts/validate_local_core.py
-          --source-root .
-          --manifest-path crates/token-source/Cargo.toml
-          --package token-source
-          --core-path ../pyglot/core
-          --action test
-      - name: Test C# modernizer against current core
-        working-directory: pyglot-examples
-        run: >-
-          python3 scripts/validate_local_core.py
-          --source-root .
-          --manifest-path crates/csharp-modernize/Cargo.toml
-          --package csharp-modernize
+          --group workspace=calculator,convergence,csharp-modernize,pyglot-lab,pyglot-visualizer,state-machine-dsl,token-source
           --core-path ../pyglot/core
           --action test
       - name: Test standalone Kaleidoscope against current core
