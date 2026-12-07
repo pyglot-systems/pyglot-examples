@@ -109,3 +109,16 @@ optimization: never run the override against canonical consumer manifests or
 lockfiles, and never commit the regenerated temporary lockfile as a compatibility
 result. The compatibility job is read-only with respect to consumer pins and
 publishes no refs or artifacts.
+
+## Validator unit tests
+
+`tests/test_validate_local_core.py` covers this script against a fake Cargo:
+disposable-copy isolation, per-package dependency proofs, grouping, fail-closed
+metadata and timeout handling, target-cache fingerprint invalidation, and the
+fail-closed invariant that every direct core consumer appears in
+`.github/workflows/core-compat.yml`. The compatibility job runs the suite
+before its disposable builds start. Locally, from the repository root:
+
+```sh
+python3 -m unittest discover -s tests -p "test_*.py"
+```
