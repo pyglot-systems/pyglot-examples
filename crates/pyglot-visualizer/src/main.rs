@@ -29,9 +29,12 @@ use structural_query::{
 };
 use structural_worker::StructuralQueryWorker;
 
-const GRAMMAR: &str = "axiom Document\nterminal LEFT\nterminal RIGHT\n\nDocument = Group*\nGroup = LEFT Document RIGHT\n";
-const LEXER: &str =
-    "LEFT = \"(\" -> LEFT\nRIGHT = \")\" -> RIGHT\nWHITESPACE = [\" \" \\t \\r \\n]+ -> skip\n";
+// The startup grammar and lexer are the canonical parentheses samples owned by
+// pyglot-lab, included byte-for-byte at compile time rather than embedded as a
+// second copy: an edited or renamed file moves the visualizer's default state
+// with it (or fails to compile), so the two demonstrations cannot drift apart.
+const GRAMMAR: &str = include_str!("../../pyglot-lab/grammars/parentheses.pyglot");
+const LEXER: &str = include_str!("../../pyglot-lab/grammars/parentheses.lex");
 const INPUT: &str = "(()())";
 const MAX_INPUT_BYTES: usize = MAX_CSHARP_INPUT_BYTES;
 const MAX_DEFINITION_BYTES: usize = 64 * 1024;
