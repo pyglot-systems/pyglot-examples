@@ -14,13 +14,68 @@ Parser preparation is keyed by exact grammar text and scanner preparation by exa
 
 A second full visualizer-suite run (`cargo test --locked -p pyglot-visualizer -- --nocapture --test-threads=1`, 50 passed) on the same CPU/affinity/compiler measured parser preparation at 8.096 s, latest cached reanalysis at 234.1 ms, and latest acceptance-to-result at 8.330 s. The same run's four-case cache matrix measured initial analysis 1.884 ms, input-only edit 74.4 µs, grammar-only edit 928.7 µs, and lexer-only edit 369.7 µs; parser preparation totaled 2.134 ms and scanner preparation 729.5 µs, with two hits and two misses per cache and revisions `[1, 2, 3, 4]`. The UI-side admission/coalescing probe took 25.507 µs for four queued, four deferred, and 63 edits. This run's RSS samples also remained above baseline after worker drop; the figures are allocator/process measurements, not logical cache size. These exploratory samples ran under different concurrent system load, so they do not establish percentage changes or a general latency bound.
 
-- **Canonical ELR pilot:** actual generated start state, transitions, candidate machine positions, base/closure and final status, and candidate-indexed static `pi` lookahead. The directed graph uses `egui_graphs`' hierarchical layout, interactive node selection, arrowed transitions, and routed parallel edges/self-loops. Drag empty space to pan, Ctrl+wheel to zoom, and drag nodes to reposition them. Filter by state/component/symbol/lookahead, page through bounded groups of 64 states, or enable a 1–4 hop undirected neighborhood around the selected state. Coordinates remain presentation-only.
+- **Canonical ELR pilot:** actual generated start state, transitions, candidate machine positions, base/closure and final status, and candidate-indexed static `pi` lookahead. The directed graph uses `egui_graphs`' hierarchical layout, interactive node selection, arrowed transitions, and routed parallel edges/self-loops. Drag empty space to pan, Ctrl+wheel to zoom, and drag nodes to reposition them. Filter by state/component/symbol/lookahead, page through bounded groups of 64 states, or enable a 1–4 hop undirected neighborhood around the selected state. A startup can open the pane with one state already selected, through `--state` in the startup options below. Coordinates remain presentation-only.
 - **Tokens:** generated scanner token identities and half-open UTF-8 byte spans; click a token to highlight its input bytes.
 - **Observed derivation:** actual component-collapsed source observer events, with exact token spans where the scanner supplies them. Selecting a token event links to its input bytes.
 - **Structural query (opt-in):** strict structural matching over a successfully parsed target snapshot. Results retain each embedding as a separate group with its matched target nodes and named captures; clicking a result or capture highlights its available source span.
 - **Recipe results (explicit):** load one saved recipe pack by path and inspect bounded typed outcomes, rule metadata, captures, and source spans against the current grammar/lexer/input snapshot.
 
 Examples include nested groups, Unicode-spanned tokens, invalid/incomplete input, and conflicting expression grammar. Definitions and target input are limited to 64 KiB; the UI caps visible tokens at 10,000, retained events at 5,000, and graph pages at 64 states and 2,000 transitions, reporting omitted transitions. Filter matching is cached by the definition, text, and neighborhood query rather than recomputed on every repaint. Rendering limits affect only the view; inspection coordinates are local to the current plan and must not be persisted or compared across builds. The widget's deterministic directed hierarchical DFS layout handles cycles by marking visited nodes; cyclic back-edges remain visible but the layout is not SCC-condensed and may place an edge across layers. Users can drag nodes or open a focused neighborhood.
+
+## Command-line startup options
+
+Every option only seeds the workbench's initial state and its initial window. Analysis semantics, worker admission limits and the panes' own rendering limits are unchanged, and an option-free run still starts on the compiled-in parentheses grammar, lexical rules and input in **Grammar** mode with the **Canonical ELR pilot** pane and the original 1280×820 window.
+
+- `--mode grammar|csharp|state-machine` — selects the top-bar mode. The mode keeps its own default pane and, in C# and state-machine mode, its own default source.
+- `--pane <pane>` — selects the central-panel tab: `pilot`, `tokens`, `derivation`, `tree`, `structural-query`, `captures`, `diagnostics`, `preview`, `recipe-results`, `state-machine`. A pane the selected mode renders no view for falls back to that mode's default pane, so the window never opens on an empty central panel.
+- `--grammar PATH`, `--lexer PATH`, `--input PATH` — replace the corresponding editor buffer with the file's exact contents.
+- `--query TEXT` — sets the structural-query editor text, up to the pane's own 16384-byte query limit. No query is invented when the option is absent, and a query the selected pane cannot display is not submitted.
+- `--state <N>` — selects pilot state `m<N>` in the **Canonical ELR pilot** pane, so a captured frame can show one state's candidates and transitions. The number is the pilot's own state number, the one the pane prints in its `m<N>` node labels and in its `m<N> candidates` heading, and the one clicking a state stores — not a position in the state list, and not a position on a page. It is judged against the pilot the startup's grammar generates; a number that pilot does not contain is one line on stderr naming the state and the states the definition generates, and no window opens. Outside **Grammar** mode's pilot pane the option stores nothing and is not judged: the selection is that pane's, so a startup opening **Tokens**, a C# or state-machine view, or any other pane ignores it — including a state number the grammar's pilot would reject. A `--pane` the selected mode falls back from to the pilot pane *is* the pilot pane, and the state applies there. The selection survives into the first analysed frame on the state-list page that addresses it, and a later source edit or mode switch clears it exactly as those transitions clear a selection made by clicking a state.
+- `--size WxH` — initial inner window size in logical pixels, for example `--size 1600x900`. The window never shrinks below its 760×520 minimum, so a smaller request is raised to it: a size that is meant to come back unchanged in a later capture has to be at least 760×520.
+- `--fullscreen` — start fullscreen, so a single-window capture is unambiguous on a tiled compositor.
+- `--help` — print usage and exit 0.
+
+Grammar, lexer and input paths are read as UTF-8 and must fit the workbench's existing 64 KiB source limits, and the query text must fit the structural-query pane's own 16 KiB limit. A missing or unreadable path, an oversized file or query, an unknown flag, a repeated flag or a malformed size is one line on stderr and exit 1; nothing falls back to a default source and nothing is truncated. Each option is accepted once, and the whole invocation is checked before any path is opened, so a repeated flag is reported even when an earlier occurrence of it named a file the filesystem would have rejected first. What that first check decides is spelling, not meaning: a `--state` number is judged against the pilot the whole invocation selects, which is why a `--grammar` written after `--state` still decides the state's range, and a definition that builds no pilot leaves the state unapplied rather than failing the startup — the definition's own diagnostic belongs to the panes, like every other source problem's. A replaced source goes through the same transition a keystroke uses: the snapshot revision advances, the previous result is cleared rather than re-attributed to the new source, and the analysis worker publishes the new result through the ordinary staleness checks. Every option that changes what is analysed is applied in one startup pass, so a startup advances the snapshot revision and re-queues the analysis once, however many options it names. Diagnostics about the supplied sources therefore appear in the workbench panes, not on the terminal.
+
+`--grammar`, `--lexer` and `--query` are grammar-mode state: the authored-grammar and lexical-rules editors are the left pane of **Grammar** mode, and the structural-query view is a **Grammar**-mode tab. In C# and state-machine mode the left pane holds one source editor and the central tabs are that mode's own views, so in those modes the three options store what they were given — the buffers are still there after a switch back to **Grammar** mode — without any widget rendering them, and they take no part in the analysis, which reads only the mode's own source. `--input` is the exception: it is the edited source in all three modes. `--state` is narrower still — it is the pilot pane's selection, and a startup that ends on any other pane stores none of it.
+
+Reproducible demonstrations, from the examples workspace root:
+
+```sh
+# Canonical ELR pilot graph: the checked-in JSON grammar over the checked-in JSON input.
+cargo run --locked -p pyglot-visualizer -- \
+  --grammar crates/pyglot-lab/grammars/json.pyglot \
+  --lexer crates/pyglot-lab/grammars/json.lex \
+  --input crates/pyglot-lab/fixtures/editor-example.json
+
+# The same pilot with one state selected, so the details panel shows that state's
+# candidates and their static π lookahead: m14 is the widest state the JSON pilot
+# contains, five items over nine π symbols, and its sibling m34 is equally wide.
+cargo run --locked -p pyglot-visualizer -- \
+  --state 14 \
+  --grammar crates/pyglot-lab/grammars/json.pyglot \
+  --lexer crates/pyglot-lab/grammars/json.lex \
+  --input crates/pyglot-lab/fixtures/editor-example.json
+
+# Structural query view over the same definitions and input, with the
+# member/key/value query documented in the structural-search tutorial.
+cargo run --locked -p pyglot-visualizer -- \
+  --pane structural-query \
+  --grammar crates/pyglot-lab/grammars/json.pyglot \
+  --lexer crates/pyglot-lab/grammars/json.lex \
+  --input crates/pyglot-lab/fixtures/editor-example.json \
+  --query '(component:Member (terminal:STRING) @key (component:Value) @value)'
+
+# C# frontend over one corpus fixture.
+cargo run --locked -p pyglot-visualizer -- \
+  --mode csharp --input crates/csharp-modernize/fixtures/sample.cs
+
+# State-machine mode over one valid DSL fixture.
+cargo run --locked -p pyglot-visualizer -- \
+  --mode state-machine --input crates/state-machine-dsl/fixtures/valid/turnstile.sm
+```
+
+The state-machine mode's built-in source *is* `crates/state-machine-dsl/fixtures/valid/turnstile.sm`, so that last `--input` states the default explicitly; it is what switches the same view onto another fixture, such as one under `crates/state-machine-dsl/fixtures/invalid/`. C# mode opens on **Tokens**; add `--pane tree`, `--pane captures`, `--pane diagnostics` or `--pane preview` to open a specific view. These commands need a display; `--size` and `--fullscreen` are what make a captured frame of them reproducible. Run headless, each of them still accepts its options and reads its paths, and then stops at the windowing layer with `neither WAYLAND_DISPLAY nor WAYLAND_SOCKET nor DISPLAY is set.` — a cheap way to tell a stale option or path from a missing display.
 
 ## Structural query view
 
@@ -57,7 +112,9 @@ From the examples workspace root, launch the same native workbench with:
 cargo run --locked -p pyglot-visualizer
 ```
 
-Choose **C# frontend** in the top bar. The left pane loads the evolving sample
+Choose **C# frontend** in the top bar, or start there directly with `--mode csharp`
+(see [Command-line startup options](#command-line-startup-options)).
+The left pane loads the evolving sample
 and selectable capability fixtures from the shared
 [`csharp-modernize` corpus](../csharp-modernize/fixtures/capabilities/corpus.json).
 For the exact guided walk-through and interpretation limits, see the

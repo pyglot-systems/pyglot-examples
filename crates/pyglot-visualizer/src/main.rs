@@ -19,7 +19,11 @@ use pyglot::parser::{
 use pyglot::pilot::token::TargetSpan;
 use pyglot::pilot::types::{NoTokenCause, TokenSource};
 use std::collections::VecDeque;
+use std::env;
+use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
+use std::process::ExitCode;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -1105,7 +1109,7 @@ enum WorkbenchMode {
     StateMachine,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Pane {
     Pilot,
     Tokens,
@@ -1550,18 +1554,21 @@ impl Workbench {
         self.sync_structural_worker();
     }
 
-    fn set_mode(&mut self, mode: WorkbenchMode) {
+    /// Record a mode selection: the mode's own pane and, in C# and state-machine
+    /// mode, its default source. Returns whether the mode actually changed, and
+    /// mints no snapshot — `set_mode` is the transition a caller uses when the mode
+    /// switch stands on its own.
+    fn select_mode(&mut self, mode: WorkbenchMode) -> bool {
         if self.mode == mode {
-            return;
+            return false;
         }
         self.mode = mode;
+        self.pane = default_pane(mode);
         match mode {
             WorkbenchMode::Grammar => {
-                self.pane = Pane::Pilot;
                 self.csharp_metadata_matches_source = false;
             }
             WorkbenchMode::CSharp => {
-                self.pane = Pane::Tokens;
                 if let Some(example) = self.csharp_examples.first() {
                     self.input = example.source.clone();
                     self.selected_csharp_example = Some(0);
@@ -1569,12 +1576,149 @@ impl Workbench {
                 }
             }
             WorkbenchMode::StateMachine => {
-                self.pane = Pane::StateMachine;
                 self.input = state_machine_mode::DEFAULT_SOURCE.to_owned();
                 self.state_machine_view = state_machine_mode::ViewState::default();
             }
         }
-        self.regenerate();
+        true
+    }
+
+    /// Apply a mode selection together with the new snapshot the mode's pane and
+    /// default source need. The top-bar mode buttons use this transition.
+    fn set_mode(&mut self, mode: WorkbenchMode) {
+        if self.select_mode(mode) {
+            self.regenerate();
+        }
+    }
+
+    /// Record a pane selection and return whether the pane actually changed, without
+    /// running the reactions `set_pane` owns.
+    fn select_pane(&mut self, pane: Pane) -> bool {
+        if self.pane == pane {
+            return false;
+        }
+        self.pane = pane;
+        true
+    }
+
+    /// Apply a pane selection: the structural-query worker is pane-scoped, so
+    /// entering that view creates it and leaving it requests shutdown without
+    /// joining on the calling thread; the recipe pane re-submits its loaded pack
+    /// because its results are attributed to a source snapshot. The central-panel
+    /// tab bar routes its selection through this transition, and `apply_startup`
+    /// records the pane with `select_pane` because it runs this reaction once for
+    /// the whole startup rather than once per selection.
+    fn set_pane(&mut self, pane: Pane) {
+        if !self.select_pane(pane) {
+            return;
+        }
+        self.sync_structural_worker();
+        if self.pane == Pane::RecipeResults {
+            self.regenerate();
+        }
+    }
+
+    /// Seed the workbench with the initial state requested on the command line.
+    ///
+    /// Every field is written through the same selections and edit paths the top bar
+    /// uses, so a startup invocation cannot reach a state the interactive workbench
+    /// would reject: the mode selection keeps its pane reconciliation and mode-default
+    /// source loading, the pane selection keeps the structural-worker activation rule
+    /// and the recipe pane's re-submission, and a replaced source goes through the one
+    /// transition that advances `revision` and publishes a fresh snapshot to the
+    /// analysis worker. Nothing here fabricates an analysis result or clears a
+    /// staleness check; `analyzed_revision` stays at its sentinel until the worker
+    /// publishes the snapshot these sources actually produced.
+    ///
+    /// One startup mints one source revision. The mode selection and the recipe-pane
+    /// selection each carry a regeneration of their own when they stand alone, so both
+    /// are recorded here and every snapshot they would have minted is folded into the
+    /// single `regenerate` at the end. A flag combination therefore queues only the
+    /// snapshot the caller described: `--mode csharp --input file` analyses `file`
+    /// rather than first analysing the corpus example the mode switch loads.
+    fn apply_startup(&mut self, startup: &Startup) {
+        if let Some(grammar) = &startup.grammar {
+            self.grammar = grammar.clone();
+        }
+        if let Some(lexer) = &startup.lexer {
+            self.lexer = lexer.clone();
+        }
+        // The mode selection is the one the top-bar button makes, so it keeps owning
+        // the mode-default pane and, in C# and state-machine mode, its own default
+        // source. It therefore runs before the requested input and pane: `--input` has
+        // to survive the mode's default source, and `--pane` is validated against the
+        // mode the selection actually picked.
+        let mode_selected = startup.mode.is_some_and(|mode| self.select_mode(mode));
+        if let Some(input) = &startup.input {
+            self.input = input.clone();
+            // Corpus compiler labels describe the fixture the corpus ships, not a
+            // file the caller supplied, so the input no longer carries them. This
+            // is the same invalidation the C# input editor applies on its first
+            // keystroke; the highlighted fixture index stays, as it does there.
+            self.csharp_metadata_matches_source = false;
+        }
+        if let Some(query) = &startup.query {
+            self.structural_query_text = query.clone();
+        }
+        // A pane the selected mode renders no view for falls back to that mode's
+        // default pane, the same fallback the mode buttons already apply, instead
+        // of a central panel that matches no `match self.pane` arm.
+        let pane_selected = startup
+            .pane
+            .filter(|pane| mode_accepts_pane(self.mode, *pane))
+            .is_some_and(|pane| self.select_pane(pane));
+        // The selected mode, a replaced source and the recipe pane's loaded pack each
+        // change what the next snapshot analyses, and that snapshot is minted once
+        // here. It is the same call a keystroke makes, so the revision advances, the
+        // previous result is cleared rather than re-attributed, and the new revision is
+        // queued for the worker, which publishes it through the ordinary staleness
+        // checks. The snapshot is what publishes the structural view for the pane the
+        // startup selected, because this transition syncs the pane-scoped worker.
+        let needs_snapshot = mode_selected
+            || startup.grammar.is_some()
+            || startup.lexer.is_some()
+            || startup.input.is_some()
+            // The pane is the one the mode kept when `--pane` named a pane that mode
+            // does not render, and a Grammar-mode startup cannot open on this pane
+            // without a selection, so this is the recipe pane's own re-submission.
+            || self.pane == Pane::RecipeResults;
+        if needs_snapshot {
+            self.regenerate();
+        }
+        // A pane selection that needed no new snapshot still owes the structural half
+        // of its reaction: entering the structural-query view creates its worker and
+        // publishes the pending view for the revision the constructor minted.
+        if pane_selected && !needs_snapshot {
+            self.sync_structural_worker();
+        }
+        // The structural-query pane renders the only query editor, so no interactive
+        // path can submit query work for a pane that has no view to show its result.
+        // A `--query` for any other pane is therefore stored but not submitted, and the
+        // published view stays `Disabled`, which is what leaving that pane publishes.
+        // The limit check belongs to the pane as well: an oversized query is a pane
+        // diagnostic only while that pane can show it, exactly as the pane reports a
+        // query an editor with no room for its error cannot produce.
+        if startup.query.is_some() && self.pane == Pane::StructuralQuery {
+            self.update_structural_query();
+        }
+        // The state selection is last because everything above can undo it: `regenerate`
+        // clears the pilot selection with the snapshot it mints, and the mode and pane
+        // selections decide whether the pilot pane is drawn at all. Applying it here is what
+        // makes the selection `parse_args` judged against the generated pilot survive into
+        // the first analysed frame, and what leaves a later edit or mode switch clearing it
+        // exactly as those transitions clear an interactive selection. The page travels with
+        // it because the pane drops a selection its drawn page does not contain.
+        //
+        // A startup that ends on any other pane stores nothing. The selection belongs to the
+        // pilot pane — no other view reads it — and a stored one would surface the first
+        // time the operator opened that pane, which is not what a startup that did not open
+        // there asked for.
+        if self.mode == WorkbenchMode::Grammar && self.pane == Pane::Pilot {
+            if let Some(state) = startup.state {
+                self.selected_state = Some(state.index);
+                self.state_page = state.page;
+            }
+        }
     }
 
     fn select_csharp_example(&mut self, index: usize) {
@@ -2981,6 +3125,37 @@ const MAX_VISIBLE_TRANSITIONS: usize = 2_000;
 const MAX_VISIBLE_CANDIDATES: usize = 500;
 const MAX_VISIBLE_OUTGOING: usize = 500;
 
+/// The pages `matching` addresses: the state list's own paging bound, where an empty
+/// state set still holds one page so the bound never underflows a `page - 1` clamp.
+fn state_page_count(matching: &[usize]) -> usize {
+    matching.len().div_ceil(MAX_VISIBLE_STATES).max(1)
+}
+
+/// Whether the state list shows `selected` in the slice of `matching` that `page`
+/// addresses, and therefore keeps it as the selection.
+///
+/// `show_pilot_graph` re-applies that rule every frame: a selection the drawn projection
+/// does not contain is dropped in favour of the slice's first state, so a selection the
+/// slice cannot draw is not a state the pane reports. A startup asks for a state before any
+/// projection exists, so it judges the rule against the projection the startup leaves
+/// behind, which is always the unfiltered and unfocused one: the full state list in the
+/// pilot's own order at the requested page. An empty filter matches every state and the
+/// focused-neighbourhood checkbox starts off, and no startup option touches either.
+fn startup_shows_state(matching: &[usize], page: usize, selected: usize) -> bool {
+    let begin = page.min(state_page_count(matching) - 1) * MAX_VISIBLE_STATES;
+    let end = (begin + MAX_VISIBLE_STATES).min(matching.len());
+    matching[begin..end].contains(&selected)
+}
+
+/// The page of the unfiltered state list whose slice contains the state at `position`.
+///
+/// The startup projection is the full state list, so a state's position in the pilot's own
+/// order is its slot in the list and the slice is one page width wide: the page follows from
+/// the slot with no search over the pilot.
+fn state_page(position: usize) -> usize {
+    position / MAX_VISIBLE_STATES
+}
+
 fn inspected_lookahead_label(lookahead: &InspectedLookahead) -> String {
     match lookahead {
         InspectedLookahead::Terminal(name) => name.clone(),
@@ -3251,7 +3426,7 @@ fn show_pilot_graph(
         .as_ref()
         .expect("pilot state matches were cached")
         .state_ids;
-    let page_count = matching.len().div_ceil(MAX_VISIBLE_STATES).max(1);
+    let page_count = state_page_count(matching);
     *page = (*page).min(page_count - 1);
 
     ui.horizontal(|ui| {
@@ -3306,6 +3481,10 @@ fn show_pilot_graph(
         .state_ids
         .contains(&selected_state.unwrap_or(usize::MAX))
     {
+        // The selection follows the drawn slice: a state the page does not contain is not
+        // something the pane can report, so it becomes the slice's first state. A startup
+        // that names a state has to name the page drawing it for the same reason, which is
+        // what `startup_shows_state` judges.
         *selected_state = graph.state_ids.first().copied();
     }
     let selected_node = graph
@@ -3661,15 +3840,22 @@ impl eframe::App for Workbench {
                 }
             });
         egui::CentralPanel::default().show(ui, |ui| {
-            let pane_before_tabs = self.pane;
+            // The tabs write their selection here rather than into `self.pane`, so the
+            // selection reaches the workbench through `set_pane` and its reactions stay
+            // defined in that one transition.
+            let mut selected_pane = self.pane;
             ui.horizontal_wrapped(|ui| match self.mode {
                 WorkbenchMode::Grammar => {
-                    ui.selectable_value(&mut self.pane, Pane::Pilot, "Canonical ELR pilot");
-                    ui.selectable_value(&mut self.pane, Pane::Tokens, "Tokens");
-                    ui.selectable_value(&mut self.pane, Pane::Derivation, "Observer events");
-                    ui.selectable_value(&mut self.pane, Pane::Tree, "Component tree");
-                    ui.selectable_value(&mut self.pane, Pane::StructuralQuery, "Structural query");
-                    ui.selectable_value(&mut self.pane, Pane::RecipeResults, "Recipe results");
+                    ui.selectable_value(&mut selected_pane, Pane::Pilot, "Canonical ELR pilot");
+                    ui.selectable_value(&mut selected_pane, Pane::Tokens, "Tokens");
+                    ui.selectable_value(&mut selected_pane, Pane::Derivation, "Observer events");
+                    ui.selectable_value(&mut selected_pane, Pane::Tree, "Component tree");
+                    ui.selectable_value(
+                        &mut selected_pane,
+                        Pane::StructuralQuery,
+                        "Structural query",
+                    );
+                    ui.selectable_value(&mut selected_pane, Pane::RecipeResults, "Recipe results");
                     ui.separator();
                     ui.label(format!("{} tokens | {} observations", self.analysis.tokens.len(), self.analysis.events.len()));
                     ui.add_sized(
@@ -3681,29 +3867,28 @@ impl eframe::App for Workbench {
                     .on_hover_text("Filter components, symbols, lookahead and timeline labels");
                 }
                 WorkbenchMode::CSharp => {
-                    ui.selectable_value(&mut self.pane, Pane::Tokens, "Tokens");
-                    ui.selectable_value(&mut self.pane, Pane::Tree, "Structure");
-                    ui.selectable_value(&mut self.pane, Pane::Captures, "Captures / outline / folds");
-                    ui.selectable_value(&mut self.pane, Pane::Diagnostics, "Diagnostics");
-                    ui.selectable_value(&mut self.pane, Pane::Preview, "Preview diff");
+                    ui.selectable_value(&mut selected_pane, Pane::Tokens, "Tokens");
+                    ui.selectable_value(&mut selected_pane, Pane::Tree, "Structure");
+                    ui.selectable_value(
+                        &mut selected_pane,
+                        Pane::Captures,
+                        "Captures / outline / folds",
+                    );
+                    ui.selectable_value(&mut selected_pane, Pane::Diagnostics, "Diagnostics");
+                    ui.selectable_value(&mut selected_pane, Pane::Preview, "Preview diff");
                     ui.separator();
                     let token_count = self.analysis.csharp.as_ref().map_or(0, |analysis| analysis.tokens.len());
                     ui.label(format!("{token_count} source tokens | revision {}", self.analyzed_revision));
                 }
                 WorkbenchMode::StateMachine => {
-                    ui.selectable_value(&mut self.pane, Pane::StateMachine, "Interactive graph");
+                    ui.selectable_value(&mut selected_pane, Pane::StateMachine, "Interactive graph");
                     ui.separator();
                     ui.label(format!("revision {} | {} states | {} transitions", self.analyzed_revision,
                         self.state_machine_analysis.as_ref().and_then(|analysis| analysis.result.as_ref().ok()).map_or(0, |machine| machine.states().len()),
                         self.state_machine_analysis.as_ref().and_then(|analysis| analysis.result.as_ref().ok()).map_or(0, |machine| machine.transitions().len())));
                 }
             });
-            if self.pane != pane_before_tabs {
-                self.sync_structural_worker();
-                if self.pane == Pane::RecipeResults {
-                    self.regenerate();
-                }
-            }
+            self.set_pane(selected_pane);
             ui.separator();
             if waiting_for_capacity {
                 ui.colored_label(
@@ -4234,17 +4419,639 @@ fn show_structural_query(
     action
 }
 
-fn main() -> eframe::Result {
+/// Initial inner window size and minimum size of a run that supplied neither
+/// `--size` nor `--fullscreen`. They are named so the no-argument guarantee is
+/// one reviewable constant pair rather than literals inside the builder call.
+const DEFAULT_INNER_SIZE: [f32; 2] = [1280.0, 820.0];
+const DEFAULT_MIN_INNER_SIZE: [f32; 2] = [760.0, 520.0];
+
+const USAGE: &str = "Usage: pyglot-visualizer [OPTIONS]
+
+Startup options only seed the workbench's initial state and its initial window.
+Analysis semantics, worker admission limits and the built-in default sources are
+unchanged, and an option-free run starts exactly as it did before these options
+existed.
+
+  --mode grammar|csharp|state-machine
+                        initial workbench mode (default: grammar)
+  --pane <pane>         initial pane, kebab-case:
+                        pilot, tokens, derivation, tree, structural-query,
+                        captures, diagnostics, preview, recipe-results,
+                        state-machine
+  --grammar PATH        authored grammar source to edit and analyse
+  --lexer PATH          lexical description source to edit and analyse
+  --input PATH          target input to scan and parse
+  --query TEXT          structural query text for the structural-query pane,
+                        up to the pane's 16384-byte query limit
+  --state <N>           pilot state to select in the pilot pane, numbered the way
+                        the pane labels them (m<N>), in the pilot the grammar the
+                        startup selects generates
+  --size WxH            initial inner window size in logical pixels
+  --fullscreen          start fullscreen, so a single-window capture is
+                        unambiguous on a tiled compositor
+  --help                print this usage
+
+Grammar, lexer and input paths are read as UTF-8 and must fit the workbench's
+existing 64 KiB source limits, and the query text must fit the structural-query
+pane's own 16 KiB limit; an oversized file or query is a startup error, never a
+silent truncation. The window never shrinks below its minimum size, so a --size
+below 760x520 is raised to it. --grammar, --lexer and --query seed the
+grammar-mode editors and the structural-query pane: with --mode csharp or
+--mode state-machine they are stored but no widget of that mode renders them,
+and a switch back to grammar mode shows them again. A pane that the
+selected mode renders no view for falls back to that mode's default pane.
+--state names the pilot's own state number, not a position in the pane's state
+list, and is checked against the generated pilot only when the startup opens the
+pilot pane: a number that pilot does not contain is a startup error naming the
+state and the states the definition generates, and outside the pilot pane the
+option stores nothing and is not judged; when the loaded definition builds no
+pilot there is no range to check it against. In both cases the startup
+continues, and one warning on stderr names the option it could not use, so an
+ignored --state is never silent; warnings never change the exit status. The
+selection survives into the first analysed frame and is cleared by a later
+source edit or mode switch, exactly as clicking a state is.
+Sources and query text are applied through the same transitions the widgets use,
+so the workbench analyses them as a new revision and reports diagnostics in its
+panes rather than on the terminal. Each option is accepted once, and the whole
+invocation is checked before any file is read.
+";
+
+/// Mode names accepted by `--mode`, in the order the top bar presents them.
+const MODES: [(&str, WorkbenchMode); 3] = [
+    ("grammar", WorkbenchMode::Grammar),
+    ("csharp", WorkbenchMode::CSharp),
+    ("state-machine", WorkbenchMode::StateMachine),
+];
+
+/// Pane names accepted by `--pane`, kebab-case spellings of the real `Pane`
+/// variants, in the order the central-panel tab bar offers them per mode.
+const PANES: [(&str, Pane); 10] = [
+    ("pilot", Pane::Pilot),
+    ("tokens", Pane::Tokens),
+    ("derivation", Pane::Derivation),
+    ("tree", Pane::Tree),
+    ("structural-query", Pane::StructuralQuery),
+    ("captures", Pane::Captures),
+    ("diagnostics", Pane::Diagnostics),
+    ("preview", Pane::Preview),
+    ("recipe-results", Pane::RecipeResults),
+    ("state-machine", Pane::StateMachine),
+];
+
+/// Panes each mode actually renders. The tab bar offers exactly these, so a pane
+/// outside the selected mode's set has no view to draw.
+fn mode_accepts_pane(mode: WorkbenchMode, pane: Pane) -> bool {
+    match mode {
+        WorkbenchMode::Grammar => matches!(
+            pane,
+            Pane::Pilot
+                | Pane::Tokens
+                | Pane::Derivation
+                | Pane::Tree
+                | Pane::StructuralQuery
+                | Pane::RecipeResults
+        ),
+        WorkbenchMode::CSharp => matches!(
+            pane,
+            Pane::Tokens | Pane::Tree | Pane::Captures | Pane::Diagnostics | Pane::Preview
+        ),
+        WorkbenchMode::StateMachine => pane == Pane::StateMachine,
+    }
+}
+
+/// The pane a mode opens on, which is the pane its mode button selects together with the
+/// mode and the pane a `--pane` the mode does not render falls back to. The startup's
+/// `--state` gate asks for it because it decides whether the pilot pane is what the
+/// startup ends on, and a second spelling of this choice could disagree with
+/// `select_mode` about that.
+fn default_pane(mode: WorkbenchMode) -> Pane {
+    match mode {
+        WorkbenchMode::Grammar => Pane::Pilot,
+        WorkbenchMode::CSharp => Pane::Tokens,
+        WorkbenchMode::StateMachine => Pane::StateMachine,
+    }
+}
+
+/// The `--pane` spelling of a pane, from the same table `--pane` accepts, so a startup
+/// warning names the pane the caller could have written and never a debug rendering.
+fn pane_name(pane: Pane) -> &'static str {
+    PANES
+        .iter()
+        .find(|(_, candidate)| *candidate == pane)
+        .map(|(name, _)| *name)
+        .unwrap_or("???")
+}
+
+/// One pilot state the `--state` option asked the pilot pane to select.
+///
+/// The number is the pilot's own state coordinate: `InspectedPilotState::index`, the `m<N>`
+/// the pane labels, which is what the "Start state" button and a node click store in
+/// `Workbench::selected_state`. It is deliberately not a position in the state list or in a
+/// page: the list is a projection the operator can filter, page and narrow, so a position
+/// would name a different state as soon as the pane's filter changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StartupState {
+    index: usize,
+    /// The page of the state list whose slice contains `index`. The first parse phase only
+    /// has the number the caller typed, so `Startup::resolve_state` derives the page from
+    /// the generated pilot; `parse_args` is what runs it, and nothing else builds a
+    /// `StartupState`. The page travels with the state because the pane drops a selection
+    /// its drawn slice does not contain.
+    page: usize,
+}
+
+/// Initial workbench state and window requested on the command line.
+///
+/// A `None` field means "leave the built-in default alone", which is what keeps a
+/// no-argument run on the compiled-in `GRAMMAR`/`LEXER`/`INPUT` constants and on
+/// the pre-existing viewport. The query text has no compiled-in startup default:
+/// `Workbench::default` owns the only default query, so `--query` never invents
+/// one when it is absent.
+#[derive(Default)]
+struct Startup {
+    mode: Option<WorkbenchMode>,
+    pane: Option<Pane>,
+    grammar: Option<String>,
+    lexer: Option<String>,
+    input: Option<String>,
+    query: Option<String>,
+    state: Option<StartupState>,
+    inner_size: Option<[f32; 2]>,
+    fullscreen: bool,
+    /// One line per named option this invocation cannot use, which `main` reports on
+    /// stderr as warnings. Today only `--state` produces one: it stores nothing when
+    /// the startup ends on a pane that draws no pilot, and a stored-nowhere selection
+    /// would otherwise be invisible to a caller whose whole point was the selection.
+    /// The run stays valid, so a warning never changes the exit status.
+    warnings: Vec<String>,
+}
+
+/// One option's accepted value as `parse_args` validates it, before it is stored into
+/// the `Startup` field that option belongs to. A source value carries the path as the
+/// caller spelled it, because reading the file is a later phase.
+enum StartupValue {
+    Mode(WorkbenchMode),
+    Pane(Pane),
+    Grammar(String),
+    Lexer(String),
+    Input(String),
+    Query(String),
+    State(usize),
+    Size([f32; 2]),
+}
+
+impl Startup {
+    /// Initial viewport: the inner size `--size` asked for, or the pre-existing
+    /// 1280x820, together with the pre-existing 760x520 minimum and the `--fullscreen`
+    /// flag. Nothing here clamps a small size upward: the minimum belongs to the
+    /// windowing layer, and it is what the frame cannot shrink below, so a requested
+    /// size only comes back unchanged if it is at least 760x520.
+    fn viewport(&self) -> egui::ViewportBuilder {
+        let viewport = egui::ViewportBuilder::default()
+            .with_inner_size(self.inner_size.unwrap_or(DEFAULT_INNER_SIZE))
+            .with_min_inner_size(DEFAULT_MIN_INNER_SIZE);
+        if self.fullscreen {
+            viewport.with_fullscreen(true)
+        } else {
+            viewport
+        }
+    }
+
+    /// Store one accepted value in the field of the option it came from.
+    ///
+    /// Every value option stores through `set_once`, so the repeated-option contract is
+    /// enforced by the store itself and by nothing that has to touch the filesystem or
+    /// re-derive which fields are which. `--fullscreen` carries no value, so its own
+    /// check stays with the flag in `parse_args`.
+    fn set(&mut self, option: &str, value: StartupValue) -> Result<(), String> {
+        match value {
+            StartupValue::Mode(mode) => set_once(&mut self.mode, mode, option),
+            StartupValue::Pane(pane) => set_once(&mut self.pane, pane, option),
+            StartupValue::Grammar(path) => set_once(&mut self.grammar, path, option),
+            StartupValue::Lexer(path) => set_once(&mut self.lexer, path, option),
+            StartupValue::Input(path) => set_once(&mut self.input, path, option),
+            StartupValue::Query(query) => set_once(&mut self.query, query, option),
+            // The page is a placeholder here: only the second phase has the pilot that
+            // decides which page draws this state, and `Startup::resolve_state` replaces the
+            // value it stored with the pair the pilot supports.
+            StartupValue::State(index) => {
+                set_once(&mut self.state, StartupState { index, page: 0 }, option)
+            }
+            StartupValue::Size(size) => set_once(&mut self.inner_size, size, option),
+        }
+    }
+
+    /// Validate one occurrence of `option` and store the value it names, without
+    /// reading any file. This is the phase that decides whether the whole invocation
+    /// is well formed, so a repeated option is refused even when an earlier
+    /// occurrence named a path the filesystem would have rejected first.
+    ///
+    /// An occurrence's value is decoded before it is stored, so one that is both a
+    /// repeat and malformed reports the malformed value it carried. The ordering
+    /// promise the two parse phases carry is that no file is opened before the whole
+    /// list has been walked, not that a repeat outranks every other kind of problem.
+    fn accept(&mut self, option: &str, value: &str) -> Result<(), String> {
+        let value = match option {
+            "--mode" => StartupValue::Mode(
+                MODES
+                    .iter()
+                    .find(|(name, _)| *name == value)
+                    .map(|(_, mode)| *mode)
+                    .ok_or_else(|| {
+                        let names = MODES.map(|(name, _)| name).join(" | ");
+                        format!("--mode must be one of {names}")
+                    })?,
+            ),
+            "--pane" => StartupValue::Pane(
+                PANES
+                    .iter()
+                    .find(|(name, _)| *name == value)
+                    .map(|(_, pane)| *pane)
+                    .ok_or_else(|| {
+                        let names = PANES.map(|(name, _)| name).join(" | ");
+                        format!("--pane must be one of {names}")
+                    })?,
+            ),
+            "--grammar" => StartupValue::Grammar(value.to_owned()),
+            "--lexer" => StartupValue::Lexer(value.to_owned()),
+            "--input" => StartupValue::Input(value.to_owned()),
+            // The number is decoded here and judged against the pilot in the second phase,
+            // which is the first point the definition it is judged against is in hand: a
+            // `--grammar` named after `--state` still decides which states exist.
+            "--state" => StartupValue::State(parse_state_index(value)?),
+            "--query" => {
+                // The structural-query pane owns this limit: its editor caps the text it
+                // will hold, and the two paths that publish the pane's view report a
+                // longer text as a pane diagnostic — all of them only while that pane is
+                // selected. A startup is not inside the pane, so a longer query would be
+                // stored with no editor holding it and no view reporting it, which the
+                // never-silently-truncated startup contract forbids. The pane's own byte
+                // diagnostic stays reachable for text its editor can hold but its query
+                // budget cannot cover.
+                if value.len() > MAX_QUERY_BYTES {
+                    return Err(format!(
+                        "--query is {} bytes and exceeds the {MAX_QUERY_BYTES}-byte structural-query limit",
+                        value.len()
+                    ));
+                }
+                StartupValue::Query(value.to_owned())
+            }
+            // `--size` is the only value option whose value this function decodes
+            // rather than stores as the caller spelled it.
+            "--size" => StartupValue::Size(parse_size(value)?),
+            // `parse_args` routes only the options above here, so an option without a
+            // value form is a programming slip, not something the caller can supply.
+            _ => unreachable!("every option parse_args routes here has a value form"),
+        };
+        self.set(option, value)
+    }
+    /// Judge the recorded `--state` against the pilot the stored definition generates, and
+    /// replace it with the state and the state-list page that draws it.
+    ///
+    /// Only a startup that ends on the pilot pane is judged. Outside that pane the option
+    /// changes nothing at all: `mode_accepts_pane` admits the pilot pane to Grammar mode
+    /// alone, and `Workbench::selected_state` is read by no other view. Such an option is no
+    /// longer silent — it reports a warning naming why it stores nothing — but it still does
+    /// not fail a startup that asked for something it can do. The pane worked out here is the
+    /// one `apply_startup` ends on — `--pane` when the selected mode renders it, that mode's
+    /// own pane otherwise — because a `--pane` Grammar mode does not render falls back to
+    /// the pilot pane, which is drawn.
+    ///
+    /// The state set is a function of the grammar alone, so only the parser stage is
+    /// prepared, and through the same `AnalysisPlanCache::prepare_parser` the analysis worker
+    /// prepares it with: the range reported here and the states the pane draws later come
+    /// from one authority. This is the only startup step that runs the generator on the main
+    /// thread, and only an invocation that named `--state` pays for it — a few milliseconds
+    /// of generator work for the JSON grammar, measured.
+    ///
+    /// A definition that builds no pilot leaves the state unapplied rather than failing the
+    /// startup, with a warning: there is no range to name for a pilot that does not exist,
+    /// and the definition's diagnostic belongs to the panes, as every other source
+    /// problem's does.
+    fn resolve_state(&mut self) -> Result<(), String> {
+        let index = match self.state {
+            Some(state) => state.index,
+            None => return Ok(()),
+        };
+        let mode = self.mode.unwrap_or_default();
+        let pane = self
+            .pane
+            .filter(|pane| mode_accepts_pane(mode, *pane))
+            .unwrap_or_else(|| default_pane(mode));
+        // Whatever the outcome, the number the first phase stored is replaced here: a state
+        // the pilot pane will not draw is dropped rather than left for `apply_startup` to
+        // filter, so the startup record says on its own what the option ends up doing.
+        if pane != Pane::Pilot {
+            self.state = None;
+            self.warnings.push(format!(
+                "--state {index} was ignored: a startup that opens the {} pane selects no pilot state",
+                pane_name(pane)
+            ));
+            return Ok(());
+        }
+        let mut cache = AnalysisPlanCache::default();
+        let grammar = self.grammar.as_deref().unwrap_or(GRAMMAR);
+        if cache.prepare_parser(grammar).is_err() || cache.parser_inspection().is_none() {
+            // A failed prepare and a prepare that yields no pilot are one case here: the
+            // option has no pilot to be judged against, and the grammar's own diagnostic
+            // is published to the panes by the ordinary worker path, not duplicated here.
+            self.state = None;
+            self.warnings.push(format!(
+                "--state {index} was not applied: the grammar this startup loads builds no pilot"
+            ));
+            return Ok(());
+        }
+        let inspection = cache
+            .parser_inspection()
+            .expect("the check above prepared a parser inspection");
+        let matching: Vec<usize> = inspection.states.iter().map(|state| state.index).collect();
+        let (Some(&first), Some(&last)) = (matching.first(), matching.last()) else {
+            self.state = None;
+            self.warnings.push(format!(
+                "--state {index} was not applied: the grammar this startup loads builds no pilot"
+            ));
+            return Ok(());
+        };
+        let Some(position) = matching.iter().position(|state| *state == index) else {
+            return Err(format!(
+                "--state {index} is not a pilot state; the states this definition generates are m{first} to m{last}"
+            ));
+        };
+        let page = state_page(position);
+        // The pane's own visibility rule, applied to the page about to be handed to it. The
+        // rule and this page are one arithmetic today, so the guard only fires if the two
+        // stop agreeing; reporting then is what keeps the option from quietly selecting a
+        // different state than the caller named.
+        if !startup_shows_state(&matching, page, index) {
+            return Err(format!(
+                "--state {index} is a pilot state the state list cannot show at page {}; the list shows {MAX_VISIBLE_STATES} states per page",
+                page + 1
+            ));
+        }
+        self.state = Some(StartupState { index, page });
+        Ok(())
+    }
+}
+
+/// Parse the startup options. `Ok(None)` means the caller asked for usage text,
+/// which the binary prints and exits 0 on; `Err` is the one-line message the
+/// binary prints on stderr with a nonzero exit.
+///
+/// `--help` is recognised where a flag may appear, so a query or path that happens
+/// to be spelled `--help` is still taken as that flag's value.
+///
+/// Parsing runs in two phases. The first walk takes every value in order, decodes
+/// it and records it, so the whole invocation is known to be well formed — an
+/// unknown flag, a missing value, a repeated option, an oversized query — before
+/// anything touches the filesystem. The second phase is everything that can only be
+/// judged once a value is stored: it reads the option files, and it judges `--state`
+/// against the pilot the stored definition generates, so a `--grammar` named after the
+/// `--state` still decides the range. The files are read here rather than inside the app
+/// so a missing, unreadable or non-UTF-8 path is reported as a startup failure naming the
+/// path and the operating-system error; the GUI never panics or silently falls back to a
+/// default source because a path was wrong. Doing both as a second phase is what keeps the
+/// repeated-option contract the first: `--grammar present --grammar missing` reports the
+/// repeated option rather than whichever of the two paths the filesystem refused first.
+fn parse_args(arguments: &[String]) -> Result<Option<Startup>, String> {
+    if arguments.is_empty() {
+        return Ok(Some(Startup::default()));
+    }
+    let mut startup = Startup::default();
+    // The path options in the order the caller spelled them, so a second phase that
+    // opens them reports the first argument's problem first.
+    let mut path_options: Vec<&str> = Vec::new();
+    let mut index = 0;
+    while index < arguments.len() {
+        let option = arguments[index].as_str();
+        // Every option but `--help` and `--fullscreen` takes its value by position,
+        // so an unknown flag falls to the catch-all arms below rather than first
+        // demanding a value it never had.
+        let value = || value_at(arguments, index, option);
+        match option {
+            "--help" => return Ok(None),
+            "--fullscreen" => {
+                if startup.fullscreen {
+                    return Err("--fullscreen may be specified once".to_owned());
+                }
+                startup.fullscreen = true;
+            }
+            "--mode" | "--pane" | "--grammar" | "--lexer" | "--input" | "--query" | "--state"
+            | "--size" => {
+                startup.accept(option, value()?)?;
+                // A source value was stored as the path the caller spelled; the second
+                // phase turns it into the file's contents.
+                if matches!(option, "--grammar" | "--lexer" | "--input") {
+                    path_options.push(option);
+                }
+            }
+            _ if option.starts_with("--") => return Err(format!("unknown option {option:?}")),
+            _ => return Err(format!("unexpected argument {option:?}")),
+        }
+        // `--fullscreen` is the one flag with no value to step over.
+        index += usize::from(option != "--fullscreen") + 1;
+    }
+    for option in path_options {
+        // The slot holds the path the first phase recorded, and that store is what
+        // already refused a repeated option. Taking the path out leaves the slot empty,
+        // so the file's contents are recorded through the same once-only store instead
+        // of silently replacing a value the first phase had accepted.
+        let path = match option {
+            "--grammar" => startup.grammar.take(),
+            "--lexer" => startup.lexer.take(),
+            _ => startup.input.take(),
+        }
+        .expect("the first phase recorded a path for every option it listed");
+        // The same cap the workbench applies to its input buffer covers the C# mode
+        // limit, because both are `MAX_CSHARP_INPUT_BYTES`.
+        let (limit_bytes, kind) = match option {
+            "--grammar" => (MAX_DEFINITION_BYTES, "grammar"),
+            "--lexer" => (MAX_DEFINITION_BYTES, "lexer"),
+            _ => (MAX_INPUT_BYTES, "input"),
+        };
+        let source = read_startup_source(&path, limit_bytes, kind)?;
+        let value = match option {
+            "--grammar" => StartupValue::Grammar(source),
+            "--lexer" => StartupValue::Lexer(source),
+            _ => StartupValue::Input(source),
+        };
+        startup.set(option, value)?;
+    }
+    // The second phase's other judgment, after the loop rather than inside the walk,
+    // because it needs the definition the loop has just stored: `--state` is judged against
+    // the pilot the whole invocation selects, not against whatever `--grammar` happened to
+    // precede it on the command line. A state this invocation cannot use leaves its warning
+    // recorded on the startup; there is no other route to an unjudged stored state, because
+    // the state is judged against the grammar alone, and the only option that replaces the
+    // grammar is `--grammar`, which `resolve_state` judges after.
+    startup.resolve_state()?;
+    Ok(Some(startup))
+}
+
+/// The value that follows the flag at `index`. A flag may take a value that itself
+/// begins with `-`, so the value is taken by position and never re-examined as a
+/// flag: quoted query patterns are ordinary text for this purpose.
+fn value_at<'a>(arguments: &'a [String], index: usize, option: &str) -> Result<&'a str, String> {
+    arguments
+        .get(index + 1)
+        .map(String::as_str)
+        .ok_or_else(|| format!("missing value for {option}"))
+}
+
+/// Record a flag value, rejecting a repeat rather than letting the last spelling
+/// silently win, as `pyglot-lab search` options do.
+fn set_once<T>(slot: &mut Option<T>, value: T, option: &str) -> Result<(), String> {
+    if slot.replace(value).is_some() {
+        return Err(format!("{option} may be specified once"));
+    }
+    Ok(())
+}
+
+/// Read one startup source and check it against the workbench limit that its
+/// buffer enforces, so an oversized file names the path, the kind and the byte
+/// limit on the terminal instead of becoming a limit diagnostic inside a pane the
+/// demonstration is not capturing.
+///
+/// The declared size is checked before the bytes are read: without it a path to a
+/// multi-gigabyte file would be allocated into memory in full just to be refused a
+/// few instructions later. The byte length of what was actually read is then checked
+/// again, because the declared size is the filesystem's claim, not the content's —
+/// and the message always names the length that was rejected.
+fn read_startup_source(path: &str, limit_bytes: usize, kind: &str) -> Result<String, String> {
+    let declared_bytes = match fs::metadata(path) {
+        Ok(metadata) => Some(metadata.len() as usize),
+        // Whatever is wrong with the path — absent, unreadable, not a file to stat —
+        // is what the read itself reports, naming the path and the operating-system
+        // error, so the metadata step never replaces that diagnostic with a guess.
+        Err(_) => None,
+    };
+    if let Some(declared_bytes) = declared_bytes {
+        if declared_bytes > limit_bytes {
+            return Err(declared_oversized_error(
+                path,
+                kind,
+                declared_bytes,
+                limit_bytes,
+            ));
+        }
+    }
+    let source = fs::read_to_string(path)
+        .map_err(|error| format!("could not read {kind} file {path:?}: {error}"))?;
+    if source.len() > limit_bytes {
+        return Err(declared_oversized_error(
+            path,
+            kind,
+            source.len(),
+            limit_bytes,
+        ));
+    }
+    Ok(source)
+}
+
+fn declared_oversized_error(
+    path: &str,
+    kind: &str,
+    actual_bytes: usize,
+    limit_bytes: usize,
+) -> String {
+    format!(
+        "{kind} file {path:?} is {actual_bytes} bytes and exceeds the {limit_bytes}-byte workbench limit"
+    )
+}
+
+/// Parse `WxH` into a logical-pixel inner size. The `x` separator is
+/// deliberately not whitespace tolerant and no unit is inferred: a size that has
+/// to be guessed is not the reproducible window this flag exists to provide.
+fn parse_size(value: &str) -> Result<[f32; 2], String> {
+    fn malformed() -> String {
+        "--size expects WxH with positive integers, for example --size 1600x900".to_owned()
+    }
+    fn edge(edge: &str) -> Option<f32> {
+        edge.parse::<u32>()
+            .ok()
+            .filter(|pixels| *pixels > 0)
+            .map(|pixels| pixels as f32)
+    }
+    let (width, height) = value.split_once('x').ok_or_else(malformed)?;
+    Ok([
+        edge(width).ok_or_else(malformed)?,
+        edge(height).ok_or_else(malformed)?,
+    ])
+}
+
+/// Parse a `--state` number: the pilot's own state coordinate, spelled as the `m<N>` label
+/// the pane prints but without the `m`. Only the spelling is decided here, and no bound is
+/// imposed on it: whether the number is a state at all is the generated pilot's question,
+/// asked in the second phase, and the pilot's own range is a far more useful answer than any
+/// bound this function could invent. Like `--size`, the value is taken exactly as spelled.
+fn parse_state_index(value: &str) -> Result<usize, String> {
+    value.parse::<usize>().map_err(|_| {
+        "--state expects a non-negative pilot state number, for example --state 14".to_owned()
+    })
+}
+
+/// The process arguments after the program name, as the UTF-8 strings `parse_args`
+/// validates. `env::args` panics internally on an argument that is not valid UTF-8,
+/// which would replace this binary's startup contract — one line on stderr and exit
+/// 1 — with a panic and exit 101. `args_os` defers that decoding, so the invalid
+/// argument becomes an ordinary startup error here. The message carries a
+/// lossy rendering because a path is named to be found: the replaced bytes locate
+/// the argument the caller has to fix.
+fn startup_arguments() -> Result<Vec<String>, String> {
+    env::args_os()
+        .skip(1)
+        .map(|argument| {
+            argument.into_string().map_err(|raw| {
+                format!(
+                    "arguments must be valid UTF-8; {} is not",
+                    PathBuf::from(raw).display()
+                )
+            })
+        })
+        .collect()
+}
+
+fn main() -> ExitCode {
+    let arguments = match startup_arguments() {
+        Ok(arguments) => arguments,
+        Err(error) => {
+            eprintln!("pyglot-visualizer: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let startup = match parse_args(&arguments) {
+        Ok(Some(startup)) => startup,
+        Ok(None) => {
+            print!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Err(error) => {
+            eprintln!("pyglot-visualizer: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    // An option this invocation cannot use is reported rather than silently dropped:
+    // a command line that will not open a window after this point is exactly where a
+    // vacuous option would otherwise go unnoticed. The exit status is unchanged
+    // because the run itself is valid.
+    for warning in &startup.warnings {
+        eprintln!("pyglot-visualizer: warning: {warning}");
+    }
+    // The workbench is built before the window is created so a startup option is
+    // applied through `Workbench::default` rather than beside it. That constructor
+    // already published a snapshot of the compiled-in sources, so the analysis worker
+    // is running before `apply_startup` submits the requested ones: the requested
+    // sources are a later submission to the same bounded worker, not the first thing
+    // it analyses, and they reach the panes through the ordinary staleness checks.
+    let mut workbench = Workbench::default();
+    workbench.apply_startup(&startup);
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1280.0, 820.0])
-            .with_min_inner_size([760.0, 520.0]),
+        viewport: startup.viewport(),
         ..Default::default()
     };
-    eframe::run_native(
+    match eframe::run_native(
         "Pyglot — Visual Parser Workbench",
         options,
-        Box::new(|creation| {
+        Box::new(move |creation| {
             let theme = creation.egui_ctx.theme();
             let mut style = (*creation.egui_ctx.style_of(theme)).clone();
             style.spacing.item_spacing = egui::vec2(10.0, 8.0);
@@ -4264,15 +5071,22 @@ fn main() -> eframe::Result {
                 .text_styles
                 .insert(egui::TextStyle::Monospace, egui::FontId::monospace(14.0));
             creation.egui_ctx.set_style_of(theme, style);
-            Ok(Box::<Workbench>::default())
+            Ok(Box::new(workbench))
         }),
-    )
+    ) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("pyglot-visualizer: {error}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use pyglot::parser::ParserBuildError;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{mpsc, Barrier};
     use std::time::Duration;
@@ -5854,5 +6668,973 @@ WS = [" "]+ -> skip
         let result =
             ParserPlan::build("axiom Expr\nterminal N\nterminal PLUS\nExpr = Expr PLUS Expr | N\n");
         assert!(matches!(result, Err(ParserBuildError::Conflict { .. })));
+    }
+
+    /// Scratch directory holding the authored sources a startup test needs. The
+    /// visualizer has no dev-dependency for temporary paths, so the directory name
+    /// is made unique by process id plus the test label and removed on drop.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(label: &str) -> Self {
+            let directory = std::env::temp_dir().join(format!(
+                "pyglot-visualizer-startup-{}-{label}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&directory);
+            fs::create_dir_all(&directory).expect("the scratch directory is creatable");
+            Self(directory)
+        }
+
+        /// Write one authored source and return the path exactly as a caller would
+        /// type it on the command line.
+        fn source(&self, name: &str, contents: &str) -> String {
+            let path = self.0.join(name);
+            fs::write(&path, contents).expect("the scratch source is writable");
+            path.to_str().expect("scratch paths are UTF-8").to_owned()
+        }
+
+        /// A path inside the freshly created scratch directory that nothing writes,
+        /// so the only outcome for reading it is the operating system's error.
+        fn absent(&self, name: &str) -> String {
+            self.0
+                .join(name)
+                .to_str()
+                .expect("scratch paths are UTF-8")
+                .to_owned()
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Parse arguments a test expects to be accepted. Matching rather than
+    /// `expect` keeps `Startup` out of any `Debug` requirement, because a parsed
+    /// startup holds whole definition and input files that a test failure would
+    /// otherwise print in full.
+    fn startup_options(arguments: &[&str]) -> Startup {
+        match parse_args(&owned(arguments)) {
+            Ok(Some(startup)) => startup,
+            Ok(None) => panic!("usage was not requested: {arguments:?}"),
+            Err(error) => panic!("the startup options are accepted: {error}"),
+        }
+    }
+
+    /// Parse arguments a test expects to be rejected and return the message.
+    fn startup_error(arguments: &[&str]) -> String {
+        match parse_args(&owned(arguments)) {
+            Err(error) => error,
+            Ok(_) => panic!("the invocation is rejected: {arguments:?}"),
+        }
+    }
+
+    fn owned(arguments: &[&str]) -> Vec<String> {
+        arguments
+            .iter()
+            .map(|argument| (*argument).to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn no_arguments_keep_the_pre_option_startup_state() {
+        let startup = startup_options(&[]);
+        assert_eq!(startup.mode, None);
+        assert_eq!(startup.pane, None);
+        assert_eq!(startup.grammar, None);
+        assert_eq!(startup.lexer, None);
+        assert_eq!(startup.input, None);
+        assert_eq!(startup.query, None);
+        assert_eq!(startup.state, None);
+        assert_eq!(startup.inner_size, None);
+        // No option was named, so there is nothing this run could have ignored.
+        assert!(startup.warnings.is_empty());
+        assert!(!startup.fullscreen);
+        // The window that option-free run opens on is asserted on the viewport builder
+        // itself in `size_and_fullscreen_options_seed_the_initial_window`, because the
+        // builder's fields are what the window is created from.
+
+        // And the workbench an option-free run builds still starts on the
+        // compiled-in definitions, input, mode and pane.
+        let workbench = Workbench::default();
+        assert_eq!(workbench.grammar, GRAMMAR);
+        assert_eq!(workbench.lexer, LEXER);
+        assert_eq!(workbench.input, INPUT);
+        assert_eq!(workbench.mode, WorkbenchMode::Grammar);
+        assert_eq!(workbench.pane, Pane::Pilot);
+        // The pilot pane the option-free run opens on shows no state selection and the
+        // first page of its state list, which is what it showed before `--state` existed:
+        // the selection appears only for an invocation that asked for one.
+        let started = started_workbench(&[]);
+        assert_eq!(started.selected_state, None);
+        assert_eq!(started.state_page, 0);
+    }
+
+    #[test]
+    fn applying_an_empty_startup_mutation_touches_no_workbench_state() {
+        let mut workbench = Workbench::default();
+        let revision = workbench.revision;
+        let query_text = workbench.structural_query_text.clone();
+        let structural_query_revision = workbench.structural_query_revision;
+        workbench.apply_startup(&Startup::default());
+        // The regression guarantee in one assertion pair: an option-free run does
+        // not even pay for a redundant regeneration, and the built-in query keeps
+        // the single revision the constructor gave it.
+        assert_eq!(workbench.revision, revision);
+        assert_eq!(workbench.structural_query_text, query_text);
+        assert_eq!(
+            workbench.structural_query_revision,
+            structural_query_revision
+        );
+        assert!(workbench.structural_worker.is_none());
+    }
+
+    #[test]
+    fn mode_option_accepts_each_documented_spelling() {
+        assert_eq!(
+            startup_options(&["--mode", "grammar"]).mode,
+            Some(WorkbenchMode::Grammar)
+        );
+        assert_eq!(
+            startup_options(&["--mode", "csharp"]).mode,
+            Some(WorkbenchMode::CSharp)
+        );
+        assert_eq!(
+            startup_options(&["--mode", "state-machine"]).mode,
+            Some(WorkbenchMode::StateMachine)
+        );
+        assert_eq!(
+            startup_error(&["--mode", "grammer"]),
+            "--mode must be one of grammar | csharp | state-machine"
+        );
+    }
+
+    #[test]
+    fn pane_option_accepts_every_real_pane_variant() {
+        for (name, pane) in PANES {
+            assert_eq!(
+                startup_options(&["--pane", name]).pane,
+                Some(pane),
+                "{name}"
+            );
+        }
+        // The kebab-case spelling is the only accepted one, so a mistyped pane is a
+        // startup error rather than a silently different view.
+        for name in [
+            "structural_query",
+            "structuralquery",
+            "RecipeResults",
+            "pilot ",
+        ] {
+            let error = startup_error(&["--pane", name]);
+            assert!(error.starts_with("--pane must be one of "), "{error}");
+        }
+    }
+
+    #[test]
+    fn source_options_load_the_authored_files_verbatim() {
+        let scratch = Scratch::new("sources");
+        let grammar = scratch.source(
+            "member.pyglot",
+            "axiom Member\nterminal STRING\nMember = STRING\n",
+        );
+        let lexer = scratch.source("member.lex", "STRING = [a-z]+ -> STRING\n");
+        let input = scratch.source("sample.txt", "abc");
+        let startup =
+            startup_options(&["--grammar", &grammar, "--lexer", &lexer, "--input", &input]);
+        assert_eq!(
+            startup.grammar.as_deref(),
+            Some("axiom Member\nterminal STRING\nMember = STRING\n")
+        );
+        assert_eq!(
+            startup.lexer.as_deref(),
+            Some("STRING = [a-z]+ -> STRING\n")
+        );
+        assert_eq!(startup.input.as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn query_option_stores_the_caller_text_and_invents_no_default() {
+        let query = "(component:Member (terminal:STRING) @key (component:Value) @value)";
+        assert_eq!(
+            startup_options(&["--query", query]).query.as_deref(),
+            Some(query)
+        );
+        assert_eq!(startup_options(&[]).query, None);
+        assert_eq!(startup_options(&["--mode", "csharp"]).query, None);
+    }
+
+    #[test]
+    fn size_and_fullscreen_options_seed_the_initial_window() {
+        // The window guarantee is asserted on the builder `main` hands to `eframe`,
+        // because its fields are the values the window is created from. Reading the
+        // two constants back would only restate the builder call.
+        let default_window = Startup::default().viewport();
+        assert_eq!(default_window.inner_size, Some(egui::vec2(1280.0, 820.0)));
+        assert_eq!(
+            default_window.min_inner_size,
+            Some(egui::vec2(760.0, 520.0))
+        );
+        assert_eq!(default_window.fullscreen, None);
+
+        let sized = startup_options(&["--size", "1600x900"]).viewport();
+        assert_eq!(sized.inner_size, Some(egui::vec2(1600.0, 900.0)));
+        // The minimum travels with any requested size, which is why a documented
+        // reproducible size is at least 760x520: a smaller request is what the window
+        // is not allowed to become.
+        assert_eq!(sized.min_inner_size, Some(egui::vec2(760.0, 520.0)));
+        assert_eq!(sized.fullscreen, None);
+
+        let fullscreen = startup_options(&["--size", "1600x900", "--fullscreen"]).viewport();
+        assert_eq!(fullscreen.fullscreen, Some(true));
+        assert_eq!(fullscreen.inner_size, Some(egui::vec2(1600.0, 900.0)));
+        assert_eq!(fullscreen.min_inner_size, Some(egui::vec2(760.0, 520.0)));
+
+        // A size below the minimum is still the request the builder carries; nothing
+        // clamps it here, and the documented minimum is the smallest size a capture is
+        // reproducible at.
+        let smallest = startup_options(&["--size", "1x1"]).viewport();
+        assert_eq!(smallest.inner_size, Some(egui::vec2(1.0, 1.0)));
+        assert_eq!(smallest.min_inner_size, Some(egui::vec2(760.0, 520.0)));
+    }
+
+    #[test]
+    fn unknown_options_and_positional_arguments_are_rejected_in_one_line() {
+        for arguments in [
+            vec!["--colour", "red"],
+            vec!["-mode", "grammar"],
+            vec!["grammar"],
+            vec!["--mode", "grammar", "extra"],
+        ] {
+            let error = startup_error(&arguments);
+            assert_eq!(error.lines().count(), 1, "{error}");
+        }
+        assert_eq!(startup_error(&["--colour"]), "unknown option \"--colour\"");
+        assert_eq!(
+            startup_error(&["grammar"]),
+            "unexpected argument \"grammar\""
+        );
+        assert_eq!(startup_error(&["--grammar"]), "missing value for --grammar");
+        assert_eq!(
+            startup_error(&["--mode", "grammar", "--mode", "csharp"]),
+            "--mode may be specified once"
+        );
+        assert_eq!(
+            startup_error(&["--fullscreen", "--fullscreen"]),
+            "--fullscreen may be specified once"
+        );
+    }
+
+    /// The repeated-option contract is decided by the argument list alone: the whole
+    /// invocation is validated before any path is opened, so a caller who repeats a
+    /// flag is told exactly that whatever the two values name.
+    #[test]
+    fn a_repeated_option_is_reported_before_any_path_is_read() {
+        let scratch = Scratch::new("repeated");
+        let first = scratch.source("first.pyglot", "axiom S\nterminal LEFT\nS = LEFT\n");
+        let second = scratch.source("second.pyglot", "axiom T\nterminal LEFT\nT = LEFT\n");
+        let absent = scratch.absent("absent.pyglot");
+        for option in ["--grammar", "--lexer", "--input"] {
+            // Both paths exist and are readable, so the only possible complaint is the
+            // repeated option. This is the ordering the read-after-validation order
+            // used to get wrong: the second read's failure preempted it.
+            assert_eq!(
+                startup_error(&[option, &first, option, &second]),
+                format!("{option} may be specified once"),
+                "{option} repeated with two readable paths"
+            );
+            // A path the filesystem cannot open must not preempt it either, in either
+            // order, because no file is opened during validation at all.
+            assert_eq!(
+                startup_error(&[option, &first, option, &absent]),
+                format!("{option} may be specified once"),
+                "{option} repeated with an unreadable second path"
+            );
+            assert_eq!(
+                startup_error(&[option, &absent, option, &first]),
+                format!("{option} may be specified once"),
+                "{option} repeated with an unreadable first path"
+            );
+        }
+        for (option, first_value, second_value) in [
+            ("--mode", "grammar", "csharp"),
+            ("--pane", "pilot", "tokens"),
+            ("--query", "(component:Group)", "(component:Document)"),
+            ("--size", "1600x900", "800x600"),
+        ] {
+            assert_eq!(
+                startup_error(&[option, first_value, option, second_value]),
+                format!("{option} may be specified once"),
+                "{option}"
+            );
+        }
+        // Validation stops at the first problem in argument order. What the split
+        // phases guarantee is that a path is never opened before that walk finishes,
+        // not that a repeat outranks every other kind of problem: a bad flag between
+        // the two occurrences is still the first problem, and an occurrence that is
+        // both a repeat and malformed reports the malformed value it carried, because
+        // `Startup::accept` decodes a value before it stores it.
+        assert_eq!(
+            startup_error(&[
+                "--grammar",
+                &first,
+                "--mode",
+                "grammer",
+                "--grammar",
+                &second
+            ]),
+            "--mode must be one of grammar | csharp | state-machine"
+        );
+        assert_eq!(
+            startup_error(&["--size", "1600x900", "--size", "wide"]),
+            "--size expects WxH with positive integers, for example --size 1600x900"
+        );
+    }
+
+    #[test]
+    fn malformed_sizes_are_rejected_in_one_line() {
+        for value in [
+            "1600",
+            "1600x",
+            "x900",
+            "0x900",
+            "1600x0",
+            "-10x900",
+            "1600x900x10",
+            "1600 x 900",
+            "wide x tall",
+            "1600.0x900.0",
+            "",
+        ] {
+            let error = startup_error(&["--size", value]);
+            assert_eq!(
+                error,
+                "--size expects WxH with positive integers, for example --size 1600x900"
+            );
+            assert_eq!(error.lines().count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_missing_source_path_is_a_startup_error_naming_the_path_and_os_error() {
+        let scratch = Scratch::new("missing");
+        for option in ["--grammar", "--lexer", "--input"] {
+            let path = scratch.absent("absent.json");
+            let error = startup_error(&[option, &path]);
+            assert_eq!(error.lines().count(), 1, "{error}");
+            assert!(error.contains(&path), "{error} must name {path}");
+            // The operating-system reason is carried through rather than replaced by
+            // a generic message, so the caller can tell a missing file from a
+            // permission failure on a file that is there.
+            assert!(
+                error.contains("No such file or directory"),
+                "{error} must carry the operating-system error"
+            );
+        }
+    }
+
+    /// The size limit refuses a file by its declared size before reading its content.
+    /// A sparse file has a declared length and no content bytes, so the byte count in
+    /// the refused message can only have come from the metadata — the multi-gigabyte
+    /// path is turned into the same startup error without ever being allocated. The
+    /// message is the exact one the content-length check produces, because the caller
+    /// learns the same fact either way: the file does not fit the workbench limit.
+    #[test]
+    fn an_oversized_declared_size_is_refused_before_the_content_is_read() {
+        let scratch = Scratch::new("declared-oversized");
+        let path = scratch.source("sparse.pyglot", "");
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("the scratch file is openable");
+        file.set_len(MAX_DEFINITION_BYTES as u64 + 1)
+            .expect("the scratch file is extendable");
+        assert_eq!(
+            startup_error(&["--grammar", &path]),
+            format!(
+                "grammar file {path:?} is {} bytes and exceeds the {MAX_DEFINITION_BYTES}-byte workbench limit",
+                MAX_DEFINITION_BYTES + 1
+            )
+        );
+    }
+
+    #[test]
+    fn an_oversized_source_is_a_startup_error_rather_than_a_truncation() {
+        let scratch = Scratch::new("oversized");
+        let grammar = scratch.source("oversized.pyglot", &" ".repeat(MAX_DEFINITION_BYTES + 1));
+        let input = scratch.source("oversized.txt", &"x".repeat(MAX_INPUT_BYTES + 1));
+        assert_eq!(
+            startup_error(&["--grammar", &grammar]),
+            format!(
+                "grammar file {:?} is {} bytes and exceeds the {MAX_DEFINITION_BYTES}-byte workbench limit",
+                grammar,
+                MAX_DEFINITION_BYTES + 1
+            )
+        );
+        let error = startup_error(&["--input", &input]);
+        assert_eq!(
+            error,
+            format!(
+                "input file {:?} is {} bytes and exceeds the {MAX_INPUT_BYTES}-byte workbench limit",
+                input,
+                MAX_INPUT_BYTES + 1
+            )
+        );
+        assert_eq!(error.lines().count(), 1);
+    }
+
+    #[test]
+    fn help_option_requests_usage_without_starting_the_workbench() {
+        assert!(matches!(parse_args(&[]), Ok(Some(_))));
+        assert!(matches!(parse_args(&["--help".to_owned()]), Ok(None)));
+        assert!(matches!(
+            parse_args(&owned(&["--mode", "grammar", "--help"])),
+            Ok(None)
+        ));
+        // `--help` is recognised where a flag may appear, so the same characters as
+        // another flag's value are that value and not a request for usage.
+        assert_eq!(
+            startup_options(&["--query", "--help"]).query.as_deref(),
+            Some("--help")
+        );
+    }
+
+    /// The whole startup chain for a workbench: parse the flags the way `main`
+    /// does, then apply them the way `main` does.
+    fn started_workbench(arguments: &[&str]) -> Workbench {
+        let mut workbench = Workbench::default();
+        workbench.apply_startup(&startup_options(arguments));
+        workbench
+    }
+
+    #[test]
+    fn startup_sources_and_query_reach_the_workbench_as_one_new_revision() {
+        let scratch = Scratch::new("apply");
+        let grammar = scratch.source(
+            "member.pyglot",
+            "axiom Member\nterminal STRING\nMember = STRING\n",
+        );
+        let lexer = scratch.source("member.lex", "STRING = [a-z]+ -> STRING\n");
+        let input = scratch.source("sample.txt", "abc");
+        let query = "(component:Member (terminal:STRING) @key)";
+        // The pilot `--state` is judged against is the one the replaced grammar generates, so
+        // the test asks that same authority for its last state instead of hard-coding a
+        // number that only holds while the generator numbers states the same way.
+        let mut pilot = AnalysisPlanCache::default();
+        pilot
+            .prepare_parser("axiom Member\nterminal STRING\nMember = STRING\n")
+            .expect("the startup grammar prepares");
+        let requested = pilot
+            .parser_inspection()
+            .expect("a prepared parser carries its inspection")
+            .states
+            .last()
+            .expect("the pilot has states")
+            .index;
+        let requested_text = requested.to_string();
+        let mut workbench = Workbench::default();
+        let revision = workbench.revision;
+        workbench.apply_startup(&startup_options(&[
+            "--grammar",
+            &grammar,
+            "--lexer",
+            &lexer,
+            "--input",
+            &input,
+            "--query",
+            query,
+            "--state",
+            requested_text.as_str(),
+        ]));
+        assert_eq!(
+            workbench.grammar,
+            "axiom Member\nterminal STRING\nMember = STRING\n"
+        );
+        assert_eq!(workbench.lexer, "STRING = [a-z]+ -> STRING\n");
+        assert_eq!(workbench.input, "abc");
+        assert_eq!(workbench.structural_query_text, query);
+        // The state selection was applied after the snapshot the replaced sources minted, so
+        // the transition that clears an interactive selection had already run when it was
+        // written: the state the startup named is the workbench's selection.
+        assert_eq!(workbench.selected_state, Some(requested));
+        // One regeneration for the whole startup snapshot, through the same edit
+        // transition a keystroke uses: the revision advanced, and the new revision
+        // is queued rather than already attributed a fabricated analysis.
+        assert_eq!(workbench.revision, revision + 1);
+        assert!(workbench.pending);
+        assert_ne!(workbench.analyzed_revision, workbench.revision);
+        assert!(workbench.analysis.inspection.is_none());
+        // Drive the workbench's own collection path, the one `ui` calls each frame,
+        // until the existing pipeline publishes. Startup never fabricates a result
+        // and never clears a staleness check: the snapshot is analysed by the same
+        // worker on the same terms as an interactive edit.
+        let mut collected = false;
+        for _ in 0..200 {
+            workbench.collect_analysis();
+            if !workbench.pending {
+                collected = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            collected,
+            "the analysis pipeline picks the startup snapshot up on its own"
+        );
+        assert_eq!(workbench.analyzed_revision, workbench.revision);
+        assert!(workbench.analysis.diagnostic.is_none());
+        // The startup's state selection is still the workbench's selection in the first
+        // analysed frame, and it is a state the pane can report: the published pilot contains
+        // it, and the page the startup asked for addresses it. That page is what keeps the
+        // selection, because the state list drops a selection its drawn slice does not
+        // contain, and would otherwise name the slice's first state instead.
+        let inspection = workbench
+            .analysis
+            .inspection
+            .as_ref()
+            .expect("the startup snapshot published its pilot inspection");
+        let position = inspection
+            .states
+            .iter()
+            .position(|state| state.index == requested)
+            .expect("the selected state is one the published pilot contains");
+        assert_eq!(workbench.selected_state, Some(requested));
+        assert_eq!(workbench.state_page, state_page(position));
+        let matching = matching_state_ids(
+            inspection,
+            &PilotGraphQuery {
+                revision: workbench.revision,
+                page: workbench.state_page,
+                filter: String::new(),
+                focus: false,
+                focus_root: None,
+                focus_radius: 2,
+            },
+        );
+        assert!(startup_shows_state(
+            &matching,
+            workbench.state_page,
+            requested
+        ));
+    }
+
+    /// A state number the generated pilot does not contain is a startup error naming the
+    /// state the caller asked for and the range the definition actually generates — the
+    /// pilot's own range, not a bound the message invents. `main` prints it as one line on
+    /// stderr and exits before it builds a workbench or a viewport, so nothing opens.
+    #[test]
+    fn a_state_outside_the_generated_pilot_is_a_startup_error_naming_its_range() {
+        let mut pilot = AnalysisPlanCache::default();
+        pilot
+            .prepare_parser(GRAMMAR)
+            .expect("the built-in grammar prepares");
+        let inspection = pilot
+            .parser_inspection()
+            .expect("a prepared parser carries its inspection");
+        let states = &inspection.states;
+        let (first, last) = (
+            states.first().expect("the pilot has states").index,
+            states.last().expect("the pilot has states").index,
+        );
+        let outside = (last + 1).to_string();
+        assert_eq!(
+            startup_error(&["--state", outside.as_str()]),
+            format!(
+                "--state {outside} is not a pilot state; the states this definition generates are m{first} to m{last}"
+            )
+        );
+        // The spelling is decided in the first phase, so a number copied from the pane with
+        // its `m` prefix is malformed rather than a range the pilot was asked about.
+        assert_eq!(
+            startup_error(&["--state", "m3"]),
+            "--state expects a non-negative pilot state number, for example --state 14"
+        );
+        // The last state the pilot contains is accepted, so the range is inclusive at both
+        // ends, and its page is the one addressing the last slot of the state list.
+        let startup = startup_options(&["--state", last.to_string().as_str()]);
+        assert_eq!(
+            startup.state,
+            Some(StartupState {
+                index: last,
+                page: state_page(states.len() - 1),
+            })
+        );
+    }
+
+    /// A state is the pilot pane's selection, so a startup that does not end on that pane
+    /// stores nothing: not in another mode, whose pane set has no pilot at all, and not in a
+    /// Grammar-mode pane that draws another view. A stored selection would surface the first
+    /// time the operator opened the pilot pane, which is not what such an invocation asked
+    /// for. It is not judged against a pilot either, so its number is accepted whatever it
+    /// is — an option that can do nothing does not fail a startup — but it is not silent
+    /// either: the run carries one warning naming the pane the startup opened on, the same
+    /// warning through a `--pane` the mode falls back away from, because that pane is what
+    /// the startup opens.
+    #[test]
+    fn a_state_for_a_pane_that_draws_no_pilot_warns_and_stores_nothing() {
+        for (arguments, pane) in [
+            (&["--pane", "tokens", "--state", "4000"][..], "tokens"),
+            (&["--mode", "csharp", "--state", "4000"][..], "tokens"),
+            (
+                &["--mode", "state-machine", "--state", "4000"][..],
+                "state-machine",
+            ),
+            // The pilot pane spelled in a mode that does not render it falls back to that
+            // mode's own default pane, and the warning names the pane actually opened.
+            (
+                &["--mode", "csharp", "--pane", "pilot", "--state", "4000"][..],
+                "tokens",
+            ),
+        ] {
+            let startup = startup_options(arguments);
+            assert_eq!(startup.state, None, "{arguments:?}");
+            assert_eq!(
+                startup.warnings,
+                vec![format!(
+                    "--state 4000 was ignored: a startup that opens the {pane} pane selects no pilot state"
+                )],
+                "{arguments:?}"
+            );
+            let workbench = started_workbench(arguments);
+            assert_eq!(workbench.selected_state, None, "{arguments:?}");
+            assert_eq!(workbench.state_page, 0, "{arguments:?}");
+        }
+        // A number the pilot would reject is reported as ignored, never as a bad number,
+        // because no pilot was asked: the vacuousness outranks the value.
+        assert!(!startup_options(&["--mode", "csharp", "--state", "4000"])
+            .warnings
+            .is_empty());
+    }
+
+    /// A definition that builds no pilot leaves the state unapplied rather than failing the
+    /// startup, with a warning naming the unapplied option. There is no range to name for a
+    /// pilot that does not exist, and the definition's own diagnostic belongs to the panes,
+    /// as every other source problem's does — a startup that would have opened a window
+    /// showing the grammar's error still opens one.
+    #[test]
+    fn a_state_for_a_definition_that_builds_no_pilot_is_left_unapplied() {
+        let scratch = Scratch::new("no-pilot");
+        let broken = scratch.source("broken.pyglot", "this is not a pyglot grammar {{{\n");
+        let empty = scratch.source("empty.pyglot", "");
+        for grammar in [&broken, &empty] {
+            let arguments = ["--state", "5", "--grammar", grammar.as_str()];
+            let startup = startup_options(&arguments);
+            assert_eq!(startup.state, None, "{grammar}");
+            assert_eq!(
+                startup.warnings,
+                vec![
+                    "--state 5 was not applied: the grammar this startup loads builds no pilot"
+                        .to_owned()
+                ],
+                "{grammar}"
+            );
+            assert_eq!(
+                started_workbench(&arguments).selected_state,
+                None,
+                "the startup still builds the pilot pane for {grammar}"
+            );
+        }
+    }
+
+    /// The mode-default source route to a pilot is closed: a `--state` in C# or
+    /// state-machine mode is refused by the pane rule before any grammar is judged, and a
+    /// grammar-mode `--input` replaces the input buffer, not the grammar the state is
+    /// judged against. So the only way to load a definition that builds no pilot while
+    /// still opening the pilot pane is a spelled `--grammar`, whose warning
+    /// `resolve_state` records itself. An invocation that named neither option carries no
+    /// warning: it does exactly what it asked for.
+    #[test]
+    fn the_state_warning_attaches_only_to_invocations_that_named_the_options_it_earns() {
+        for arguments in [
+            &["--mode", "state-machine"][..],
+            &["--mode", "csharp"][..],
+            &[],
+        ] {
+            assert!(
+                startup_options(arguments).warnings.is_empty(),
+                "{arguments:?}"
+            );
+        }
+        // A spelled `--state` in a mode without a pilot carries the pane rule's warning
+        // once, named after the pane the startup opens on.
+        let startup = startup_options(&["--state", "0", "--mode", "state-machine"]);
+        assert_eq!(
+            startup.warnings,
+            vec![
+                "--state 0 was ignored: a startup that opens the state-machine pane selects no pilot state"
+                    .to_owned()
+            ]
+        );
+    }
+
+    /// A `--pane` the selected mode renders no view for falls back to that mode's own pane,
+    /// and in Grammar mode that pane is the pilot. The state is judged and applied exactly as
+    /// when `--pane pilot` was spelled, because the pilot pane is what the startup opens on.
+    #[test]
+    fn a_state_is_applied_when_the_named_pane_falls_back_to_the_pilot() {
+        let startup = startup_options(&["--pane", "captures", "--state", "0"]);
+        // The state was applied, so the option was not vacuous and carries no warning.
+        assert!(startup.warnings.is_empty());
+        let mut workbench = Workbench::default();
+        workbench.apply_startup(&startup);
+        assert_eq!(workbench.pane, Pane::Pilot);
+        // State 0 is the pilot's start state, the state the pane's own "Start state" button
+        // selects, so every generated pilot contains it.
+        assert_eq!(workbench.selected_state, Some(0));
+    }
+
+    /// `--state` shares the once-per-invocation contract, and the first phase enforces it
+    /// before the definition that would judge the number is read: a second `--state` written
+    /// around a grammar path the filesystem would reject still reports the repeat.
+    #[test]
+    fn a_repeated_state_is_refused_before_the_definition_that_judges_it_is_read() {
+        assert_eq!(
+            startup_error(&["--state", "1", "--state", "2"]),
+            "--state may be specified once"
+        );
+        assert_eq!(
+            startup_error(&[
+                "--state",
+                "1",
+                "--grammar",
+                "missing.pyglot",
+                "--state",
+                "2"
+            ]),
+            "--state may be specified once"
+        );
+    }
+
+    /// The page rule the startup and the state list share: a state is kept only while the
+    /// slice its page addresses contains it, the slice follows the list's own order, and a
+    /// page past the end is clamped the way the pane clamps it.
+    #[test]
+    fn a_startup_state_shows_only_on_the_page_addressing_it() {
+        // One state more than a page holds, so the list spans two pages.
+        let matching: Vec<usize> = (0..=MAX_VISIBLE_STATES).collect();
+        assert_eq!(state_page_count(&matching), 2);
+        assert_eq!(state_page(MAX_VISIBLE_STATES - 1), 0);
+        assert_eq!(state_page(MAX_VISIBLE_STATES), 1);
+        assert!(startup_shows_state(&matching, 0, 0));
+        assert!(startup_shows_state(
+            &matching,
+            state_page(MAX_VISIBLE_STATES - 1),
+            MAX_VISIBLE_STATES - 1
+        ));
+        assert!(startup_shows_state(
+            &matching,
+            state_page(MAX_VISIBLE_STATES),
+            MAX_VISIBLE_STATES
+        ));
+        // A state's page is the only page that draws it. Naming another page is the silent
+        // substitution the startup refuses to make, so it is an error rather than a selection.
+        assert!(!startup_shows_state(&matching, 0, MAX_VISIBLE_STATES));
+        assert!(!startup_shows_state(
+            &matching,
+            state_page(MAX_VISIBLE_STATES),
+            MAX_VISIBLE_STATES - 1
+        ));
+        assert!(!startup_shows_state(&matching, 9, 0));
+        // An empty state list still holds one page, so the pane's `page - 1` clamp cannot
+        // underflow, and it shows nothing.
+        assert_eq!(state_page_count(&[]), 1);
+        assert!(!startup_shows_state(&[], 0, 0));
+    }
+
+    #[test]
+    fn a_query_outside_the_structural_view_submits_no_structural_work() {
+        // Selecting the pane at the end activates a real worker, which is a slot in the
+        // process-global population the ceiling test measures.
+        let _population = crate::structural_worker::exclusive_worker_population_for_test();
+        let mut workbench = started_workbench(&["--query", "(component:Group)"]);
+        // The default pane renders no query editor and no result view, so this is the
+        // state the interactive workbench reaches when the pane is not selected: the
+        // published view is `Disabled` with no revisions of its own, not a `Pending`
+        // view attributed to the startup revision that nothing could ever resolve.
+        assert!(workbench.structural_worker.is_none());
+        assert_eq!(workbench.structural_query_revision, 0);
+        assert_eq!(
+            workbench.structural_view,
+            StructuralQueryViewModel::disabled()
+        );
+        assert_eq!(workbench.structural_query_text, "(component:Group)");
+        // The text is not submitted later either: entering the structural-query pane
+        // publishes that pane's own view for the stored text, which is what the tab bar
+        // does after its selection.
+        workbench.set_pane(Pane::StructuralQuery);
+        assert!(workbench.structural_worker.is_some());
+        assert!(matches!(
+            workbench.structural_view.status,
+            StructuralQueryStatus::Pending
+        ));
+    }
+
+    #[test]
+    fn one_startup_mints_one_source_revision() {
+        // The second workbench starts the structural pane with a query, so it holds a
+        // slot of the process-global worker population while it runs.
+        let _population = crate::structural_worker::exclusive_worker_population_for_test();
+        let scratch = Scratch::new("single-revision");
+        let input = scratch.source("sample.paren", "((()))");
+        let mut workbench = Workbench::default();
+        let revision = workbench.revision;
+        // Mode, pane and source together: each of the first two would regenerate on its
+        // own when it stands alone, and the replaced source needs a snapshot too.
+        workbench.apply_startup(&startup_options(&[
+            "--mode",
+            "grammar",
+            "--pane",
+            "recipe-results",
+            "--input",
+            &input,
+        ]));
+        assert_eq!(
+            workbench.revision,
+            revision + 1,
+            "one startup mints exactly one snapshot"
+        );
+        assert!(workbench.pending);
+        assert_ne!(workbench.analyzed_revision, workbench.revision);
+        // A query alongside them still adds only its own query revision.
+        let mut query_workbench = Workbench::default();
+        query_workbench.apply_startup(&startup_options(&[
+            "--input",
+            &input,
+            "--pane",
+            "structural-query",
+            "--query",
+            "(component:Group)",
+        ]));
+        assert_eq!(query_workbench.revision, revision + 1);
+        assert_eq!(query_workbench.structural_query_revision, 1);
+    }
+
+    #[test]
+    fn a_startup_mode_switch_alone_mints_one_new_revision() {
+        let mut workbench = Workbench::default();
+        let revision = workbench.revision;
+        // The mode's default source is a different source, so the switch still needs a
+        // snapshot of its own; it just does not get two.
+        workbench.apply_startup(&startup_options(&["--mode", "state-machine"]));
+        assert_eq!(workbench.revision, revision + 1);
+        assert_eq!(workbench.pane, Pane::StateMachine);
+        assert!(workbench.pending);
+    }
+
+    #[test]
+    fn an_oversized_query_is_a_startup_error_rather_than_a_stored_text() {
+        let query = "x".repeat(MAX_QUERY_BYTES + 1);
+        let error = startup_error(&["--query", &query]);
+        assert_eq!(
+            error,
+            format!(
+                "--query is {} bytes and exceeds the {MAX_QUERY_BYTES}-byte structural-query limit",
+                query.len()
+            )
+        );
+        assert_eq!(error.lines().count(), 1);
+        // Exactly at the limit is what the pane's own editor accepts.
+        assert_eq!(
+            startup_options(&["--query", &"x".repeat(MAX_QUERY_BYTES)])
+                .query
+                .map(|text| text.len()),
+            Some(MAX_QUERY_BYTES)
+        );
+    }
+
+    #[test]
+    fn a_startup_structural_view_queries_the_startup_snapshot() {
+        // This startup activates a real worker and waits for its publication, so it
+        // holds a slot of the population the worker-ceiling test measures.
+        let _population = crate::structural_worker::exclusive_worker_population_for_test();
+        let workbench = started_workbench(&[
+            "--pane",
+            "structural-query",
+            "--query",
+            "(component:Group (terminal:LEFT) @open (terminal:RIGHT) @close)",
+        ]);
+        assert_eq!(workbench.pane, Pane::StructuralQuery);
+        // No source buffer was replaced, so no new source revision was minted: the
+        // query belongs to the revision the constructor published.
+        assert_eq!(workbench.revision, 1);
+        assert_eq!(workbench.structural_query_revision, 1);
+        assert!(workbench.structural_worker.is_some());
+        // Wait for the worker to publish the snapshot the startup applied. Only a
+        // snapshot attributed to both the new document revision and the new query
+        // revision counts, so an earlier submission cannot stand in for it.
+        let mut published = None;
+        for _ in 0..200 {
+            let candidate = workbench
+                .structural_worker
+                .as_ref()
+                .and_then(StructuralQueryWorker::take_latest);
+            if let Some(snapshot) = candidate
+                .filter(|snapshot| snapshot.query_revision == workbench.structural_query_revision)
+            {
+                published = Some(snapshot);
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        let snapshot = published.expect("the structural worker publishes the startup snapshot");
+        assert_eq!(snapshot.document_revision, workbench.revision);
+        assert!(
+            matches!(snapshot.status, StructuralQueryStatus::Matches { count } if count > 0),
+            "the built-in parentheses input contains a group the query names: {:?}",
+            snapshot.status
+        );
+        assert!(!snapshot.embeddings.is_empty());
+    }
+
+    #[test]
+    fn a_startup_input_replaces_the_mode_default_source() {
+        let scratch = Scratch::new("mode-input");
+        let input = scratch.source("sample.cs", "class C { }\n");
+        let workbench = started_workbench(&["--mode", "csharp", "--input", &input]);
+        // The mode switch loads its corpus example through the same transition the
+        // top-bar button uses; the requested input is applied after it, so a
+        // demonstration's own file is what the pane actually analyses.
+        assert_eq!(workbench.mode, WorkbenchMode::CSharp);
+        assert_eq!(workbench.pane, Pane::Tokens);
+        assert_eq!(workbench.input, "class C { }\n");
+        assert_eq!(workbench.selected_csharp_example, Some(0));
+        // The corpus labels belong to the fixture the corpus ships, so replacing the
+        // input with a caller's file detaches them, exactly as an edit does.
+        assert!(!workbench.csharp_metadata_matches_source);
+    }
+
+    #[test]
+    fn a_startup_input_without_a_csharp_mode_keeps_the_grammar_defaults_alone() {
+        let scratch = Scratch::new("grammar-input");
+        let input = scratch.source("sample.paren", "((()))");
+        let workbench = started_workbench(&["--input", &input]);
+        assert_eq!(workbench.mode, WorkbenchMode::Grammar);
+        assert_eq!(workbench.input, "((()))");
+        // No mode switch happened, so the corpus metadata was never attached and the
+        // detaching assignment above cannot misreport a fixture association.
+        assert!(!workbench.csharp_metadata_matches_source);
+    }
+
+    #[test]
+    fn a_pane_the_selected_mode_does_not_render_falls_back_to_the_mode_default() {
+        let mut workbench = Workbench::default();
+        workbench.apply_startup(&Startup {
+            mode: Some(WorkbenchMode::StateMachine),
+            pane: Some(Pane::StructuralQuery),
+            ..Startup::default()
+        });
+        assert_eq!(workbench.mode, WorkbenchMode::StateMachine);
+        assert_eq!(workbench.pane, Pane::StateMachine);
+        assert!(workbench.input.contains("machine "));
+        // The state-machine mode has exactly one view, so an accepted `--pane`
+        // spelling from another mode must not leave a pane with no matching view.
+        let mut grammar_workbench = Workbench::default();
+        grammar_workbench.apply_startup(&Startup {
+            pane: Some(Pane::Captures),
+            ..Startup::default()
+        });
+        assert_eq!(grammar_workbench.pane, Pane::Pilot);
     }
 }

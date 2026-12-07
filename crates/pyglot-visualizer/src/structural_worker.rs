@@ -447,6 +447,36 @@ const MAX_LIVE_WORKERS: usize = 4;
 /// entries left behind by a thread that unwound.
 static LIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
 
+/// Serializes the tests that share this process-global population.
+///
+/// The ceiling is a property of the process rather than of one workbench, so a test
+/// that fills the population to the ceiling races with every test that lets a
+/// workbench activate a real worker: the ceiling test then claims fewer slots than it
+/// asserts, and the pane test can be refused an activation it does not expect. Each
+/// test that can reach `StructuralQueryWorker::new` holds this guard for its whole
+/// body. A test of the claim mechanism on its own counter needs no guard, which is
+/// why `WorkerCapacity::claim` takes the limit and the counter as arguments.
+#[cfg(test)]
+static WORKER_POPULATION_TEST_GUARD: Mutex<()> = Mutex::new(());
+
+/// Holds the population guard for one test. Poisoning is discarded rather than
+/// propagated: a test that fails while holding the guard must not surface as a
+/// second, unrelated failure in the test that waits behind it.
+#[cfg(test)]
+pub(crate) fn exclusive_worker_population_for_test() -> std::sync::MutexGuard<'static, ()> {
+    WORKER_POPULATION_TEST_GUARD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The live population, read for the drain a ceiling test has to wait for. A slot is
+/// retired by the worker thread, not by the handle's owner, so the test that last
+/// held a worker can have returned from its own body while its slot is still claimed.
+#[cfg(test)]
+pub(crate) fn live_worker_count() -> usize {
+    LIVE_WORKERS.load(Ordering::Acquire)
+}
+
 /// A claimed slot in that population, released when `release` is called or when the
 /// guard is dropped.
 ///
@@ -1124,12 +1154,25 @@ mod tests {
     ///
     /// Workers are real ones and are parked, never dropped, so each holds a slot and
     /// the ceiling is reached by activations alone rather than by poking a counter.
-    /// This is the only test in this binary that constructs a real worker, and a
-    /// worker retires its slot on its own thread, so reaching the ceiling with fewer
-    /// than `MAX_LIVE_WORKERS` workers held here would mean slots leaked by an
-    /// earlier exit, not a bound.
+    /// Because the ceiling is process-global, this test holds the population guard:
+    /// the pane tests in `main` activate real workers too, and a slot any of them
+    /// still holds would read as a ceiling reached early. The drain below is what the
+    /// guard cannot provide on its own - a slot is retired by the worker thread, so a
+    /// pane test can finish its body before its slot comes back - and reaching the
+    /// ceiling with fewer than `MAX_LIVE_WORKERS` workers held here still means slots
+    /// leaked by an earlier exit rather than a bound.
     #[test]
     fn live_workers_are_bounded_and_a_finished_worker_frees_capacity() {
+        let _population = exclusive_worker_population_for_test();
+        let drain = Instant::now() + Duration::from_secs(5);
+        while live_worker_count() != 0 && Instant::now() < drain {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            live_worker_count(),
+            0,
+            "the population has to start empty for the ceiling to be measurable"
+        );
         let mut held: Vec<StructuralQueryWorker> = Vec::new();
         let mut refused = None;
         for _ in 0..MAX_LIVE_WORKERS + 1 {
