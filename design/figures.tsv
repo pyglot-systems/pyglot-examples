@@ -16,4 +16,11 @@ figure	design/grammar-navigation-architecture.typ	svg-pdf	grammar-navigation-arc
 figure	design/observed-derivation.typ	svg-pdf	observed-derivation.typ
 figure	design/representation-boundaries.typ	svg-pdf	representation-boundaries.typ
 figure	design/cetz-layout-study.typ	svg-pdf	cetz-layout-study.typ
+figure	design/diagnostic-authorities.typ	svg-pdf	diagnostic-authorities.typ
+figure	design/obligation-boundary.typ	svg-pdf	obligation-boundary.typ
+figure	design/evidence-coverage.typ	svg-pdf	evidence-coverage.typ
+figure	design/continuation-probe-boundary.typ	svg-pdf	continuation-probe-boundary.typ
+figure	design/lexical-pattern-routes.typ	svg-pdf	lexical-pattern-routes.typ
+figure	design/position-construction.typ	svg-pdf	position-construction.typ
+figure	design/fragment-crosstalk.typ	svg-pdf	fragment-crosstalk.typ
 figure	crates/kaleidoscope/tutorial/figures/pyglot-kaleidoscope-pipeline.typ	svg-pdf-png	-

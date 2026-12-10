@@ -12,7 +12,7 @@ From the repository root:
 scripts/check-typst-figures.sh
 ```
 
-`design/render.sh` remains a compatibility entry point for rendering only. The build compiles each standalone design source to SVG and PDF, plus the Kaleidoscope tutorial source to a target-only PNG and SVG; it never writes over the tracked PNG preview. `design/check-generated.sh` replays the nested-parentheses input through `pyglot-lab` and compares its actual JSON output with the captured evidence. Re-run the check after changing a grammar, lexer, fixture input, source figure, event output, or pinned compiler/package version.
+`design/render.sh` remains a compatibility entry point for rendering only. The build compiles each registered source to exactly the formats its row lists — SVG and PDF for the design sources, SVG, PDF and PNG for the Kaleidoscope tutorial source — and writes only into the ignored `target/typst` directory. No rendered image is tracked anywhere in this repository, and the tutorial's old preview path `crates/kaleidoscope/tutorial/figures/pyglot-kaleidoscope-pipeline.png` is git-ignored, so a rendering cannot become a tracked asset by accident. `design/check-generated.sh` replays the nested-parentheses input through `pyglot-lab` and compares its actual JSON output with the captured evidence. Re-run the check after changing a grammar, lexer, fixture input, source figure, event output, or pinned compiler/package version.
 
 The scripts require the exact Typst version and pin package versions in the source imports. They set a stable creation timestamp for generated metadata; font discovery still depends on the host, so outputs are not promised to be byte-identical across different font installations. GitHub Actions uses the same Typst version and publishes only a seven-day review artifact; it does not deploy or host the figures.
 
@@ -25,14 +25,29 @@ from the registry fails the check, so a figure cannot sit in the tree while the 
 silently skips it. `visualizer-components.typ` is registered as a library and is never
 compiled on its own.
 
+Every figure opens with a provenance stamp. `GENERATED EVIDENCE` means the content is
+captured or replayed machine output; `PUBLIC SOURCE BACKED` means every box names a real
+public artifact or API; `CONCEPTUAL FIGURE` means the construction is hand-authored to
+explain semantics and the implementation may build something else; `COUNTEREXAMPLE` means
+the figure exists to show that a plausible inference is invalid. The stamp is part of the
+claim, so a conceptual figure cannot be quoted as if it were a rendering of machine data.
+
 - `visualizer-concept.typ`: illustrative UI composition. It is not a screenshot or generated parser state graph.
 - `grammar-navigation-architecture.typ`: source-backed architecture boundary for the shared Rust grammar-description symbol index and editor adapters. It is not a runtime trace or a claim that either editor builds a second index.
 - `observed-derivation.typ`: actual event order captured from the pinned Pyglot parser over the nested-parentheses fixture. Its numbered nodes are timeline positions, not parser states.
 - `representation-boundaries.typ`: actual public consumer lifecycle and the fields intentionally omitted from the source observer.
 - `cetz-layout-study.typ`: hand-authored procedural layout comparison; not generated output.
-- `visualizer-components.typ`: shared palette, page and panel components.
+- `visualizer-components.typ`: shared palette, page and panel components, plus the provenance stamp and the outcome tints every semantic figure uses.
+- `diagnostic-authorities.typ`: which question each runtime diagnostic authority answers — the executor's failure context answers what can be consumed here, the diagnostic projection answers where the expectation was authored, the produced diagnostic answers what may be said — and why there is deliberately no separate component that derives necessity on its own. Source-backed by the public runtime API, not a trace of one parse.
+- `obligation-boundary.typ`: counterexample for the obligation intersection rule. Two candidate groups `{X}` and `{X, Y}` satisfy both tests — the atom is present in every group, one group admits nothing else — so the executor names `X`, yet group 1 can still act on `Y`. Naming is licensed; global necessity and repair validity are not established.
+- `evidence-coverage.typ`: counterexample separating agreement from completeness. Three supporting edges with two agreeing authored pointers still yield `Approximate` and still print a name, while one supporting edge carries no authored pointer at all, so a present name never means every supporting position was examined.
+- `continuation-probe-boundary.typ`: what the shipped failure answer is and is not. The runtime reports what can be consumed in the current configuration — including a fixed point the failing row already committed to — whereas a continuation probe would fork the stack, replay lookahead-conditioned reductions and answer whether a suffix reaches acceptance. Its ACCEPT / REJECT / BUDGET EXHAUSTED panel is what such a probe must distinguish, not an outcome the runtime emits, and its worked example is marked conceptual.
+- `lexical-pattern-routes.typ`: the three authored pattern routes and why they are three identity domains rather than three spellings of one model — exact bytes, retained regex source text, pyglot-owned expression structure — and how they converge on shared analysis before global scanner arbitration. It deliberately claims no consolidated expression model, and its three examples are quoted verbatim from this repository's authored lexers: `DEF = "def" -> DEF` and `IDENT = [A-Za-z_] [A-Za-z0-9_]* -> IDENT` from `crates/kaleidoscope/fixtures/functions-calls.lex`, and `IDENT = /[_\p{XID_Start}][_\p{XID_Continue}]*/ -> IDENT` from `crates/pyglot-lab/grammars/unicode-assignment.lex`, so the two rules named `IDENT` differ in identity domain and not in spelling.
+- `position-construction.typ`: hand-traced position machine for `INTEGER = [0-9]+` and `DECIMAL = [0-9]+ "." [0-9]+`: the candidate set `{p1, p2}` accepts INTEGER while DECIMAL stays open, dot moves to `{p3}`, a digit to `{p4}`; and many generated positions of one repetition resolve back to one authored span. Marked conceptual, because the shipped pipeline emits a bounded anchored dense DFA and its test-only probe states that its positions are not first, last or follow positions. Similar graph topology alone does not establish interchangeable execution semantics.
+- `fragment-crosstalk.typ`: counterexample for reusing one accepting endpoint across two uses of a named fragment. `fragment F = "a"` with `R1 = "x" F "b"` and `R2 = "y" F "c"` admits `xac` and `yab`, strings no rule describes; endpoint ownership and per-use continuation keep length/dominance arbitration and continuation identity the two separate mechanisms they are. The protected property is the repository's own sentence: the quickstart lexer declaring the `ALPHA` and `ALNUM` fragments states that fragments are reusable names in their own namespace and are not tokens (`crates/quickstart/language/lexical-identity.lex`).
+- `data/parentheses-run.json`: version-1 JSON output captured from `pyglot-lab parse` using `crates/pyglot-lab/grammars/parentheses.pyglot`, `.lex`, and `parentheses-valid.txt`.
 
-The actual pilot graph is generated from `ParserPlan::inspect` at runtime in the egui app. The static observed-derivation figure is not mislabeled as that graph.
+The two counterexample figures constrain how a diagnostic may be *phrased*; their configurations are hand-built over the public decision and evidence rules, not captured parses. The actual pilot graph is generated from `ParserPlan::inspect` at runtime in the egui app. The static observed-derivation figure is not mislabeled as that graph.
 
 ## Extending the inventory
 
