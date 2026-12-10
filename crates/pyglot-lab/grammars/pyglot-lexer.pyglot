@@ -11,6 +11,7 @@ terminal RPAREN
 terminal PLUS
 terminal STAR
 terminal QUESTION
+terminal COUNTED_REPEAT
 terminal NEWLINE
 terminal COMMENT
 
@@ -19,4 +20,4 @@ Line = Rule COMMENT? | COMMENT
 Rule = IDENT EQUALS Pattern ARROW Target
 Target = IDENT
 Pattern = PatternUnit+
-PatternUnit = STRING | REGEX | CHARACTER_CLASS | PIPE | LPAREN | RPAREN | PLUS | STAR | QUESTION
+PatternUnit = STRING | REGEX | CHARACTER_CLASS | PIPE | LPAREN | RPAREN | PLUS | STAR | QUESTION | COUNTED_REPEAT

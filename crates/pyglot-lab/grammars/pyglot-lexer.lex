@@ -10,6 +10,7 @@ RPAREN = ")" -> RPAREN
 PLUS = "+" -> PLUS
 STAR = "*" -> STAR
 QUESTION = "?" -> QUESTION
+COUNTED_REPEAT = "{" [0-9]+ ("," [0-9]*)? "}" -> COUNTED_REPEAT
 COMMENT = "#" [^\r \n]* -> COMMENT
 NEWLINE = ("\r" "\n" | "\r" | "\n")+ -> NEWLINE
 SPACE = [" " \t]+ -> skip
