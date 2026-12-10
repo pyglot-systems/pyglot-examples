@@ -21,10 +21,14 @@ FALSE = "false" -> FALSE
 AND = "and" -> AND
 OR = "or" -> OR
 NOT = "not" -> NOT
-NAME = /[A-Za-z_][A-Za-z_0-9]*/ -> NAME
-NUMBER = /(?:0[xX][0-9A-Fa-f]+(?:\.[0-9A-Fa-f]*)?(?:[pP][+-]?[0-9]+)?|(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)/ -> NUMBER
+NAME = [A-Za-z_] [A-Za-z_0-9]* -> NAME
+NUMBER = ("0" [xX] [0-9A-Fa-f]+ ("." [0-9A-Fa-f]*)? ([pP] ("+" | "-")? [0-9]+)?
+          | [0-9]+ ("." [0-9]*)? ([eE] ("+" | "-")? [0-9]+)?
+          | "." [0-9]+ ([eE] ("+" | "-")? [0-9]+)?) -> NUMBER
+# Gap, not a preference: native expressions have no `{n,m}` repetition, no `\xHH`/`\u{…}` scalar
+# escape and no `\p{…}` property class yet, so this rule keeps the raw-regex interop spelling.
 STRING = /"(?:[^"\\\r\n]|\\(?:[abfnrtv"'\\]|[0-9]{1,3}|x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f]+\}|z[ \t\r\n\v\f]*|\r?\n|\r))*"|'(?:[^'\\\r\n]|\\(?:[abfnrtv"'\\]|[0-9]{1,3}|x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f]+\}|z[ \t\r\n\v\f]*|\r?\n|\r))*'/ -> STRING
-LINE_COMMENT = /--[^\r\n]*/ -> skip
+LINE_COMMENT = "--" [^\r \n]* -> skip
 ELLIPSIS = "..." -> ELLIPSIS
 CONCAT = ".." -> CONCAT
 DBLCOLON = "::" -> DBLCOLON
@@ -58,7 +62,7 @@ COMMA = "," -> COMMA
 DOT = "." -> DOT
 COLON = ":" -> COLON
 SEMI = ";" -> SEMI
-WHITESPACE = /[ \t\r\n]+/ -> skip
+WHITESPACE = [" " \t \r \n]+ -> skip
 
 LOCAL > NAME
 FUNCTION > NAME

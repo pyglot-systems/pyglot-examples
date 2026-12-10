@@ -3,8 +3,8 @@ EXTERN = "extern" -> EXTERN
 IF = "if" -> IF
 THEN = "then" -> THEN
 ELSE = "else" -> ELSE
-IDENT = /[A-Za-z_][A-Za-z0-9_]*/ -> IDENT
-NUMBER = /(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?/ -> NUMBER
+IDENT = [A-Za-z_] [A-Za-z0-9_]* -> IDENT
+NUMBER = ([0-9]+ ("." [0-9]*)? | "." [0-9]+) ([eE] ("+" | "-")? [0-9]+)? -> NUMBER
 PLUS = "+" -> PLUS
 MINUS = "-" -> MINUS
 STAR = "*" -> STAR
@@ -12,7 +12,7 @@ SLASH = "/" -> SLASH
 LPAREN = "(" -> LPAREN
 RPAREN = ")" -> RPAREN
 COMMA = "," -> COMMA
-COMMENT = /#[^\n]*/ -> skip
+COMMENT = "#" [^\n]* -> skip
 SPACE = [" " \t \r \n]+ -> skip
 DEF > IDENT
 EXTERN > IDENT

@@ -9,6 +9,8 @@
 # A leading combining mark is therefore not a legal start, which is exactly the
 # distinction the paired fixture pins: it is a lexical boundary decision here,
 # not a bidi, script or text-security claim.
+# Gap, not a preference: `\p{XID_Start}`/`\p{XID_Continue}` need a property class that native
+# expressions do not have yet, and enumerating scripts by hand would change the language.
 IDENT = /[_\p{XID_Start}][_\p{XID_Continue}]*/ -> IDENT
 EQUALS = "=" -> EQUALS
 # This deliberately small quoted-string token permits escapes but not raw control characters.
@@ -18,8 +20,10 @@ EQUALS = "=" -> EQUALS
 # The string body is kept byte-for-byte: escapes are not decoded and supplementary
 # scalars (emoji sequences) are stored as authored, so later span reporting can
 # remain exact.
+# Gap, not a preference: the C0 exclusion needs `\x00-\x1F`, for which native expressions have
+# no scalar escape yet. `[^\" \\ \n \r]` is a different language, not a narrower spelling.
 STRING = /"([^"\\\x00-\x1F]|\\.)*"/ -> STRING
 # Whitespace is skipped, never repositioned: CRLF remains two bytes in the
 # target input, so every reported span stays a byte offset into the untouched
 # source rather than a line/column or post-normalization coordinate.
-WHITESPACE = /[ \t\r\n]+/ -> skip
+WHITESPACE = [" " \t \r \n]+ -> skip
