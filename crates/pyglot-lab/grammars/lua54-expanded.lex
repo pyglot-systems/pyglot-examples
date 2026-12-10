@@ -25,9 +25,21 @@ NAME = [A-Za-z_] [A-Za-z_0-9]* -> NAME
 NUMBER = ("0" [xX] [0-9A-Fa-f]+ ("." [0-9A-Fa-f]*)? ([pP] ("+" | "-")? [0-9]+)?
           | [0-9]+ ("." [0-9]*)? ([eE] ("+" | "-")? [0-9]+)?
           | "." [0-9]+ ([eE] ("+" | "-")? [0-9]+)?) -> NUMBER
-# Gap, not a preference: native expressions have no `{n,m}` repetition, no `\xHH`/`\u{…}` scalar
-# escape and no `\p{…}` property class yet, so this rule keeps the raw-regex interop spelling.
-STRING = /"(?:[^"\\\r\n]|\\(?:[abfnrtv"'\\]|[0-9]{1,3}|x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f]+\}|z[ \t\r\n\v\f]*|\r?\n|\r))*"|'(?:[^'\\\r\n]|\\(?:[abfnrtv"'\\]|[0-9]{1,3}|x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f]+\}|z[ \t\r\n\v\f]*|\r?\n|\r))*'/ -> STRING
+# A Lua string is a quote, a run of ordinary scalars or escapes, and the same quote.
+# Each escape is written as the characters the source contains — a backslash and a
+# member of the escape set — and the counted forms state their width the way the
+# reference manual does: a decimal escape of at most three digits, `\x` with exactly
+# two hex digits, `\u{…}` with one or more. `\z` skips the run of whitespace that
+# follows it, and a CRLF pair is one newline for Lua's purposes.
+fragment LUAESCMEMBER = [a b f n r t v \" \\ ']
+fragment LUADECESC = [0-9]{1,3}
+fragment LUAHEXESC = "x" [0-9A-Fa-f]{2}
+fragment LUAUBRACESC = "u" "{" [0-9A-Fa-f]+ "}"
+fragment LUAZWSESC = "z" [" " \t \r \n \v \f]*
+fragment LUAESCAPE =
+    "\\" (LUAESCMEMBER | LUADECESC | LUAHEXESC | LUAUBRACESC | LUAZWSESC
+          | "\r"? "\n" | "\r")
+STRING = ("\"" ([^\" \\ \r \n] | LUAESCAPE)* "\"" | "'" ([^' \\ \r \n] | LUAESCAPE)* "'") -> STRING
 LINE_COMMENT = "--" [^\r \n]* -> skip
 ELLIPSIS = "..." -> ELLIPSIS
 CONCAT = ".." -> CONCAT

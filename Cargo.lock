@@ -2089,7 +2089,7 @@ checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 [[package]]
 name = "pyglot"
 version = "0.1.0"
-source = "git+https://github.com/pyglot-systems/pyglot?rev=321e0fc6511b4dde4ea1b906efc69689e8e8dbda#321e0fc6511b4dde4ea1b906efc69689e8e8dbda"
+source = "git+https://github.com/pyglot-systems/pyglot?rev=f3ca24ea83ca951df5e1d1193d53e4e2996fa46b#f3ca24ea83ca951df5e1d1193d53e4e2996fa46b"
 dependencies = [
  "pyglot-runtime",
  "regex-automata",
@@ -2114,7 +2114,7 @@ dependencies = [
 [[package]]
 name = "pyglot-runtime"
 version = "0.1.0"
-source = "git+https://github.com/pyglot-systems/pyglot?rev=321e0fc6511b4dde4ea1b906efc69689e8e8dbda#321e0fc6511b4dde4ea1b906efc69689e8e8dbda"
+source = "git+https://github.com/pyglot-systems/pyglot?rev=f3ca24ea83ca951df5e1d1193d53e4e2996fa46b#f3ca24ea83ca951df5e1d1193d53e4e2996fa46b"
 
 [[package]]
 name = "pyglot-visualizer"

@@ -9,8 +9,9 @@
 # A leading combining mark is therefore not a legal start, which is exactly the
 # distinction the paired fixture pins: it is a lexical boundary decision here,
 # not a bidi, script or text-security claim.
-# Gap, not a preference: `\p{XID_Start}`/`\p{XID_Continue}` need a property class that native
-# expressions do not have yet, and enumerating scripts by hand would change the language.
+# `\p{XID_Start}` and `\p{XID_Continue}` are accepted property classes, so there is no need to
+# enumerate scripts by hand, which would change the language. The rule keeps the raw spelling
+# only until it can move with a corpus check of its own.
 IDENT = /[_\p{XID_Start}][_\p{XID_Continue}]*/ -> IDENT
 EQUALS = "=" -> EQUALS
 # This deliberately small quoted-string token permits escapes but not raw control characters.

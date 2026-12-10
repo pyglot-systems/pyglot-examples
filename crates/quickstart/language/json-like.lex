@@ -33,6 +33,11 @@
 # line. A member can also be written as one of those literals, so `"\\"` denotes the
 # same scalar as `\\`; the escape spelling is what this repository uses, so a class
 # reads as a list of scalars and one language is written one way in every `.lex` file.
+# Whitespace between class members is a separator, not a member, so a class that must
+# match a space writes it as a literal: `WS` below is `[" " \t \r \n]`, and `[ \t \r \n]`
+# would be the same class with its space quietly missing. That is a narrowing no error
+# reports — the class still parses, and the language it accepts is just smaller — which
+# is why the space is written out even where it looks redundant.
 STRING = "\"" ([^\" \\] | "\\" [^\n])* "\""
 NUMBER = [0-9]+
 LBRACE = "{"
