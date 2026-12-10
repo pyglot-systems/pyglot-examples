@@ -10,8 +10,10 @@
 //! `parse_args` ever runs. Every invocation here either ends before the windowing
 //! layer or is gated on a headless environment, so no test can open the GUI.
 
+mod support;
+
 use std::ffi::OsStr;
-use std::process::Command;
+use support::{headless, owned, run, stderr, PREFIX};
 
 /// The compiled-in usage text, taken from its owner rather than restated.
 /// `USAGE` is a plain multiline literal with no escape sequences and no quotation
@@ -19,7 +21,6 @@ use std::process::Command;
 /// test asserts exactly that extraction.
 const MAIN_SOURCE: &str = include_str!("../src/main.rs");
 const USAGE_MARKER: &str = "const USAGE: &str = \"";
-const PREFIX: &str = "pyglot-visualizer: ";
 
 fn usage() -> String {
     let start = MAIN_SOURCE
@@ -39,20 +40,6 @@ fn usage() -> String {
     text.to_owned()
 }
 
-fn run(arguments: &[&OsStr]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_pyglot-visualizer"))
-        .args(arguments)
-        .output()
-        .expect("the visualizer binary runs")
-}
-
-fn owned<'a>(arguments: &[&'a str]) -> Vec<&'a OsStr> {
-    arguments
-        .iter()
-        .map(|argument| OsStr::new(*argument))
-        .collect()
-}
-
 #[test]
 fn help_prints_the_usage_text_on_stdout_and_exits_zero() {
     let output = run(&owned(&["--help"]));
@@ -60,7 +47,7 @@ fn help_prints_the_usage_text_on_stdout_and_exits_zero() {
         output.status.success(),
         "--help exited with {}\nstderr: {}",
         output.status,
-        String::from_utf8_lossy(&output.stderr)
+        stderr(&output)
     );
     assert_eq!(
         String::from_utf8(output.stdout).expect("--help is UTF-8"),
@@ -84,7 +71,7 @@ fn startup_errors_are_one_prefixed_line_on_stderr_and_exit_one() {
             output.stdout.is_empty(),
             "{arguments:?} prints usage only for --help"
         );
-        let stderr = String::from_utf8(output.stderr.clone()).expect("errors are UTF-8");
+        let errors = stderr(&output);
         let expected = match arguments {
             ["--nope"] => "unknown option \"--nope\"".to_owned(),
             ["--grammar"] => "missing value for --grammar".to_owned(),
@@ -102,7 +89,7 @@ fn startup_errors_are_one_prefixed_line_on_stderr_and_exit_one() {
             }
             _ => unreachable!("the loop lists every case"),
         };
-        assert_eq!(stderr, format!("{PREFIX}{expected}\n"), "{arguments:?}");
+        assert_eq!(errors, format!("{PREFIX}{expected}\n"), "{arguments:?}");
     }
 }
 
@@ -118,9 +105,8 @@ fn a_non_utf8_argument_is_an_error_rather_than_a_panic() {
     let output = run(&[OsStr::new("--grammar"), raw]);
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
-    let stderr = String::from_utf8(output.stderr.clone()).expect("errors are UTF-8");
     assert_eq!(
-        stderr,
+        stderr(&output),
         format!(
             "{PREFIX}arguments must be valid UTF-8; {} is not\n",
             String::from_utf8_lossy(raw.as_bytes())
@@ -136,19 +122,19 @@ fn a_non_utf8_argument_is_an_error_rather_than_a_panic() {
 /// unit-level in `main.rs`.
 #[test]
 fn an_ignored_state_warns_once_on_stderr_before_the_window_layer() {
-    if std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some() {
+    if !headless() {
         return;
     }
     let output = run(&owned(&["--pane", "tokens", "--state", "4000"]));
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
-    let stderr = String::from_utf8(output.stderr.clone()).expect("warnings are UTF-8");
+    let errors = stderr(&output);
     let warning = format!(
         "{PREFIX}warning: --state 4000 was ignored: a startup that opens the tokens pane selects no pilot state\n"
     );
     assert!(
-        stderr.starts_with(&warning) && stderr.len() > warning.len(),
-        "expected exactly the warning line followed by the windowing layer's own error, got: {stderr}"
+        errors.starts_with(&warning) && errors.len() > warning.len(),
+        "expected exactly the warning line followed by the windowing layer's own error, got: {errors}"
     );
-    assert_eq!(stderr.matches("warning:").count(), 1, "{stderr}");
+    assert_eq!(errors.matches("warning:").count(), 1, "{errors}");
 }
