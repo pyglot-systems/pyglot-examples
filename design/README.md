@@ -18,15 +18,31 @@ The scripts require the exact Typst version and pin package versions in the sour
 
 ## Source files and claims
 
+Every source below is registered in [`figures.tsv`](figures.tsv), the single list that
+`scripts/build-typst-figures.sh` renders, that `scripts/check-typst-figures.sh` verifies,
+and that this inventory is checked against. A `.typ` file under `design/` that is absent
+from the registry fails the check, so a figure cannot sit in the tree while the build
+silently skips it. `visualizer-components.typ` is registered as a library and is never
+compiled on its own.
+
 - `visualizer-concept.typ`: illustrative UI composition. It is not a screenshot or generated parser state graph.
 - `grammar-navigation-architecture.typ`: source-backed architecture boundary for the shared Rust grammar-description symbol index and editor adapters. It is not a runtime trace or a claim that either editor builds a second index.
 - `observed-derivation.typ`: actual event order captured from the pinned Pyglot parser over the nested-parentheses fixture. Its numbered nodes are timeline positions, not parser states.
 - `representation-boundaries.typ`: actual public consumer lifecycle and the fields intentionally omitted from the source observer.
 - `cetz-layout-study.typ`: hand-authored procedural layout comparison; not generated output.
 - `visualizer-components.typ`: shared palette, page and panel components.
-- `data/parentheses-run.json`: version-1 JSON output captured from `pyglot-lab parse` using `crates/pyglot-lab/grammars/parentheses.pyglot`, `.lex`, and `parentheses-valid.txt`.
 
 The actual pilot graph is generated from `ParserPlan::inspect` at runtime in the egui app. The static observed-derivation figure is not mislabeled as that graph.
+
+## Extending the inventory
+
+Add the source, then add one tab-separated row to `figures.tsv`: kind (`figure` or
+`library`), path, hyphen-separated output formats, and the string that must appear in this
+document. Nothing else needs editing: the build renders exactly what the registry lists,
+the check requires the produced artifact set to equal the registered set, and it fails if
+this document stops naming a registered source. Rendered SVG, PNG and PDF output stays out
+of the commit — the registry exists so no list is maintained twice, not so that generated
+files can be tracked.
 
 ## Diagramming evaluation (2026-11)
 

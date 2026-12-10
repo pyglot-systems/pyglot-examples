@@ -1,0 +1,19 @@
+# Figure registry: the one list that build, check and the README inventory share.
+#
+# Tab-separated columns:
+#   1. kind      "figure" renders; "library" is imported and must never be compiled alone.
+#   2. source    repository-relative Typst source. Any .typ under design/ that is absent
+#                from this file fails scripts/check-typst-figures.sh, so a figure cannot
+#                be invisible to the check while the build renders its neighbours.
+#   3. formats   hyphen-separated typst output formats. Every listed format must render and
+#                be non-empty, and the produced set must equal the registered set.
+#   4. readme    a string that must appear in design/README.md, or "-" for a source owned
+#                by another document. It keeps the prose inventory from drifting away from
+#                the machine inventory.
+library	design/visualizer-components.typ	none	visualizer-components.typ
+figure	design/visualizer-concept.typ	svg-pdf	visualizer-concept.typ
+figure	design/grammar-navigation-architecture.typ	svg-pdf	grammar-navigation-architecture.typ
+figure	design/observed-derivation.typ	svg-pdf	observed-derivation.typ
+figure	design/representation-boundaries.typ	svg-pdf	representation-boundaries.typ
+figure	design/cetz-layout-study.typ	svg-pdf	cetz-layout-study.typ
+figure	crates/kaleidoscope/tutorial/figures/pyglot-kaleidoscope-pipeline.typ	svg-pdf-png	-
