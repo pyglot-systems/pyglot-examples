@@ -202,6 +202,8 @@ See the [functionality checks](docs/smoke-tests.md) for commands and expected re
 
 The workspace pins Pyglot to a Git revision of the canonical repository; `Cargo.lock` records that revision and the Rust dependencies. The visualizer uses `ParserPlan::inspect` from the pinned public core revision.
 
+The last command is the Kaleidoscope suite: that package carries its own lockfile and is not a workspace member, so `cargo test --locked --workspace` passes without having run it.
+
 ```sh
 cargo fmt --all -- --check
 cargo test --locked -p pyglot-lab
@@ -210,6 +212,7 @@ cargo run --locked -p calculator -- "2 + 3 * 4"
 cargo run --locked -p pyglot-lab -- scan \
   crates/pyglot-lab/grammars/parentheses.lex \
   --input crates/pyglot-lab/fixtures/parentheses-valid.txt
+cd crates/kaleidoscope && cargo test --locked
 ```
 
 For detailed legal-versus-conflicting convergence evidence, this repository links to the canonical Pyglot tests instead of duplicating their transition-network fixtures.

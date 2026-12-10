@@ -38,6 +38,13 @@ cargo run --locked -p calculator -- "2 + 3 * 4"
 cargo run --locked -p convergence -- crates/convergence/fixtures/assignment.pyglot
 ```
 
+Kaleidoscope is a standalone package with its own lockfile and is not a workspace member, so the
+workspace run above does not include it; run its suite separately:
+
+```sh
+cd crates/kaleidoscope && cargo test --locked
+```
+
 Keep the lockfile in sync with the pinned Pyglot Git revision and run the suite against the current public implementation before changing examples.
 
 ## Development and integration workflow

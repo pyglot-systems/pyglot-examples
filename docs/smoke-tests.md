@@ -98,8 +98,13 @@ This is a full-buffer analysis prototype, not incremental parsing.
 
 ## Kaleidoscope
 
+`crates/kaleidoscope` is a standalone package with its own lockfile and is not a member of the
+examples workspace, so no `cargo test --locked --workspace` invocation from the repository root
+includes it. Run its tests from its own directory:
+
 ```sh
 cd crates/kaleidoscope
+cargo test --locked
 cargo run --locked -- run '2 + 3 * 4'
 cargo run --locked -- ast '-(2 + 3) * 4'
 cargo run --locked -- ir 'if 1 then 2 else 3 + 4'
@@ -107,8 +112,8 @@ cargo run --locked -- run 'var x = 1 in x = x + 2'
 printf 'def square(x) x * x\nsquare(5)\n' | cargo run --locked -- repl
 ```
 
-Expected: 14, typed AST with byte ranges, conditional IR with a phi node, 3,
-and 25. With compatible LLVM 23.1.x development libraries:
+Expected: the suite passes with LLVM off, then 14, typed AST with byte
+ranges, conditional IR with a phi node, 3, and 25. With compatible LLVM 23.1.x development libraries:
 
 ```sh
 cargo test --locked --features llvm

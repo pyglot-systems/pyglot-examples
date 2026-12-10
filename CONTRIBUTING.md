@@ -10,3 +10,6 @@ Run the workspace checks from the repository root:
 cargo fmt --all -- --check
 cargo test --locked --workspace
 ```
+
+`crates/kaleidoscope` is a standalone package with its own lockfile, not a workspace member, so the
+workspace command does not run it: `cd crates/kaleidoscope && cargo test --locked`.
