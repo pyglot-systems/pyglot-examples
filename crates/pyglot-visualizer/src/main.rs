@@ -5940,6 +5940,18 @@ mod tests {
         assert!(result_matches_revision(5, 5));
     }
 
+    /// A chain `N0 = N1`, `N1 = N2`, … , `N{k-1} = X` over `rule_count` productions.
+    ///
+    /// Recognition cost grows with the chain; the deployable plan's payload grows with its
+    /// square, because a chain of `n` rules carries `n * n - 1` nonterminal-target entries.
+    /// A plan whose payload exceeds the artifact codec's per-section item or byte limits is
+    /// refused as a typed internal build error instead of deployed, and that refusal applies
+    /// to every route a plan can take, not only the one an in-memory probe happens to use.
+    /// So the callers below stay at or under 1_000 — the longest chain that still yields a
+    /// deployable plan, at 999_999 entries — and raising them reintroduces a refusal rather
+    /// than a larger measurement. A test that wants that refusal should assert the typed
+    /// internal error directly; sizing a test about generation or admission past the bound
+    /// reports the refusal under the wrong subject.
     fn generated_chain_grammar(rule_count: usize) -> String {
         assert!(rule_count > 0);
         let mut grammar = String::from("axiom N0\nterminal X\n");
@@ -6024,7 +6036,8 @@ mod tests {
 
     #[test]
     fn large_grammar_generation_and_plan_retention_are_measured() {
-        const RULES: usize = 1_024;
+        // The longest chain that still yields a deployable plan; see generated_chain_grammar.
+        const RULES: usize = 1_000;
         let grammar = generated_chain_grammar(RULES);
         let lexer = r#"X = "x" -> X
 WS = [" "]+ -> skip
@@ -6063,7 +6076,8 @@ WS = [" "]+ -> skip
 
     #[test]
     fn expensive_generation_keeps_admission_responsive_and_coalesces_to_one_latest_recompute() {
-        const RULES: usize = 1_024;
+        // The longest chain that still yields a deployable plan; see generated_chain_grammar.
+        const RULES: usize = 1_000;
         #[derive(Clone, Debug)]
         struct Probe {
             revision: u64,
