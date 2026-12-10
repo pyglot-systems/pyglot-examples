@@ -254,6 +254,48 @@ pub fn show(
         ));
     }
 
+    // The per-step textual trace behind the "Simulation executed N step(s)"
+    // evidence line: the graph marks the executed prefix only with node fills and
+    // edge highlights, so the visited states and consumed events are listed here
+    // in the machine's own names. Steps past the slider's shown prefix stay
+    // visible but weak, and the prefix's current state is named explicitly, so a
+    // captured frame can be read without clicking anything.
+    if !trace.steps().is_empty() {
+        let state_name = |id: &StateId| {
+            machine
+                .state_sources()
+                .get(id.index())
+                .map(|state| state.name().to_owned())
+                .unwrap_or_else(|| format!("state {}", id.index()))
+        };
+        egui::ScrollArea::vertical()
+            .id_salt("state-machine-trace-steps")
+            .max_height(130.0)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for (index, step) in trace.steps().iter().enumerate() {
+                    let line = format!(
+                        "step {}: {} on {} -> {}",
+                        index + 1,
+                        state_name(step.source_state_id()),
+                        step.event(),
+                        state_name(step.target_state_id()),
+                    );
+                    if index < view.steps_to_show {
+                        ui.label(line);
+                    } else {
+                        ui.weak(line);
+                    }
+                }
+                if let Some(current) = trace.state_path().get(view.steps_to_show) {
+                    ui.label(format!(
+                        "At {} after the shown prefix.",
+                        state_name(current)
+                    ));
+                }
+            });
+    }
+
     let mut action = None;
     let visible = view
         .graph
