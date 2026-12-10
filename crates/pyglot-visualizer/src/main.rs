@@ -2899,6 +2899,16 @@ fn show_csharp_diagnostics(ui: &mut egui::Ui, analysis: &CSharpAnalysis) -> Opti
     selected
 }
 
+/// Waiting signal shared by every C# content pane while the analysis worker has
+/// not yet published a result for the current revision. Without it a pane with
+/// no result renders nothing at all, and a frame captured during the pending
+/// startup analysis cannot tell "still analysing" from "analysed and empty";
+/// the Tokens pane has always shown this same signal.
+fn show_csharp_pending(ui: &mut egui::Ui) {
+    ui.spinner();
+    ui.label("Waiting for the shared C# frontend.");
+}
+
 fn show_csharp_preview(
     ui: &mut egui::Ui,
     analysis: &CSharpAnalysis,
@@ -4023,8 +4033,7 @@ impl eframe::App for Workbench {
                                 self.select_csharp_token(index);
                             }
                         } else {
-                            ui.spinner();
-                            ui.label("Waiting for the shared C# frontend.");
+                            show_csharp_pending(ui);
                         }
                     } else {
                     ui.heading("Scanner output");
@@ -4081,6 +4090,9 @@ impl eframe::App for Workbench {
                         });
                         if let Some((span, _token)) = selection {
                             self.select_csharp_span(span);
+                        }
+                        if self.analysis.csharp.is_none() {
+                            show_csharp_pending(ui);
                         }
                     } else {
                         ui.heading("Observed component derivation tree");
@@ -4153,6 +4165,8 @@ impl eframe::App for Workbench {
                         if let Some(span) = selection {
                             self.select_csharp_span(span);
                         }
+                    } else {
+                        show_csharp_pending(ui);
                     }
                 }
                 Pane::Diagnostics => {
@@ -4161,6 +4175,8 @@ impl eframe::App for Workbench {
                         if let Some(span) = selection {
                             self.select_csharp_span(span);
                         }
+                    } else {
+                        show_csharp_pending(ui);
                     }
                 }
                 Pane::Preview => {
@@ -4175,6 +4191,8 @@ impl eframe::App for Workbench {
                             self.selected_csharp_candidate = Some(index);
                             self.select_csharp_span(span);
                         }
+                    } else {
+                        show_csharp_pending(ui);
                     }
                 }
                 Pane::StateMachine => {
@@ -4315,97 +4333,111 @@ fn show_structural_query(
                     continue;
                 };
                 let selected_by_source = source_embeddings.contains(&id);
-                ui.group(|ui| {
-                    let root_span = embedding
-                        .root_span
-                        .map(|span| format!("bytes {}..{}", span.start, span.end))
-                        .unwrap_or_else(|| "span unavailable".into());
-                    let label = format!(
-                        "Embedding #{} | root target node #{} {} | {root_span}",
-                        id.ordinal, embedding.root.index, embedding.root_kind
-                    );
-                    if ui
-                        .selectable_label(
-                            selected_embedding == Some(id) || selected_by_source,
-                            label,
-                        )
-                        .clicked()
-                    {
-                        action = Some(StructuralUiAction::Embedding(id));
-                    }
-                    ui.collapsing("Matched pattern occurrences → target nodes", |ui| {
-                        for node in embedding
-                            .matched_nodes
-                            .iter()
-                            .take(MAX_VISIBLE_STRUCTURAL_DETAILS)
-                        {
-                            let span = node
-                                .span
-                                .map(|span| format!("bytes {}..{}", span.start, span.end))
-                                .unwrap_or_else(|| "span unavailable".into());
-                            let label = format!(
-                                "Pattern occurrence #{} → target node #{} {} | {span}",
-                                node.occurrence.ordinal, node.target.index, node.kind
-                            );
-                            if ui
-                                .selectable_label(
-                                    selected_embedding == Some(id)
-                                        && selected_occurrence == Some(node.occurrence),
-                                    label,
-                                )
-                                .clicked()
-                            {
-                                action = Some(StructuralUiAction::MatchedNode {
-                                    embedding: id,
-                                    occurrence: node.occurrence,
-                                });
-                            }
-                        }
-                        if embedding.matched_nodes.len() > MAX_VISIBLE_STRUCTURAL_DETAILS {
-                            ui.weak(format!(
-                                "{} more pattern occurrences retained but not rendered.",
-                                embedding.matched_nodes.len() - MAX_VISIBLE_STRUCTURAL_DETAILS
-                            ));
-                        }
-                    });
-                    ui.label("Captures");
-                    for (index, capture) in embedding
-                        .captures
-                        .iter()
-                        .take(MAX_VISIBLE_STRUCTURAL_DETAILS)
-                        .enumerate()
-                    {
-                        let occurrence = capture
-                            .occurrence
-                            .map(|id| format!("pattern occurrence #{}", id.ordinal))
-                            .unwrap_or_else(|| "pattern occurrence not uniquely mapped".into());
-                        let span = capture
-                            .span
+                // Each embedding group opens with child `Ui`s that share the parent's
+                // stable id, so a persistent-id widget inside one group would resolve
+                // to the same egui `Id` as the identically titled widget in the next
+                // group. The "Matched pattern occurrences → target nodes" header is
+                // the one such widget per group: without this id scope, two rendered
+                // embeddings collide on one Id, egui draws its duplicate-ID warning,
+                // and `CollapsingState` shares the two headers' open/closed toggle,
+                // so clicking one opens both. `EmbeddingId` is unique per embedding
+                // within one query and document revision, so salted this way every
+                // rendered header owns its identity, and a re-run that mints new
+                // revisions cannot alias an old group's state.
+                ui.push_id(("structural-embedding", id), |ui| {
+                    ui.group(|ui| {
+                        let root_span = embedding
+                            .root_span
                             .map(|span| format!("bytes {}..{}", span.start, span.end))
                             .unwrap_or_else(|| "span unavailable".into());
                         let label = format!(
-                            "@{} | {occurrence} | target node #{} | {span}",
-                            capture.name, capture.target.index
+                            "Embedding #{} | root target node #{} {} | {root_span}",
+                            id.ordinal, embedding.root.index, embedding.root_kind
                         );
                         if ui
                             .selectable_label(
-                                selected_embedding == Some(id) && selected_capture == Some(index),
+                                selected_embedding == Some(id) || selected_by_source,
                                 label,
                             )
                             .clicked()
                         {
-                            action = Some(StructuralUiAction::Capture {
-                                embedding: id,
-                                index,
-                            });
+                            action = Some(StructuralUiAction::Embedding(id));
                         }
-                    }
-                    if embedding.captures.len() > MAX_VISIBLE_STRUCTURAL_DETAILS {
-                        ui.weak(format!(
-                            "{} more captures retained but not rendered.",
-                            embedding.captures.len() - MAX_VISIBLE_STRUCTURAL_DETAILS
-                        ));
-                    }
+                        ui.collapsing("Matched pattern occurrences → target nodes", |ui| {
+                            for node in embedding
+                                .matched_nodes
+                                .iter()
+                                .take(MAX_VISIBLE_STRUCTURAL_DETAILS)
+                            {
+                                let span = node
+                                    .span
+                                    .map(|span| format!("bytes {}..{}", span.start, span.end))
+                                    .unwrap_or_else(|| "span unavailable".into());
+                                let label = format!(
+                                    "Pattern occurrence #{} → target node #{} {} | {span}",
+                                    node.occurrence.ordinal, node.target.index, node.kind
+                                );
+                                if ui
+                                    .selectable_label(
+                                        selected_embedding == Some(id)
+                                            && selected_occurrence == Some(node.occurrence),
+                                        label,
+                                    )
+                                    .clicked()
+                                {
+                                    action = Some(StructuralUiAction::MatchedNode {
+                                        embedding: id,
+                                        occurrence: node.occurrence,
+                                    });
+                                }
+                            }
+                            if embedding.matched_nodes.len() > MAX_VISIBLE_STRUCTURAL_DETAILS {
+                                ui.weak(format!(
+                                    "{} more pattern occurrences retained but not rendered.",
+                                    embedding.matched_nodes.len() - MAX_VISIBLE_STRUCTURAL_DETAILS
+                                ));
+                            }
+                        });
+                        ui.label("Captures");
+                        for (index, capture) in embedding
+                            .captures
+                            .iter()
+                            .take(MAX_VISIBLE_STRUCTURAL_DETAILS)
+                            .enumerate()
+                        {
+                            let occurrence = capture
+                                .occurrence
+                                .map(|id| format!("pattern occurrence #{}", id.ordinal))
+                                .unwrap_or_else(|| "pattern occurrence not uniquely mapped".into());
+                            let span = capture
+                                .span
+                                .map(|span| format!("bytes {}..{}", span.start, span.end))
+                                .unwrap_or_else(|| "span unavailable".into());
+                            let label = format!(
+                                "@{} | {occurrence} | target node #{} | {span}",
+                                capture.name, capture.target.index
+                            );
+                            if ui
+                                .selectable_label(
+                                    selected_embedding == Some(id)
+                                        && selected_capture == Some(index),
+                                    label,
+                                )
+                                .clicked()
+                            {
+                                action = Some(StructuralUiAction::Capture {
+                                    embedding: id,
+                                    index,
+                                });
+                            }
+                        }
+                        if embedding.captures.len() > MAX_VISIBLE_STRUCTURAL_DETAILS {
+                            ui.weak(format!(
+                                "{} more captures retained but not rendered.",
+                                embedding.captures.len() - MAX_VISIBLE_STRUCTURAL_DETAILS
+                            ));
+                        }
+                    });
                 });
             }
         });
@@ -7651,4 +7683,100 @@ WS = [" "]+ -> skip
         });
         assert_eq!(grammar_workbench.pane, Pane::Pilot);
     }
+
+    fn two_embedding_structural_view() -> StructuralQueryViewModel {
+        let embedding = |ordinal: usize| structural_query::Embedding {
+            id: EmbeddingId {
+                document_revision: 1,
+                query_revision: 1,
+                ordinal,
+            },
+            root: structural_query::TargetNodeId {
+                document_revision: 1,
+                index: ordinal,
+            },
+            root_kind: "Member".into(),
+            root_span: Some(TargetSpan { start: 0, end: 8 }),
+            matched_nodes: vec![structural_query::MatchedPatternNode {
+                occurrence: PatternOccurrenceId {
+                    query_revision: 1,
+                    ordinal: 0,
+                },
+                target: structural_query::TargetNodeId {
+                    document_revision: 1,
+                    index: ordinal,
+                },
+                kind: "Member".into(),
+                span: Some(TargetSpan { start: 0, end: 8 }),
+            }],
+            captures: Vec::new(),
+        };
+        let embeddings = vec![embedding(0), embedding(1)];
+        StructuralQueryViewModel {
+            document_revision: 1,
+            query_revision: 1,
+            status: StructuralQueryStatus::Matches { count: 2 },
+            display_order: embeddings.iter().map(|embedding| embedding.id).collect(),
+            embeddings,
+        }
+    }
+
+    /// Renders `contents` headlessly and counts the error-coloured rect strokes
+    /// egui's duplicate-ID diagnostic paints when two different rects claim one
+    /// widget `Id` in one pass. Those strokes are exactly what the red `A69B`
+    /// annotations in a captured frame were, so counting them is the observable
+    /// the structural-query pane must keep at zero.
+    fn id_clash_warning_strokes(mut contents: impl FnMut(&mut egui::Ui)) -> usize {
+        let ctx = egui::Context::default();
+        let error_color = ctx.global_style().visuals.error_fg_color;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| contents(ui));
+        let strokes = output
+            .shapes
+            .iter()
+            .filter(|shape| {
+                matches!(&shape.shape, egui::Shape::Rect(rect) if rect.stroke.color == error_color)
+            })
+            .count();
+        // This harness rasterizes nothing; declare the font-atlas uploads handled
+        // so `TexturesDelta::drop`'s debug assertion does not fire on the frame.
+        output.textures_delta.clear();
+        strokes
+    }
+
+    #[test]
+    fn the_duplicate_id_detector_used_below_actually_fires_on_a_clash() {
+        // Two sibling group children without an id scope share the parent's
+        // stable `Ui::id()`, so the identically titled CollapsingHeaders resolve
+        // to one persistent Id — the pattern that produced the red duplicate-ID
+        // diagnostic. If this probe ever stops firing, the next test asserts
+        // nothing and has to be rethought rather than trusted.
+        let strokes = id_clash_warning_strokes(|ui| {
+            for label in ["a", "b"] {
+                ui.group(|ui| {
+                    ui.collapsing("Probe header", |ui| {
+                        ui.label(label);
+                    });
+                });
+            }
+        });
+        assert_eq!(
+            strokes, 2,
+            "one clash must paint the previous and the clashing rect"
+        );
+    }
+
+    #[test]
+    fn structural_query_embedding_groups_keep_their_own_widget_identities() {
+        // Before each embedding group got a `push_id` keyed by its `EmbeddingId`,
+        // both groups' "Matched pattern occurrences → target nodes" headers were
+        // the same `Id`: the diagnostic fired and `CollapsingState` shared one
+        // open/closed toggle across embeddings.
+        let view = two_embedding_structural_view();
+        let strokes = id_clash_warning_strokes(|ui| {
+            let action = show_structural_query(&mut *ui, &view, None, None, None, None);
+            assert!(action.is_none());
+        });
+        assert_eq!(strokes, 0, "embedding groups must not share widget ids");
+    }
+
 }
