@@ -1,0 +1,23 @@
+# The quickstart language: an object of members whose values are numbers.
+#
+# This is JSON-like, not conforming JSON. The authored shape is intentionally
+# tiny so every line below is load-bearing: nested objects, arrays, booleans and
+# null are absent, and `Value` has exactly one alternative. See
+# ../../pyglot-lab/grammars/json.pyglot for the broader JSON subset the corpus
+# runner uses, and the pyglot-languages collection
+# (https://github.com/pyglot-systems/pyglot-languages) for the canonical generated
+# JSON description.
+axiom Document
+terminal STRING
+terminal NUMBER
+terminal LBRACE
+terminal RBRACE
+terminal COLON
+terminal COMMA
+
+# `Members?` admits the empty object without a separate empty-members rule.
+Document = LBRACE Members? RBRACE
+# One member followed by comma-prefixed repeats: no trailing comma is accepted.
+Members = Member (COMMA Member)*
+Member = STRING COLON Value
+Value = NUMBER

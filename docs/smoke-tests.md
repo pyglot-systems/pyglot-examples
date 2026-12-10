@@ -2,6 +2,32 @@
 
 Run from the examples repository root unless specified otherwise.
 
+## Quickstart
+
+```sh
+cargo run --locked -p quickstart --bin scan_and_parse
+cargo run --locked -p quickstart --bin structural_query
+cargo run --locked -p quickstart --bin authored_files
+cargo run --locked -p quickstart --bin lexical_identity
+cargo run --locked -p quickstart --bin programmatic_spec
+```
+
+Expected, in order: `accepted {"x": 1}`; the two capture lines `key: "x"` and
+`value: 1`; seven acceptance/rejection lines with byte spans and expected terminals,
+two of which locate the same offending token one byte apart because the key is
+non-ASCII; four token lines separating authored rule from emitted terminal; and five
+token lines plus six agreement lines — the programmatic `LexicalSpec::builder()` route
+recognizing the authored language identically, the native `STRING` rule reproducing the
+token streams recorded from the whole-rule regex it replaced, that rule refusing a
+backslash whose operand is an actual line feed while the any-scalar atom `[^]` accepts
+it, both routes classifying a skip-adjacent lexical failure the same way, and dominance
+declared between rule ids resolving what declaration order cannot. `cargo test --locked -p quickstart` asserts
+all of it exactly, including the negative case built by removing the `KEYWORD > IDENT`
+line from `crates/quickstart/language/lexical-identity.lex` — the text step 4 scans
+with — so scanner construction must fail there instead of silently preferring a
+rule. See the
+[quickstart README](../crates/quickstart/README.md).
+
 ## Calculator and generated grammar lab
 
 ```sh

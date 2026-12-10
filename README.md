@@ -7,6 +7,14 @@ Standalone grammars, tutorials, and applications that consume [Pyglot](https://g
 Install Rust with [rustup](https://rustup.rs/), then clone this repository. The checked-in `rust-toolchain.toml` selects the required toolchain. From the workspace root:
 
 ```sh
+cargo run --locked -p quickstart --bin scan_and_parse
+```
+
+`accepted {"x": 1}` is the whole first lesson. The [quickstart](crates/quickstart/README.md) continues in four more binaries: a structural query over the same parse, the identical language as authored `.pyglot`/`.lex` files with rejections located by byte span, a lexer that keeps rule identity, emitted terminal, `skip` and dominance visibly separate, and a `LexicalSpec::builder()` construction proven to recognize the authored language token-for-token, alongside the native string rule checked against the streams its pre-native spelling was recorded producing and identical failure classification. Every printed line there is asserted by `cargo test -p quickstart`.
+
+For a grammar-and-scanner workbench rather than a guided sequence, use the lab:
+
+```sh
 cargo run --locked -p pyglot-lab -- check crates/pyglot-lab/grammars/parentheses.pyglot
 cargo run --locked -p pyglot-lab -- parse \
   crates/pyglot-lab/grammars/parentheses.pyglot \
@@ -100,6 +108,7 @@ The gallery currently includes:
 
 | Example | Demonstrates | Run |
 | --- | --- | --- |
+| [Quickstart](crates/quickstart/README.md) | Shortest complete path: generated scanner and parser from authored text, structural query, `include_str!` language files, lexical identity, located rejections | `cargo run --locked -p quickstart --bin scan_and_parse` |
 | [Grammar lab](crates/pyglot-lab/) | Generic `check`, `scan`, `parse`, structured output, and authored JSON specifications | Commands above |
 | [Visual Parser Workbench](crates/pyglot-visualizer/README.md) | Native interactive view of generated canonical ELR pilot, scanner spans, component reductions, and diagnostics | `cargo run --locked -p pyglot-visualizer` |
 | [Custom token source](crates/token-source/README.md) | Parser-only integration when another tool owns tokenization | `cargo run --locked -p token-source` |
@@ -156,9 +165,10 @@ The generated 4,748-byte workload is reproducible with the checked-in Python
 script and contains 32 varied nested-block/expression cases; it is a syntax
 workload, not a benchmark claim. The CLI integration test asserts accepted and
 rejected outcomes, JSON failure kinds/spans, keyword-prefix arbitration, UTF-8
-byte spans, and the long-bracket boundaries. Independent `luac5.4 -p` results in
-the matrix were checked during this campaign; the test suite does not require or
-invoke an external Lua installation.
+byte spans, and the long-bracket boundaries. Independent `luac5.4 -p` results in the
+matrix were recorded by hand while the matrix was assembled and are not re-checked
+automatically; the test suite does not require or invoke an external Lua
+installation.
 
 The valid workload includes `return;`, hexadecimal fractional numerals, escaped
 physical newlines, and a return in a nested block followed by another outer-block
