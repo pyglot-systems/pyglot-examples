@@ -1200,7 +1200,7 @@ impl RecipeRunError {
                             "kind": kind,
                             "lookahead": conflict.lookahead,
                             "symbol": conflict.symbol,
-                            "participants": conflict.participant_count,
+                            "participants": conflict.participants.len(),
                         })
                     })
                     .collect::<Vec<_>>();
