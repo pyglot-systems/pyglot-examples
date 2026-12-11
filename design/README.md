@@ -73,3 +73,16 @@ The official package pages list [CeTZ 0.5.3](https://typst.app/universe/package/
 ## Visual boundaries
 
 The current consumer uses only real generated artifacts and real source spans. It does not show grammar-source span provenance, railroad lowering, runtime `rho`/origin restoration, a per-action debugger trace, a source-occurrence tree, or a compact/merged ELR comparison; those are not surfaced as supported by the pinned public API. The candidate `pi` displayed in the graph tab is the canonical pilot's static candidate lookahead and is not the runtime's active `rho`.
+
+## Hosted figure publication
+
+Persistent figure hosting is deferred until the publication model is settled.
+Derive the publishable asset set from the existing figure registry, retain
+editable Typst sources as the authority, and exclude unregistered generated
+outputs. Publication must be an explicit maintainer operation.
+
+Revision-qualified image URLs are not durable merely because they contain a
+commit identifier: replacing the deployed site can remove earlier assets.
+Any permanent documentation embeds require a hosting and retention strategy
+that actually preserves those revisions. Until then, tracked source links
+remain the durable reference.

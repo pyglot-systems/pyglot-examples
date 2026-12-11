@@ -135,3 +135,15 @@ The native headless smoke test checks generated meta-language highlights on `.py
 - Parser events provide consumed terminals and bottom-up component reductions, not grammar-occurrence identities. The displayed structure is therefore explicitly component-collapsed, not a concrete syntax tree or exact grammar-node correspondence. Native views retain partial reductions on failure; LSP document symbols are withheld for rejected input, while semantic tokens may still show consumed terminals.
 - Some grammar-generation and scanner-build conflicts have no upstream source range. Those remain unlocated diagnostics; the adapters do not fabricate editor spans.
 - The LSP backend has a process boundary and interoperable standard requests, at the cost of JSON-RPC/full-text synchronization. The native backend avoids that transport layer but shares Neovim's process and has a tighter ABI/platform boundary. Both currently use the same analysis/cache semantics.
+
+## Inspector presentation boundaries
+
+Compact and detailed inspector presentations may share the same analysis
+results without introducing another analysis engine. Presentation changes
+must not change analysis semantics.
+
+Document symbols are not structural-query captures. A capture presentation
+requires actual capture identities and their source ranges, with source
+excerpts resolved against the corresponding analysed document revision and
+negotiated position encoding. Do not infer named captures from outline
+symbols or display current buffer text as evidence of stale analysis.
