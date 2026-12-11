@@ -350,7 +350,7 @@ pub fn show(
         .collect();
     visible.graph.set_selected_edges(selected_edges);
 
-    let graph_height = (ui.available_height() * 0.72).clamp(280.0, 620.0);
+    let graph_height = (ui.available_height() * 0.72).clamp(280.0, 900.0);
     let layout_id = format!("state-machine-{}", revision.value());
     egui::ScrollArea::both()
         .id_salt(("state-machine-graph-scroll", layout_id.clone()))
@@ -366,7 +366,7 @@ pub fn show(
             let navigation = egui_graphs::SettingsNavigation::new()
                 .with_fit_to_screen_enabled(false)
                 .with_zoom_and_pan_enabled(true);
-            let styles = egui_graphs::SettingsStyle::new().with_labels_always(false);
+            let styles = egui_graphs::SettingsStyle::new().with_labels_always(true);
             let interactions = egui_graphs::SettingsInteraction::new()
                 .with_node_selection_enabled(true)
                 .with_edge_selection_enabled(true);

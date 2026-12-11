@@ -3314,7 +3314,7 @@ fn build_visible_pilot_graph(
         let state = visible_states[state_id];
         let id = graph.add_node_with_label(state.index, format!("m{}", state.index));
         if let Some(node) = graph.node_mut(id) {
-            node.display_mut().radius = 16.0;
+            node.display_mut().radius = 22.0;
             node.set_color(if state.index == inspection.start_state {
                 egui::Color32::from_rgb(218, 164, 71)
             } else {
@@ -3520,7 +3520,7 @@ fn show_pilot_graph(
     graph
         .graph
         .set_selected_edges(selected_edge.into_iter().collect());
-    let graph_height = (ui.available_height() * 0.72).clamp(280.0, 620.0);
+    let graph_height = (ui.available_height() * 0.72).clamp(280.0, 900.0);
     let layout_id = pilot_graph_layout_id(&graph.query);
     egui::ScrollArea::both()
         .id_salt(("pilot-graph-scroll", layout_id.clone()))
@@ -3696,7 +3696,10 @@ impl eframe::App for Workbench {
         ui.separator();
         egui::Panel::left("grammar-and-input")
             .resizable(true)
-            .default_size(430.0)
+            .default_size(match self.mode {
+                WorkbenchMode::Grammar => 430.0,
+                WorkbenchMode::CSharp | WorkbenchMode::StateMachine => 640.0,
+            })
             .min_size(320.0)
             .max_size(720.0)
             .show(ui, |ui| match self.mode {
