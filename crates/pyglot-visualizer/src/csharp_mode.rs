@@ -318,16 +318,18 @@ fn collect_component_names(node: &SyntaxNode, output: &mut BTreeSet<String>) {
     }
 }
 
+/// Shared immutable preparation for visualizer tests in this test binary.
+/// Each analysis still owns its scanner, observer, tree, and report state.
+#[cfg(test)]
+pub(crate) fn test_frontend() -> &'static CSharpFrontend {
+    static FRONTEND: std::sync::OnceLock<CSharpFrontend> = std::sync::OnceLock::new();
+    FRONTEND.get_or_init(|| CSharpFrontend::new().expect("shared C# plans build"))
+}
+
 #[cfg(test)]
 mod tests {
+    use super::test_frontend as frontend;
     use super::*;
-
-    /// Share only immutable grammar plans; each call to the frontend still creates
-    /// its own input-local parse reports, observer state, and returned analysis.
-    fn frontend() -> &'static CSharpFrontend {
-        static FRONTEND: std::sync::OnceLock<CSharpFrontend> = std::sync::OnceLock::new();
-        FRONTEND.get_or_init(|| CSharpFrontend::new().expect("shared C# plans build"))
-    }
 
     #[test]
     fn visualizer_cases_match_shared_capability_manifest() {

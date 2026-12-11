@@ -645,6 +645,12 @@ struct AnalysisPlanCache {
     #[cfg(test)]
     // Stress tests submit UI-side edits while the monolithic generator is active.
     parser_build_started: Option<std::sync::mpsc::Sender<()>>,
+    #[cfg(test)]
+    // A unit test can pause after a real plan is cached but before session staleness
+    // is checked, then submit a newer revision deterministically.
+    parser_build_finished: Option<std::sync::mpsc::Sender<()>>,
+    #[cfg(test)]
+    parser_build_gate: Option<Arc<std::sync::Barrier>>,
 }
 
 #[cfg(test)]
@@ -699,6 +705,14 @@ impl AnalysisPlanCache {
             self.stats.parser_build_time += build_started.elapsed();
         }
         self.parser = Some(prepared);
+        #[cfg(test)]
+        if let Some(finished) = self.parser_build_finished.take() {
+            let _ = finished.send(());
+        }
+        #[cfg(test)]
+        if let Some(gate) = self.parser_build_gate.take() {
+            gate.wait();
+        }
         self.parser
             .as_ref()
             .and_then(PreparedParser::message)
@@ -6112,6 +6126,96 @@ WS = [" "]+ -> skip
     }
 
     #[test]
+    fn stale_real_parser_build_skips_scanner_and_latest_revision_reuses_plan() {
+        type Probe = (u64, bool, usize, usize, usize, usize, Vec<u64>);
+
+        let executor = Arc::new(AnalysisExecutor::new().expect("start local test executor"));
+        let active = AnalysisWorker::with_executor(Arc::clone(&executor));
+        let build_gate = Arc::new(Barrier::new(2));
+        let (build_finished_tx, build_finished_rx) = mpsc::channel();
+        let (probes_tx, probes_rx) = mpsc::channel::<Probe>();
+        let latest_probes_tx = probes_tx.clone();
+        let worker_gate = Arc::clone(&build_gate);
+        active
+            .submit(
+                1,
+                Box::new(move |session, cache, revision| {
+                    cache.parser_build_finished = Some(build_finished_tx);
+                    cache.parser_build_gate = Some(worker_gate);
+                    let analysis =
+                        analyze_with_session(session, cache, revision, GRAMMAR, LEXER, "(())");
+                    probes_tx
+                        .send((
+                            revision,
+                            analysis.is_some(),
+                            cache.stats.parser_hits,
+                            cache.stats.parser_misses,
+                            cache.stats.scanner_hits,
+                            cache.stats.scanner_misses,
+                            cache.stats.analyzed_revisions.clone(),
+                        ))
+                        .unwrap();
+                    analysis.map(|analysis| AnalysisResult {
+                        analysis,
+                        ..AnalysisResult::default()
+                    })
+                }),
+            )
+            .unwrap();
+
+        build_finished_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the real parser plan is cached before the test releases generation");
+        let admission = active.submit(
+            2,
+            Box::new(move |session, cache, revision| {
+                let analysis =
+                    analyze_with_session(session, cache, revision, GRAMMAR, LEXER, "(()())");
+                latest_probes_tx
+                    .send((
+                        revision,
+                        analysis.is_some(),
+                        cache.stats.parser_hits,
+                        cache.stats.parser_misses,
+                        cache.stats.scanner_hits,
+                        cache.stats.scanner_misses,
+                        cache.stats.analyzed_revisions.clone(),
+                    ))
+                    .unwrap();
+                analysis.map(|analysis| AnalysisResult {
+                    analysis,
+                    ..AnalysisResult::default()
+                })
+            }),
+        );
+        build_gate.wait();
+        assert_eq!(admission.unwrap(), AnalysisAdmission::Queued);
+
+        let (revision, result) = active
+            .wait_for_result_timeout(Duration::from_secs(5))
+            .expect("the latest snapshot completes after the real parser build");
+        assert_eq!(revision, 2);
+        assert_eq!(result.analysis.diagnostic, None);
+        assert_eq!(result.analysis.tokens.len(), 6);
+        assert_eq!(
+            probes_rx.recv().unwrap(),
+            (1, false, 0, 1, 0, 0, vec![1]),
+            "stale revision stops after parser preparation and before scanner preparation"
+        );
+        assert_eq!(
+            probes_rx.recv().unwrap(),
+            (2, true, 1, 1, 0, 1, vec![1, 2]),
+            "latest revision reuses the built parser and prepares the scanner once"
+        );
+
+        let shared = Arc::clone(&executor.shared);
+        drop(active);
+        drop(executor);
+        shared.wait_for_thread_exit();
+    }
+
+    #[test]
+    #[ignore = "time-sensitive large-grammar latency/RSS probe; run explicitly as stress evidence"]
     fn expensive_generation_keeps_admission_responsive_and_coalesces_to_one_latest_recompute() {
         // The longest chain that still yields a deployable plan; see generated_chain_grammar.
         const RULES: usize = 1_000;
@@ -6613,8 +6717,8 @@ WS = [" "]+ -> skip
             .any(|section| { section.format.background == selection_colors.background }));
 
         let csharp = "// λ\nclass C {}";
-        let frontend = CSharpFrontend::new().expect("shared C# plans build");
-        let analysis = analyze_csharp(&frontend, csharp);
+        let frontend = crate::csharp_mode::test_frontend();
+        let analysis = analyze_csharp(frontend, csharp);
         let highlights = csharp_highlights(&analysis);
         let selected = ByteSpan {
             start: "// ".len(),

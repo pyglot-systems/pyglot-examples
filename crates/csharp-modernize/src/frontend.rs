@@ -1132,18 +1132,9 @@ fn has_arguments(object_creation: &SyntaxNode) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        modernize, CSharpFrontend, LexStatus, ParseStatus, TokenClass, TriviaFilteringSource,
-    };
+    use super::{modernize, LexStatus, ParseStatus, TokenClass, TriviaFilteringSource};
+    use crate::test_frontend as frontend;
     use pyglot::parser::{ParserBuildError, ParserConflictKind, ParserPlan, UnsupportedGrammar};
-
-    /// Shared immutable preparation: the C# subset plan build dominates this
-    /// crate's test cost, and every query below is read-only against it.
-    fn frontend() -> &'static CSharpFrontend {
-        static FRONTEND: std::sync::OnceLock<CSharpFrontend> = std::sync::OnceLock::new();
-        FRONTEND
-            .get_or_init(|| CSharpFrontend::new().expect("authored scanner and grammar compile"))
-    }
 
     #[test]
     fn scanner_emits_source_slices_and_trivia_with_utf8_byte_spans() {
