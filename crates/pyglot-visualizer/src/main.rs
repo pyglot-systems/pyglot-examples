@@ -7781,5 +7781,4 @@ WS = [" "]+ -> skip
         });
         assert_eq!(strokes, 0, "embedding groups must not share widget ids");
     }
-
 }

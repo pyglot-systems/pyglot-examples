@@ -49,7 +49,8 @@ fn describe_conflict(conflict: &ParserConflict) -> String {
         .unwrap_or_else(|| "(not exposed)".to_owned());
     format!(
         "{category}: lookahead {:?}, symbol {symbol}, {} participant(s)",
-        conflict.lookahead, conflict.participants.len()
+        conflict.lookahead,
+        conflict.participants.len()
     )
 }
 

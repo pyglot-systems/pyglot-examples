@@ -409,10 +409,7 @@ fn pyglot_descriptions_are_highlighted_by_generated_meta_languages() {
 
     // Raw regex remains independently covered while the JSON
     // description uses only native lexical expressions.
-    let raw_lexer = cache.inspect_description(
-        "pyglot-lexer",
-        "TOKEN = /[a-z]+/ -> TOKEN\n",
-    );
+    let raw_lexer = cache.inspect_description("pyglot-lexer", "TOKEN = /[a-z]+/ -> TOKEN\n");
     assert!(raw_lexer.accepted, "{raw_lexer:?}");
     assert!(raw_lexer
         .lexical_tokens

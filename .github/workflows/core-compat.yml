@@ -42,7 +42,7 @@ jobs:
         run: >-
           python3 scripts/validate_local_core.py
           --source-root .
-          --group workspace=calculator,convergence,csharp-modernize,pyglot-lab,pyglot-visualizer,state-machine-dsl,token-source
+          --group workspace=calculator,convergence,csharp-modernize,pyglot-lab,pyglot-visualizer,quickstart,state-machine-dsl,token-source
           --core-path ../pyglot/core
           --action test
       - name: Test standalone Kaleidoscope against current core
