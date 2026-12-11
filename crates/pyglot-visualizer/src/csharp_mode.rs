@@ -322,8 +322,11 @@ fn collect_component_names(node: &SyntaxNode, output: &mut BTreeSet<String>) {
 mod tests {
     use super::*;
 
-    fn frontend() -> CSharpFrontend {
-        CSharpFrontend::new().expect("shared C# plans build")
+    /// Share only immutable grammar plans; each call to the frontend still creates
+    /// its own input-local parse reports, observer state, and returned analysis.
+    fn frontend() -> &'static CSharpFrontend {
+        static FRONTEND: std::sync::OnceLock<CSharpFrontend> = std::sync::OnceLock::new();
+        FRONTEND.get_or_init(|| CSharpFrontend::new().expect("shared C# plans build"))
     }
 
     #[test]
@@ -353,7 +356,7 @@ mod tests {
             .iter()
             .filter(|example| example.id != "tutorial-sample")
         {
-            let analysis = analyze_csharp(&frontend, &example.source);
+            let analysis = analyze_csharp(frontend, &example.source);
             assert_eq!(
                 format!("{:?}", analysis.parse_status.expect("parsed")),
                 example.expected_parse_status,
@@ -409,7 +412,7 @@ mod tests {
     fn rejected_subset_retains_generated_tokens_and_typed_coverage() {
         let frontend = frontend();
         let source = "class C { void M() { goto(1); } }";
-        let analysis = analyze_csharp(&frontend, source);
+        let analysis = analyze_csharp(frontend, source);
         assert_eq!(analysis.lex_status, Some(LexStatus::Complete));
         assert_eq!(analysis.parse_status, Some(ParseStatus::NotAccepted));
         assert!(analysis.root.is_none());
@@ -428,7 +431,7 @@ mod tests {
     fn byte_selections_and_tree_extents_refer_only_to_the_exact_snapshot() {
         let frontend = frontend();
         let source = "// λ\nclass C { int x; }";
-        let analysis = analyze_csharp(&frontend, source);
+        let analysis = analyze_csharp(frontend, source);
         assert_eq!(analysis.parse_status, Some(ParseStatus::AcceptedSubset));
         let unicode = analysis
             .tokens
@@ -460,7 +463,7 @@ mod tests {
         let frontend = frontend();
         let source = include_str!("../../csharp-modernize/fixtures/sample.cs");
         let original = source.to_owned();
-        let analysis = analyze_csharp(&frontend, source);
+        let analysis = analyze_csharp(frontend, source);
         assert_eq!(source, original);
         assert!(!analysis.candidates.is_empty());
         assert!(analysis.candidates.iter().all(|candidate| {
@@ -481,7 +484,7 @@ mod tests {
     fn oversized_source_is_rejected_before_frontend_artifacts_are_retained() {
         let frontend = frontend();
         let source = "a".repeat(MAX_CSHARP_INPUT_BYTES + 1);
-        let analysis = analyze_csharp(&frontend, &source);
+        let analysis = analyze_csharp(frontend, &source);
         assert!(analysis.input_limit.is_some());
         assert_eq!(analysis.source_bytes, source.len());
         assert!(analysis.tokens.is_empty());
@@ -496,7 +499,7 @@ mod tests {
             .iter()
             .find(|example| example.id == "tutorial-sample")
             .unwrap();
-        let analysis = analyze_csharp(&frontend(), &example.source);
+        let analysis = analyze_csharp(frontend(), &example.source);
         assert_eq!(analysis.parse_status, Some(ParseStatus::AcceptedSubset));
         assert!(analysis
             .symbols
