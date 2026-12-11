@@ -23,4 +23,8 @@ figure	design/continuation-probe-boundary.typ	svg-pdf	continuation-probe-boundar
 figure	design/lexical-pattern-routes.typ	svg-pdf	lexical-pattern-routes.typ
 figure	design/position-construction.typ	svg-pdf	position-construction.typ
 figure	design/fragment-crosstalk.typ	svg-pdf	fragment-crosstalk.typ
+figure	design/common-component-pipeline.typ	svg-pdf	common-component-pipeline.typ
+figure	design/shared-validation.typ	svg-pdf	shared-validation.typ
+figure	design/diagnostic-observations.typ	svg-pdf	diagnostic-observations.typ
+figure	design/authoring-domains.typ	svg-pdf	authoring-domains.typ
 figure	crates/kaleidoscope/tutorial/figures/pyglot-kaleidoscope-pipeline.typ	svg-pdf-png	-
