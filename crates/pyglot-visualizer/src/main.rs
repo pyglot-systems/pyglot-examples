@@ -800,6 +800,7 @@ fn analyze_with_session(
     })
 }
 
+#[cfg(test)]
 fn analyze_with_cache(
     cache: &mut AnalysisPlanCache,
     revision: u64,
@@ -813,14 +814,14 @@ fn analyze_with_cache(
 
 fn analyze_if_current(
     cache: &mut AnalysisPlanCache,
-    revision: u64,
+    _revision: u64,
     grammar: &str,
     lexer: &str,
     input: &str,
     mut is_current: impl FnMut() -> bool,
 ) -> Option<Analysis> {
     #[cfg(test)]
-    cache.record_analysis_revision(revision);
+    cache.record_analysis_revision(_revision);
     if !is_current() {
         return None;
     }
@@ -959,6 +960,7 @@ fn analyze_if_current(
     })
 }
 
+#[cfg(test)]
 fn analyze(grammar: &str, lexer: &str, input: &str) -> Analysis {
     analyze_with_cache(&mut AnalysisPlanCache::default(), 0, grammar, lexer, input)
 }
