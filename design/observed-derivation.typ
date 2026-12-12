@@ -1,4 +1,4 @@
-#import "visualizer-components.typ": *
+#import "techdoc-components.typ": *
 #import "@preview/fletcher:0.6.0": diagram, node, edge
 
 #show: body => studio-page("Observed derivation · nested parentheses", body)

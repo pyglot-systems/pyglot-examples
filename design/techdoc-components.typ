@@ -1,4 +1,22 @@
-//// Shared figure system: palette, page frame, panels and the provenance badge.
+//// VENDORED COPY — DO NOT EDIT LOCALLY.
+////
+//// Canonical source: the pyglot core repository, docs/figures/techdoc-components.typ
+//// (core change yqowwuml, commit ed3e70db, taken from draft c4c600bc). This copy is
+//// copy-only vendoring: refresh it by re-copying the canonical source, never by local
+//// edits. Local edits here are overwritten at the next sync and violate the
+//// figure-ownership convention recorded in the core repository AGENTS.md.
+////
+
+//// Shared technical-documentation figure system: palette, page frame, panels and
+//// the provenance badge.
+////
+//// This library is the canonical figure toolkit of the pyglot repository and is
+//// owned by this repository alone. It serves every editable technical illustration
+//// that explains Pyglot's public architecture, algorithms, implementation
+//// contracts, representation boundaries and API surface; consuming repositories
+//// that illustrate application-specific subjects import a pinned vendored copy
+//// (see pyglot-examples design/README.md) rather than maintaining a parallel
+//// source.
 ////
 //// The provenance tint is load-bearing, not decoration. A figure that shows captured
 //// machine output and a figure that explains a construction the implementation does

@@ -10,26 +10,15 @@
 #   4. readme    a string that must appear in design/README.md, or "-" for a source owned
 #                by another document. It keeps the prose inventory from drifting away from
 #                the machine inventory.
-library	design/visualizer-components.typ	none	visualizer-components.typ
+#
+# Ownership: this registry holds application-specific illustrations only — the visualizer
+# and editor architecture, tutorial figures, observed-derivation views and consumer
+# workflows. Illustrations of Pyglot's public fundamental architecture, algorithms and
+# implementation contracts belong to the pyglot core repository (docs/figures/), and
+# language-specific illustrations to pyglot-languages. Classify by content, not by
+# convenience; see the core repository AGENTS.md figure-ownership convention.
+library	design/techdoc-components.typ	none	techdoc-components.typ
 figure	design/visualizer-concept.typ	svg-pdf	visualizer-concept.typ
 figure	design/grammar-navigation-architecture.typ	svg-pdf	grammar-navigation-architecture.typ
 figure	design/observed-derivation.typ	svg-pdf	observed-derivation.typ
-figure	design/representation-boundaries.typ	svg-pdf	representation-boundaries.typ
-figure	design/cetz-layout-study.typ	svg-pdf	cetz-layout-study.typ
-figure	design/diagnostic-authorities.typ	svg-pdf	diagnostic-authorities.typ
-figure	design/obligation-boundary.typ	svg-pdf	obligation-boundary.typ
-figure	design/evidence-coverage.typ	svg-pdf	evidence-coverage.typ
-figure	design/continuation-probe-boundary.typ	svg-pdf	continuation-probe-boundary.typ
-figure	design/lexical-pattern-routes.typ	svg-pdf	lexical-pattern-routes.typ
-figure	design/position-construction.typ	svg-pdf	position-construction.typ
-figure	design/fragment-crosstalk.typ	svg-pdf	fragment-crosstalk.typ
-figure	design/elr-runtime-stack.typ	svg-pdf	elr-runtime-stack.typ
-figure	design/common-component-pipeline.typ	svg-pdf	common-component-pipeline.typ
-figure	design/shared-validation.typ	svg-pdf	shared-validation.typ
-figure	design/diagnostic-observations.typ	svg-pdf	diagnostic-observations.typ
-figure	design/authoring-domains.typ	svg-pdf	authoring-domains.typ
 figure	crates/kaleidoscope/tutorial/figures/pyglot-kaleidoscope-pipeline.typ	svg-pdf-png	-
-figure	design/scalar-equivalence.typ	svg-pdf	scalar-equivalence.typ
-figure	design/sequence-frontier.typ	svg-pdf	sequence-frontier.typ
-figure	design/scanner-construction-comparison.typ	svg-pdf	scanner-construction-comparison.typ
-figure	design/diagnostic-deployment.typ	svg-pdf	diagnostic-deployment.typ

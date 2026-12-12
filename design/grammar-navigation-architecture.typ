@@ -1,4 +1,4 @@
-#import "visualizer-components.typ": *
+#import "techdoc-components.typ": *
 
 #show: body => studio-page("Grammar navigation · shared LSP architecture", body)
 

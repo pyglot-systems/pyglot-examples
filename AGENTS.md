@@ -6,6 +6,24 @@ This repository contains standalone, public-facing examples that consume Pyglot 
 
 Prefer Rust for substantive implementation, reusable language analysis, and source-backed editor tooling. Keep language recognition and analysis in shared Rust code rather than duplicating it in editor languages. Use Lua for Neovim-specific setup, filetype registration, buffer lifecycle, diagnostics, extmarks, and lightweight presentation. Avoid Vimscript for modern Neovim work unless a concrete compatibility or technical requirement justifies it. A public example may use another ecosystem when that is itself the point of the demonstration.
 
+## Technical figure ownership
+
+Editable Typst figures are owned per repository according to what a figure illustrates.
+This repository owns application-specific illustrations — visualizer and editor
+architecture, tutorials, observed-derivation views and external-consumer workflows —
+registered under `design/`, and the Kaleidoscope tutorial figures under `crates/`.
+Pyglot's public fundamental architecture, algorithms, implementation contracts,
+representation boundaries and API illustrations belong to the `pyglot` core repository
+(`docs/figures/`); language-specific illustrations belong to `pyglot-languages`;
+potentially original or reserved research, unpublished candidate mechanisms and private
+experiments default to `nonpublic research repository`. Disclosure eligibility stays unresolved until
+classified; never introduce private-repository references into public documentation.
+
+The shared component toolkit `design/techdoc-components.typ` is a copy-only vendored copy
+of the core repository's canonical toolkit: refresh it by re-copying the canonical source,
+never by local edits. Classify new figures by content, not by convenience. The full
+convention is recorded in the core repository's `AGENTS.md` and `docs/figures/README.md`.
+
 ## Semantic commentary
 
 Maintain sufficient semantic and algorithmic commentary throughout complex implementations. Explain conceptual operations, semantic phases, motivation, invariants and correctness constraints rather than narrating mechanical code operations. The conceptual meaning of an algorithm should be understandable without reverse-engineering individual assignments, loops and data structures. Apply this to new implementations and to existing algorithms when substantially modifying them; comment density follows semantic complexity, not line count.
