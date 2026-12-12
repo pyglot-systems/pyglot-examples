@@ -568,6 +568,109 @@ fn search_query_file_comments_and_capture_extraction_are_safe() {
     assert_eq!(json["match_count"], 1);
 }
 
+// One explicit file-dialect adapter, two explicit modes: `--query-file` strips `#` comments to
+// their line endings while `--query` keeps exact bytes, where `#` is an ordinary name character.
+// The identical bytes therefore mean different things per mode, and the stripped file text must
+// produce captures byte-identical to its inline equivalent — compared as captures, not exits.
+#[test]
+fn query_file_dialect_strips_comments_where_inline_mode_keeps_exact_bytes() {
+    use std::fs;
+
+    let temporary = TestDirectory::new("dialect");
+    let input = temporary.path().join("value.json");
+    fs::write(&input, "{\n  \"one\":\n    1\n}\n").unwrap();
+    let input_path = input.to_str().unwrap();
+    // The query-file names carry no language extension on purpose: `--query-file` reads any
+    // path, and the mode — file dialect, never inferred from bytes or extension — decides how
+    // it is interpreted. (`.scm` remains a supported explicit CLI input; editors deliberately
+    // do not claim it.)
+    let query_file = temporary.path().join("commented-query");
+    let commented = "# capture the key and value\n(component:Member (terminal:STRING) @key # the immediate STRING child\n (component:Value) @value)\n";
+    fs::write(&query_file, commented).unwrap();
+
+    let search = |source: (&str, &str)| {
+        run(
+            &[
+                "search",
+                "--grammar",
+                JSON_GRAMMAR,
+                "--lexer",
+                JSON_LEXER,
+                source.0,
+                source.1,
+                "--input",
+                input_path,
+                "--format",
+                "json",
+            ],
+            None,
+        )
+    };
+
+    let file_output = search(("--query-file", query_file.to_str().unwrap()));
+    assert!(
+        file_output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&file_output.stderr)
+    );
+    let file_report: serde_json::Value = serde_json::from_slice(&file_output.stdout).unwrap();
+    assert_eq!(file_report["match_count"], 1);
+
+    // Inline mode receives the identical bytes unstripped: `#` is an ordinary name character
+    // there, so the text is not valid query syntax and fails at the syntax stage.
+    let inline_same_bytes = search(("--query", commented));
+    assert_eq!(inline_same_bytes.status.code(), Some(2));
+    let inline_error: serde_json::Value =
+        serde_json::from_slice(&inline_same_bytes.stdout).unwrap();
+    assert_eq!(inline_error["kind"], "query_syntax");
+
+    // The stripped file text compiles to captures byte-identical to the inline equivalent:
+    // comment removal preserves match and capture coordinates exactly.
+    let stripped = pyglot_lab::query_file::QueryFileSource::from_file_text(commented).text;
+    let inline_stripped = search(("--query", &stripped));
+    assert!(
+        inline_stripped.status.success(),
+        "{}",
+        String::from_utf8_lossy(&inline_stripped.stderr)
+    );
+    let inline_report: serde_json::Value = serde_json::from_slice(&inline_stripped.stdout).unwrap();
+    assert_eq!(
+        inline_report["matches"][0]["captures"], file_report["matches"][0]["captures"],
+        "stripped file text must capture identically to the inline equivalent"
+    );
+
+    // Divergence controls at the CLI boundary. `(#) ` and `(X) @#` clear inline syntax (where
+    // `#` is an ordinary name character) and then fail schema validation against the grammar;
+    // in the file dialect `#` introduces a comment, so both files degrade into invalid query
+    // syntax. Same exit code, different failure stage — the mode, not the bytes, decides.
+    let hash_inline = search(("--query", "(#)"));
+    assert_eq!(hash_inline.status.code(), Some(2));
+    let hash_inline_error: serde_json::Value = serde_json::from_slice(&hash_inline.stdout).unwrap();
+    assert_eq!(hash_inline_error["kind"], "query_schema");
+
+    let hash_file = temporary.path().join("hash-only");
+    fs::write(&hash_file, "(#)\n").unwrap();
+    let hash_file_output = search(("--query-file", hash_file.to_str().unwrap()));
+    assert_eq!(hash_file_output.status.code(), Some(2));
+    let hash_file_error: serde_json::Value =
+        serde_json::from_slice(&hash_file_output.stdout).unwrap();
+    assert_eq!(hash_file_error["kind"], "query_syntax");
+
+    let capture_inline = search(("--query", "(X) @#"));
+    assert_eq!(capture_inline.status.code(), Some(2));
+    let capture_inline_error: serde_json::Value =
+        serde_json::from_slice(&capture_inline.stdout).unwrap();
+    assert_eq!(capture_inline_error["kind"], "query_schema");
+
+    let capture_file = temporary.path().join("capture-hash");
+    fs::write(&capture_file, "(X) @#\n").unwrap();
+    let capture_file_output = search(("--query-file", capture_file.to_str().unwrap()));
+    assert_eq!(capture_file_output.status.code(), Some(2));
+    let capture_file_error: serde_json::Value =
+        serde_json::from_slice(&capture_file_output.stdout).unwrap();
+    assert_eq!(capture_file_error["kind"], "query_syntax");
+}
+
 #[cfg(unix)]
 #[test]
 fn search_text_escapes_untrusted_paths_but_json_preserves_them() {

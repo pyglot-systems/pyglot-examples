@@ -866,3 +866,122 @@ fn persistent_server_handles_multiple_languages_and_live_edits() {
         "LSP server exited unsuccessfully"
     );
 }
+
+// The proposed `.pgq` registration routes editor filetypes to `pyglot-query`, but that manifest
+// entry carries no authored description yet, so the server must treat `.pgq` buffers as
+// unanalyzed: the document is never stored, nothing is published for it, and symbol/token
+// requests degrade to empty results instead of panicking or guessing. This pins the
+// proposal's "registration only" boundary until a description exists.
+#[test]
+fn pgq_buffers_are_routed_but_never_analyzed() {
+    let _test_guard = LSP_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let root = workspace_root();
+    let binary = std::env::var("CARGO_BIN_EXE_pyglot-lsp").expect("Cargo provides the LSP binary");
+    let child = Command::new(binary)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--manifest",
+            "crates/pyglot-lab/languages.json",
+        ])
+        .current_dir(&root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("start local LSP server");
+    let mut child = ChildGuard(child);
+    let messages = output_receiver(child.stdout.take().unwrap());
+    let mut stdin = child.stdin.take().unwrap();
+
+    send(
+        &mut stdin,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "processId": null,
+                "rootUri": file_uri(&root),
+                "capabilities": { "general": { "positionEncodings": ["utf-16"] } }
+            }
+        }),
+    );
+    let initialized = receive_until(&messages, |message| message.get("id") == Some(&json!(1)));
+    assert!(
+        initialized.get("result").is_some(),
+        "the server initializes with the manifest carrying the description-less entry"
+    );
+    send(&mut stdin, notification("initialized", json!({})));
+
+    // A `.pgq` buffer in the editor's proposed language. The file need not exist for the
+    // server's path-based classification; it is written anyway so the probe is realistic.
+    let buffer = std::env::temp_dir().join(format!("pyglot-pgq-probe-{}.pgq", std::process::id()));
+    std::fs::write(&buffer, "(component:Member)\n").unwrap();
+    let uri = did_open(
+        &mut stdin,
+        &buffer,
+        "pyglot-query",
+        "(component:Member)\n".to_owned(),
+    );
+
+    // The server processes messages in order, so anything published in response to didOpen
+    // arrives before the answer to a later request. Consume everything up to the symbol
+    // response and assert that nothing targeted the buffer.
+    request(
+        &mut stdin,
+        30,
+        "textDocument/documentSymbol",
+        json!({ "textDocument": {"uri": uri} }),
+    );
+    let mut seen = Vec::new();
+    loop {
+        let message = messages
+            .recv_timeout(Duration::from_secs(30))
+            .expect("timed out waiting for the documentSymbol response");
+        if message.get("method").and_then(Value::as_str) == Some("textDocument/publishDiagnostics")
+        {
+            assert_ne!(
+                message["params"]["uri"].as_str(),
+                Some(uri.as_str()),
+                "the proposed language must not receive diagnostics until a description exists"
+            );
+        }
+        let is_response = message.get("id") == Some(&json!(30));
+        seen.push(message);
+        if is_response {
+            break;
+        }
+    }
+    assert_eq!(
+        seen.last().unwrap()["result"],
+        json!([]),
+        "an unanalyzed buffer yields no document symbols"
+    );
+
+    request(
+        &mut stdin,
+        31,
+        "textDocument/semanticTokens/full",
+        json!({ "textDocument": {"uri": uri} }),
+    );
+    let tokens = receive_until(&messages, |message| message.get("id") == Some(&json!(31)));
+    assert_eq!(
+        tokens["result"],
+        json!({ "data": [] }),
+        "an unanalyzed buffer yields no semantic tokens"
+    );
+
+    // Clean shutdown proves the server neither panicked nor wedged on the unanalyzed buffer.
+    request(&mut stdin, 5, "shutdown", json!(null));
+    receive_until(&messages, |message| message.get("id") == Some(&json!(5)));
+    send(&mut stdin, notification("exit", json!(null)));
+    drop(stdin);
+    let _ = std::fs::remove_file(&buffer);
+    assert!(
+        child.wait().unwrap().success(),
+        "LSP server exited unsuccessfully"
+    );
+}

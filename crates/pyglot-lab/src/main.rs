@@ -15,13 +15,14 @@ use pyglot::pilot::types::{NoTokenCause, TokenSource};
 use pyglot::structural::{
     compile_query, query, StructuralDocument, StructuralError, StructuralPlan,
 };
+use pyglot_lab::query_file::QueryFileSource;
 use pyglot_lab::recipe::{self, RecipeRunError};
 use serde_json::{json, Value};
 
 mod corpus;
 mod grammar_diff;
 
-const USAGE: &str = "Usage:\n  pyglot-lab check GRAMMAR.pyglot [--format text|json]\n  pyglot-lab scan LEXER_SOURCE --input FILE|- [--format text|json]\n  pyglot-lab parse GRAMMAR.pyglot --lexer LEXER_SOURCE --input FILE|- [--format text|json]\n  pyglot-lab search --grammar FILE --lexer FILE (--query EXPR|--query-file FILE|--recipe FILE) --input FILE_OR_DIR [--input FILE_OR_DIR ...] [--captures-only] [--format text|json]\n  pyglot-lab corpus CORPUS.json [--format text|json]\n\nGrammar and lexer descriptions are read from files. Search recursively expands input directories\nin deterministic path order and reuses one language plan and prepared query across the inputs.\nQuery files allow # line comments. Text output preserves ordered match/capture groups;\n--captures-only emits capture text for piping. Use --input - for stdin (alone). Legacy query JSON\nuses protocol version 1; saved recipe execution uses its separate versioned protocol. Search exits\n0 on matches, 1 on no matches, and 2 on query, grammar, lexical, or input errors.\n";
+const USAGE: &str = "Usage:\n  pyglot-lab check GRAMMAR.pyglot [--format text|json]\n  pyglot-lab scan LEXER_SOURCE --input FILE|- [--format text|json]\n  pyglot-lab parse GRAMMAR.pyglot --lexer LEXER_SOURCE --input FILE|- [--format text|json]\n  pyglot-lab search --grammar FILE --lexer FILE (--query EXPR|--query-file FILE|--recipe FILE) --input FILE_OR_DIR [--input FILE_OR_DIR ...] [--captures-only] [--format text|json]\n  pyglot-lab corpus CORPUS.json [--format text|json]\n\nGrammar and lexer descriptions are read from files. Search recursively expands input directories\nin deterministic path order and reuses one language plan and prepared query across the inputs.\nQuery files allow # line comments to end-of-line; inline --query text is used exactly as given.\nText output preserves ordered match/capture groups;\n--captures-only emits capture text for piping. Use --input - for stdin (alone). Legacy query JSON\nuses protocol version 1; saved recipe execution uses its separate versioned protocol. Search exits\n0 on matches, 1 on no matches, and 2 on query, grammar, lexical, or input errors.\n";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OutputFormat {
@@ -647,25 +648,6 @@ fn structural_node_json(document: &StructuralDocument, id: usize) -> Value {
     })
 }
 
-/// Query files use `#` to end-of-line comments, while inline `--query` stays exact.
-/// The query language has no string literals, so this marker cannot ambiguously
-/// begin data; preserving line breaks keeps error context readable to the compiler.
-fn strip_query_file_comments(source: &str) -> String {
-    let mut output = String::with_capacity(source.len());
-    let mut in_comment = false;
-    for character in source.chars() {
-        if matches!(character, '\r' | '\n') {
-            in_comment = false;
-            output.push(character);
-        } else if character == '#' && !in_comment {
-            in_comment = true;
-        } else if !in_comment {
-            output.push(character);
-        }
-    }
-    output
-}
-
 fn path_to_input(path: PathBuf) -> Result<String, ToolError> {
     path.into_os_string().into_string().map_err(|_| {
         ToolError::new(
@@ -749,11 +731,15 @@ fn collect_directory_files(directory: &Path, output: &mut Vec<PathBuf>) -> Resul
     Ok(())
 }
 
+/// Resolve one search query source in its explicit mode: inline `--query` text is exact, while
+/// `--query-file` goes through the shared file-dialect adapter (`#` line comments stripped to
+/// their line endings). The query language has no string literals, so `#` cannot ambiguously
+/// begin data in either mode; preserving line breaks keeps compiler error context readable.
 fn query_source(query: &Option<String>, query_file: &Option<String>) -> Result<String, ToolError> {
     match (query, query_file) {
         (Some(text), None) => Ok(text.clone()),
         (None, Some(path)) => {
-            read_file(path, "query file").map(|text| strip_query_file_comments(&text))
+            read_file(path, "query file").map(|text| QueryFileSource::from_file_text(&text).text)
         }
         _ => Err(ToolError::new("internal", "invalid search query source")),
     }
@@ -990,9 +976,7 @@ mod tests {
         assert_eq!(display_line_safe_text("a\u{1f600}b"), "a\u{1f600}b");
     }
 
-    use super::{
-        display_line_safe_text, parse_arguments, strip_query_file_comments, Command, OutputFormat,
-    };
+    use super::{display_line_safe_text, parse_arguments, Command, OutputFormat};
 
     #[test]
     fn search_requires_one_query_source_and_supports_multiple_files() {
@@ -1124,15 +1108,10 @@ mod tests {
         .is_err());
     }
 
+    // File-dialect comment stripping lives in `pyglot_lab::query_file` with its own coordinate
+    // and divergence tests; this module keeps only the CLI display-safety behavior.
     #[test]
-    fn query_file_comments_preserve_line_endings_and_capture_text_is_safe() {
-        let crlf = format!("{}{}", char::from(13), char::from(10));
-        let source =
-            format!("# heading{crlf}(component:Member # inline{crlf} (terminal:STRING) @key)");
-        let cleaned = strip_query_file_comments(&source);
-        assert!(cleaned.starts_with(&crlf));
-        assert!(cleaned.contains(" (terminal:STRING) @key)"));
-        assert!(!cleaned.contains('#'));
+    fn display_line_safe_text_escapes_control_characters_and_line_terminators() {
         assert_eq!(display_line_safe_text("plain λ"), "plain λ");
         let multiline = display_line_safe_text(&format!("line 1{}line 2", char::from(10)));
         assert!(multiline.starts_with('"') && multiline.ends_with('"'));

@@ -19,6 +19,7 @@
     "onLanguage:parentheses",
     "onLanguage:pyglot-grammar",
     "onLanguage:pyglot-lexer",
+    "onLanguage:pyglot-query",
     "onLanguage:csharp",
     "workspaceContains:crates/pyglot-lab/languages.json"
   ],
@@ -44,6 +45,12 @@
         "aliases": ["Pyglot Lexer"],
         "extensions": [".lex"],
         "configuration": "./language-configuration-lexer.json"
+      },
+      {
+        "id": "pyglot-query",
+        "aliases": ["Pyglot Query"],
+        "extensions": [".pgq"],
+        "configuration": "./language-configuration-pyglot-query.json"
       }
     ],
     "configuration": {

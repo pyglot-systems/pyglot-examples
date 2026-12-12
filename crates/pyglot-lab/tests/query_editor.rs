@@ -2,7 +2,8 @@ use pyglot::structural::compile_query;
 use pyglot_lab::analysis::{ByteSpan, DefinitionCache};
 use pyglot_lab::query_editor::{
     analyze_query_syntax, ExpectedCategory, QueryBracketSide, QueryCompletionContext,
-    QueryCompletionError, QueryDiagnosticKind, QueryDiagnosticPhase, QueryEditor, QueryTokenKind,
+    QueryCompletionError, QueryDiagnosticKind, QueryDiagnosticPhase, QueryEditor, QueryField,
+    QueryTokenKind,
 };
 
 const JSON_GRAMMAR: &str = include_str!("../grammars/json.pyglot");
@@ -66,8 +67,12 @@ fn incomplete_projection_recovers_frames_but_is_not_executable() {
     assert!(analysis.bracket_facts[1].matching.is_some());
 }
 
-// Exhaustively compare short mixtures of delimiters, qualifiers, captures, whitespace and Unicode
-// atoms: tolerant recovery may add editor facts, but its strict-validity bit must track the compiler.
+// Exhaustively compare mixtures of up to four atoms from a fixed atom set (delimiters,
+// qualifiers, captures, whitespace, Unicode) plus a few longer handcrafted queries: tolerant
+// recovery may add editor facts, but its strict-validity bit must track the compiler. The
+// exhaustiveness claim holds only within that bound — longer mixtures, multi-character field
+// labels, `#`, and exotic whitespace are covered by the targeted control sets below, not by
+// this enumeration.
 #[test]
 fn editor_projection_and_strict_compiler_agree_on_syntax_validity() {
     let atoms = ["(", ")", "@", "A", ":", " ", "λ", "terminal:", "component:"];
@@ -394,4 +399,178 @@ fn query_size_and_nesting_limits_remain_strict_and_bounded() {
         .diagnostics
         .iter()
         .any(|diagnostic| diagnostic.kind == QueryDiagnosticKind::NestingLimit));
+}
+
+// The core-oracle control set, pinned against the strict compiler. The two positive controls
+// must carry no editor syntax diagnostics and must compile; the negative controls must be invalid
+// with boundary-precise recovery facts; the final five are syntactically valid even though the
+// file dialect would read their `#` or `:` differently (the dialect divergence is pinned in
+// `query_file::tests::file_dialect_is_not_inline_equivalent`).
+#[test]
+fn core_oracle_control_set_pins_validity_and_field_recovery_facts() {
+    let controls = [
+        ("(Range end:(component:Expression) @last)", true),
+        (
+            "(component:Member (terminal:STRING) @key (component:Value) @value)",
+            true,
+        ),
+        ("(terminal:)", false),
+        ("(component:)", false),
+        ("(X : (Y))", false),
+        ("(X x:)", false),
+        ("(X) @ name", false),
+        ("(X) @", false),
+        ("(X field: @x)", false),
+        ("(#)", true),
+        ("(X) @#", true),
+        ("(component::)", true),
+        ("(:)", true),
+        ("(X field::(Y))", true),
+    ];
+    for (source, valid) in controls {
+        let analysis = analyze_query_syntax(source);
+        assert_eq!(analysis.strict_syntax_valid, valid, "{source:?}");
+        assert_eq!(analysis.tolerant_complete, valid, "{source:?}");
+        assert_eq!(compile_query(source).is_ok(), valid, "{source:?}");
+        if valid {
+            assert!(analysis.diagnostics.is_empty(), "{source:?}");
+        }
+    }
+
+    // Category-prefixed heads with no kind are diagnosed at the empty kind position, not as
+    // field labels: head-position spellings follow the head rules, never the child field rules.
+    for (source, end) in [("(terminal:)", 10), ("(component:)", 11)] {
+        let analysis = analyze_query_syntax(source);
+        assert!(
+            analysis.diagnostics.iter().any(|diagnostic| {
+                diagnostic.kind == QueryDiagnosticKind::MissingKind
+                    && diagnostic.primary == Some(ByteSpan { start: end, end })
+            }),
+            "{source:?}"
+        );
+    }
+
+    // A dangling field label is diagnosed at its own boundary and related to the node it failed
+    // to introduce; recovery never attaches it to a node nor fabricates a child for it.
+    let dangling = analyze_query_syntax("(X x:)");
+    assert!(dangling.diagnostics.iter().any(|diagnostic| {
+        diagnostic.kind == QueryDiagnosticKind::ExpectedChildPattern
+            && diagnostic.primary == Some(ByteSpan { start: 3, end: 5 })
+            && diagnostic.related == Some(ByteSpan { start: 0, end: 1 })
+            && diagnostic.expected == Some(ExpectedCategory::OpeningDelimiter)
+    }));
+    assert!(dangling.patterns[0].field.is_none());
+    assert!(dangling.patterns[0].children.is_empty());
+
+    // A capture marker where the field's child pattern belongs is diagnosed the same way, and
+    // the capture itself then has no just-closed child to attach to.
+    let capture_instead = analyze_query_syntax("(X field: @x)");
+    assert!(capture_instead.diagnostics.iter().any(|diagnostic| {
+        diagnostic.kind == QueryDiagnosticKind::ExpectedChildPattern
+            && diagnostic.primary == Some(ByteSpan { start: 3, end: 9 })
+            && diagnostic.related == Some(ByteSpan { start: 0, end: 1 })
+    }));
+    assert!(capture_instead.diagnostics.iter().any(|diagnostic| {
+        diagnostic.kind == QueryDiagnosticKind::UnexpectedToken
+            && diagnostic.primary == Some(ByteSpan { start: 10, end: 11 })
+    }));
+    assert!(capture_instead.patterns[0].children.is_empty());
+
+    // A colon-only spelling is not a field label anywhere: in child position it is an unexpected
+    // token at its own byte, never a FieldName token, and never a recovered field.
+    let colon_only = analyze_query_syntax("(X : (Y))");
+    assert!(colon_only.diagnostics.iter().any(|diagnostic| {
+        diagnostic.kind == QueryDiagnosticKind::UnexpectedToken
+            && diagnostic.primary == Some(ByteSpan { start: 3, end: 4 })
+    }));
+    assert!(colon_only
+        .tokens
+        .iter()
+        .all(|token| token.kind != QueryTokenKind::FieldName));
+    assert!(colon_only
+        .patterns
+        .iter()
+        .all(|pattern| pattern.field.is_none()));
+
+    // Capture negatives keep their own boundary facts: the empty marker is the primary span.
+    let empty_capture = analyze_query_syntax("(X) @");
+    assert!(empty_capture.diagnostics.iter().any(|diagnostic| {
+        diagnostic.kind == QueryDiagnosticKind::MissingCaptureName
+            && diagnostic.primary == Some(ByteSpan { start: 4, end: 5 })
+    }));
+    let spaced_capture = analyze_query_syntax("(X) @ name");
+    assert!(spaced_capture.diagnostics.iter().any(|diagnostic| {
+        diagnostic.kind == QueryDiagnosticKind::MissingCaptureName
+            && diagnostic.primary == Some(ByteSpan { start: 4, end: 5 })
+    }));
+    assert!(spaced_capture.diagnostics.iter().any(|diagnostic| {
+        diagnostic.kind == QueryDiagnosticKind::UnexpectedToken
+            && diagnostic.primary == Some(ByteSpan { start: 6, end: 10 })
+    }));
+}
+
+// Field tokens split a child-position label from its delimiter, and a consumed label is recovered
+// on the child node it introduced — with the full field span and the label-only span kept apart.
+// Head-position spellings stay head tokens even when they look like fields in child position.
+#[test]
+fn field_tokens_split_label_and_delimiter_and_recover_on_the_child_node() {
+    let source = "(A x:(B) @c)";
+    let analysis = analyze_query_syntax(source);
+    assert!(analysis.strict_syntax_valid);
+    assert!(analysis.tolerant_complete);
+
+    let field_tokens = analysis
+        .tokens
+        .iter()
+        .filter(|token| {
+            matches!(
+                token.kind,
+                QueryTokenKind::FieldName | QueryTokenKind::FieldDelimiter
+            )
+        })
+        .map(|token| (token.kind, token.span))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        field_tokens,
+        vec![
+            (QueryTokenKind::FieldName, ByteSpan { start: 3, end: 4 }),
+            (
+                QueryTokenKind::FieldDelimiter,
+                ByteSpan { start: 4, end: 5 }
+            ),
+        ]
+    );
+
+    // The recovered field keeps the whole label span and the label-only span as distinct facts.
+    let child = &analysis.patterns[1];
+    assert_eq!(
+        child.field,
+        Some(QueryField {
+            name: "x".to_owned(),
+            span: ByteSpan { start: 3, end: 5 },
+            name_span: ByteSpan { start: 3, end: 4 },
+        })
+    );
+    // The root head is not a field, and its tokens are head tokens.
+    assert!(analysis.patterns[0].field.is_none());
+    assert_eq!(analysis.tokens[1].kind, QueryTokenKind::KindName);
+
+    // The positive control's nested field recovers the same way one level deeper.
+    let nested = analyze_query_syntax("(Range end:(component:Expression) @last)");
+    assert!(nested.strict_syntax_valid);
+    assert_eq!(
+        nested.patterns[1].field,
+        Some(QueryField {
+            name: "end".to_owned(),
+            span: ByteSpan { start: 7, end: 11 },
+            name_span: ByteSpan { start: 7, end: 10 },
+        })
+    );
+    // `component:Expression` is a head-position spelling: category prefix plus kind, never a
+    // field token, even though it sits in a child position of the outer pattern.
+    assert!(nested
+        .tokens
+        .iter()
+        .any(|token| token.kind == QueryTokenKind::CategoryPrefix
+            && token.span == ByteSpan { start: 12, end: 22 }));
 }

@@ -23,7 +23,10 @@ end
 
 local function setup_filetypes()
   if vim.filetype and vim.filetype.add then
-    vim.filetype.add({ extension = { pyglot = "pyglot", lex = "pyglotlex" } })
+    -- `pgq` is the proposed structural-query file dialect; registering it here
+    -- keeps filetype detection independent of the manifest entry, which the
+    -- LSP server currently routes without definition-driven analysis.
+    vim.filetype.add({ extension = { pyglot = "pyglot", lex = "pyglotlex", pgq = "pyglot-query" } })
   end
 end
 

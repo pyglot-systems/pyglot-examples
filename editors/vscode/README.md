@@ -55,7 +55,7 @@ Use a dedicated empty VS Code profile for extension-host checks when another lan
 
 ## Native bracket behavior
 
-The extension contributes VS Code language configurations for `.paren`, `.pyglot`, and `.lex`, including their declared bracket pairs and standard auto-closing/surrounding behavior. Bracket pair colorization and bracket matching are VS Code editor features, not LSP diagnostics or custom decorations; check the editor's `editor.bracketPairColorization.enabled` setting. JSON and C# continue to use their existing VS Code language support.
+The extension contributes VS Code language configurations for `.paren`, `.pyglot`, `.lex`, and `.pgq`, including their declared bracket pairs and standard auto-closing/surrounding behavior. The `.pgq` entry is the proposed structural-query file dialect — its `#` line comments belong to the file dialect only — but no authored query grammar/lexer description exists yet, so the Rust server does not analyze `.pgq` files with diagnostics or semantic tokens. Bracket pair colorization and bracket matching are VS Code editor features, not LSP diagnostics or custom decorations; check the editor's `editor.bracketPairColorization.enabled` setting. JSON and C# continue to use their existing VS Code language support.
 
 There is no TextMate grammar in this extension. The Rust semantic tokens provide language token coloring, but they do not supply a TextMate tokenizer for VS Code's bracket subsystem. On the custom languages, bracket-looking characters inside strings, comments, or lexer regular expressions may therefore be treated like ordinary bracket characters. The extension does not claim context-aware bracket coloring in those regions.
 

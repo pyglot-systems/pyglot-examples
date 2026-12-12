@@ -127,6 +127,11 @@
           {"terminal": "IDENT", "component_path_suffix": ["Target"], "token_type": "enumMember"}
         ]
       }
+    },
+    {
+      "id": "pyglot-query",
+      "extensions": ["pgq"],
+      "filetype": "pyglot-query"
     }
   ]
 }

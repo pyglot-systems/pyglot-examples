@@ -5,6 +5,24 @@
 //! target. The tolerant projection is editor data only; the strict Pyglot compiler remains the
 //! sole authority for executable syntax.
 //!
+//! Two representations are kept apart on purpose. The strict compiled query is asked about the
+//! exact analyzed bytes and nothing else; the recovered pattern tree, field facts, and diagnostics
+//! are editor facts that are never serialized back into compiler input. Tolerant recovery may
+//! therefore record more structure than the compiler accepted, but it can never mark an invalid
+//! query complete: every recovered field label must be followed by the child pattern it
+//! introduces, and any unresolved label is diagnosed instead of attached.
+//!
+//! Two cosmetic divergences from the core's error strings are intentional, and both were verified
+//! behavior-equivalent against the pinned compiler. The core calls field tokens *role fields*
+//! (its dangling-label message reads "expected a child pattern after role field"); this module
+//! says *field label*. And for a colon-only spelling in child position such as `(X : (Y))`, the
+//! core reports "expected a role name before ':'", while this projection emits
+//! [`QueryDiagnosticKind::UnexpectedToken`] with `expected: None`: the expectation vocabulary
+//! ([`ExpectedCategory`]) has no role-name variant, and `None` is the honest answer for a position
+//! whose legal continuations the projection does not narrow. Neither divergence changes whether a
+//! query is valid or where the boundary spans sit. A future `ExpectedRoleName` category is the
+//! alternative if a client ever needs the stricter expectation surfaced.
+//!
 //! Every range and cursor here is a half-open UTF-8 byte offset into the exact snapshot that was
 //! analyzed, never a line/column cursor or a UTF-16 offset. A protocol position is only meaningful
 //! together with the encoding a client negotiated (UTF-8, UTF-16, or UTF-32 columns) and with how
@@ -21,15 +39,32 @@ pub const MAX_QUERY_BYTES: usize = 16_384;
 const MAX_QUERY_DEPTH: usize = 128;
 
 /// Adapter-neutral class for one query-source token. Whitespace is retained for editor clients.
+///
+/// Token classes are resolved with the position the projection sees, because the same spelling
+/// means different things in different positions: a name ending in `:` with a nonempty prefix is
+/// a [`FieldName`] plus [`FieldDelimiter`] in child position, but in head position it is a
+/// (possibly qualified) [`KindName`] interpreted by the head rule. An ambiguous or unexpected
+/// position still emits its lexical class; validity is a diagnostic fact, not a token fact.
+///
+/// [`QueryTokenKind::Comment`] exists for the file dialect only. The raw-syntax lexer never
+/// produces it and keeps `#` as an ordinary name character; file-dialect consumers adapt comments
+/// out of the source first (`crate::query_file`) and derive comment tokens from the recorded
+/// comment spans so comment regions can be styled without being mistaken for delimiters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QueryTokenKind {
     OpenDelimiter,
     CloseDelimiter,
     CategoryPrefix,
     KindName,
+    /// Label portion of a field token, excluding the trailing `:`.
+    FieldName,
+    /// Trailing `:` of a field token.
+    FieldDelimiter,
     CaptureMarker,
     CaptureName,
     Whitespace,
+    /// A file-dialect `#` comment region; never produced by raw-syntax analysis.
+    Comment,
 }
 
 /// One query token's half-open UTF-8 byte span in the exact query snapshot.
@@ -58,6 +93,22 @@ pub struct QueryHead {
     pub category_span: Option<ByteSpan>,
 }
 
+/// A field label recovered between a pattern head and the child pattern it introduces.
+///
+/// The strict compiler binds this label to the following child pattern; the editor records the
+/// same fact with source spans for highlighting and navigation. This is recovery data only: the
+/// recovered tree is never compiled, and a label whose child pattern never arrived is diagnosed
+/// instead of being attached to any node.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueryField {
+    /// Label spelling without the trailing `:` — the core field label.
+    pub name: String,
+    /// Full field token span, including the trailing `:`.
+    pub span: ByteSpan,
+    /// Label spelling only, excluding the delimiter.
+    pub name_span: ByteSpan,
+}
+
 /// A recovered pattern occurrence. These nodes are never converted into compiler input.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueryPatternNode {
@@ -67,6 +118,8 @@ pub struct QueryPatternNode {
     /// Exact open-to-close extent, or open-to-end-of-analyzed-prefix for an unclosed node.
     pub span: ByteSpan,
     pub head: Option<QueryHead>,
+    /// Field label this node was introduced by, when a parent recovered one before its opener.
+    pub field: Option<QueryField>,
     pub children: Vec<usize>,
     pub capture: Option<QueryCapture>,
 }
@@ -86,8 +139,10 @@ pub enum QueryBracketSide {
     Close,
 }
 
-/// Parenthesis facts in lexical order. The query language has no string/comment syntax, so every
-/// parenthesis token is an actual query delimiter rather than a character inside another region.
+/// Parenthesis facts in lexical order. In the raw syntax the query language has no string or
+/// comment syntax, so every parenthesis token in the analyzed snapshot is an actual query
+/// delimiter. File-dialect consumers strip `#` comments before analysis (`crate::query_file`), so
+/// parentheses inside comments never reach this projection either.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QueryBracketFact {
     pub side: QueryBracketSide,
@@ -104,6 +159,8 @@ pub enum QueryDiagnosticKind {
     MissingPattern,
     MissingKind,
     MissingCaptureName,
+    /// A recovered field label was not followed by the child pattern it introduces.
+    ExpectedChildPattern,
     UnclosedPattern,
     QueryTooLarge,
     NestingLimit,
@@ -164,6 +221,9 @@ impl QueryDiagnostic {
                 "expected a node kind after the pattern opener or category prefix".into()
             }
             QueryDiagnosticKind::MissingCaptureName => "expected a name after `@`".into(),
+            QueryDiagnosticKind::ExpectedChildPattern => {
+                "expected a child pattern after the field label".into()
+            }
             QueryDiagnosticKind::UnclosedPattern => "query pattern is not closed".into(),
             QueryDiagnosticKind::QueryTooLarge => {
                 format!("query exceeds the {MAX_QUERY_BYTES}-byte limit")
@@ -333,10 +393,13 @@ fn bounded_scan_end(source: &str) -> usize {
 /// The existing compiler treats all Unicode whitespace as separators and otherwise accepts any
 /// spelling up to `(`, `)`, or `@`. This scanner preserves that lexical boundary while adding
 /// byte ranges; it does not narrow the accepted name alphabet.
-fn lex_with_ranges(source: &str, scan_end: usize) -> (Vec<Lexeme>, Vec<QueryToken>) {
+///
+/// The scanner emits lexemes only. Token classes that depend on position — a field-shaped name
+/// means different things in head and child position — are resolved by the projection pass, which
+/// sees the enclosing pattern state alongside each lexeme.
+fn lex_with_ranges(source: &str, scan_end: usize) -> Vec<Lexeme> {
     let mut chars = source.char_indices().peekable();
     let mut lexemes = Vec::new();
-    let mut tokens = Vec::new();
 
     while let Some((start, character)) = chars.next() {
         if start >= scan_end {
@@ -349,19 +412,11 @@ fn lex_with_ranges(source: &str, scan_end: usize) -> (Vec<Lexeme>, Vec<QueryToke
                     kind: LexemeKind::Open,
                     span,
                 });
-                tokens.push(QueryToken {
-                    kind: QueryTokenKind::OpenDelimiter,
-                    span,
-                });
             }
             ')' => {
                 let span = byte_span(start, start + 1);
                 lexemes.push(Lexeme {
                     kind: LexemeKind::Close,
-                    span,
-                });
-                tokens.push(QueryToken {
-                    kind: QueryTokenKind::CloseDelimiter,
                     span,
                 });
             }
@@ -387,16 +442,6 @@ fn lex_with_ranges(source: &str, scan_end: usize) -> (Vec<Lexeme>, Vec<QueryToke
                     },
                     span,
                 });
-                tokens.push(QueryToken {
-                    kind: QueryTokenKind::CaptureMarker,
-                    span: marker,
-                });
-                if let Some(name_span) = name_span {
-                    tokens.push(QueryToken {
-                        kind: QueryTokenKind::CaptureName,
-                        span: name_span,
-                    });
-                }
             }
             character if character.is_whitespace() => {
                 let mut end = start + character.len_utf8();
@@ -412,10 +457,6 @@ fn lex_with_ranges(source: &str, scan_end: usize) -> (Vec<Lexeme>, Vec<QueryToke
                     kind: LexemeKind::Whitespace,
                     span,
                 });
-                tokens.push(QueryToken {
-                    kind: QueryTokenKind::Whitespace,
-                    span,
-                });
             }
             first => {
                 let mut end = start + first.len_utf8();
@@ -429,7 +470,7 @@ fn lex_with_ranges(source: &str, scan_end: usize) -> (Vec<Lexeme>, Vec<QueryToke
                     spelling.push(next);
                 }
                 let span = byte_span(start, end);
-                let (category, category_span, name, name_span) = split_category(&spelling, start);
+                let (category, category_span, _, name_span) = split_category(&spelling, start);
                 lexemes.push(Lexeme {
                     kind: LexemeKind::Name {
                         spelling,
@@ -439,27 +480,10 @@ fn lex_with_ranges(source: &str, scan_end: usize) -> (Vec<Lexeme>, Vec<QueryToke
                     },
                     span,
                 });
-                if let Some(category_span) = category_span {
-                    tokens.push(QueryToken {
-                        kind: QueryTokenKind::CategoryPrefix,
-                        span: category_span,
-                    });
-                    if !name.is_empty() {
-                        tokens.push(QueryToken {
-                            kind: QueryTokenKind::KindName,
-                            span: name_span,
-                        });
-                    }
-                } else {
-                    tokens.push(QueryToken {
-                        kind: QueryTokenKind::KindName,
-                        span,
-                    });
-                }
             }
         }
     }
-    (lexemes, tokens)
+    lexemes
 }
 
 fn is_separator(character: char) -> bool {
@@ -574,15 +598,63 @@ fn head_from_lexeme(lexeme: &Lexeme) -> Option<QueryHead> {
     })
 }
 
+/// Core's field rule: a name token in child position introduces a field constraint exactly when
+/// it ends in `:` with a nonempty prefix. A colon-only spelling is not a field label, and the
+/// same spelling in head position is interpreted by the head rule instead, so this fact is only
+/// meaningful together with the position the projection resolves.
+fn field_from_lexeme(lexeme: &Lexeme) -> Option<QueryField> {
+    let LexemeKind::Name { spelling, .. } = &lexeme.kind else {
+        return None;
+    };
+    let label = spelling.strip_suffix(':')?;
+    if label.is_empty() {
+        return None;
+    }
+    Some(QueryField {
+        name: label.to_owned(),
+        span: lexeme.span,
+        // `:` is one ASCII byte, so the label span always ends on a char boundary.
+        name_span: byte_span(lexeme.span.start, lexeme.span.end - 1),
+    })
+}
+
+/// One open pattern frame: the recovered node plus the optional field label recovered after its
+/// head. The pending label is resolved by the next significant token: an opener consumes it into
+/// the child pattern it starts; a closer, end-of-input, or any other token leaves it unresolved
+/// and diagnoses at its boundary. An unresolved label is never attached to a node, so recovery
+/// cannot make a field-without-child query look complete or executable.
+struct OpenFrame {
+    node: usize,
+    pending_field: Option<QueryField>,
+}
+
+/// A recovered field label whose child pattern never arrived. The primary span is the label's
+/// full boundary; what the grammar requires next is the child pattern's opening delimiter.
+fn expected_child_pattern_diagnostic(
+    field: &QueryField,
+    node_opening: ByteSpan,
+) -> QueryDiagnostic {
+    syntax_diagnostic(
+        QueryDiagnosticKind::ExpectedChildPattern,
+        Some(field.span),
+        Some(node_opening),
+        Some(ExpectedCategory::OpeningDelimiter),
+    )
+}
+
 /// Build the stack projection independently, then ask the unchanged strict compiler about the
 /// original bytes. Recovery nodes are never serialized back into source or passed to compilation.
 fn analyze_syntax(source: &str) -> (QueryEditorAnalysis, Option<QueryPattern>) {
     let scan_end = bounded_scan_end(source);
     let truncated = scan_end < source.len();
-    let (lexemes, tokens) = lex_with_ranges(source, scan_end);
+    let lexemes = lex_with_ranges(source, scan_end);
     let bracket_facts = bracket_facts(&lexemes);
+    // Tokens are resolved with the position the projection sees, so they are emitted here rather
+    // than by the position-blind scanner: a field-shaped name is a label plus delimiter only in
+    // child position, and every other position keeps its lexical class.
+    let mut tokens: Vec<QueryToken> = Vec::new();
     let mut patterns: Vec<QueryPatternNode> = Vec::new();
-    let mut stack: Vec<usize> = Vec::new();
+    let mut stack: Vec<OpenFrame> = Vec::new();
     let mut diagnostics = Vec::new();
     let mut tolerant_complete = true;
     let mut root_count = 0usize;
@@ -591,9 +663,18 @@ fn analyze_syntax(source: &str) -> (QueryEditorAnalysis, Option<QueryPattern>) {
 
     for lexeme in &lexemes {
         match &lexeme.kind {
-            LexemeKind::Whitespace => {}
+            LexemeKind::Whitespace => {
+                tokens.push(QueryToken {
+                    kind: QueryTokenKind::Whitespace,
+                    span: lexeme.span,
+                });
+            }
             LexemeKind::Open => {
                 last_closed = None;
+                tokens.push(QueryToken {
+                    kind: QueryTokenKind::OpenDelimiter,
+                    span: lexeme.span,
+                });
                 if stack.is_empty() {
                     if root_count > 0 {
                         diagnostics.push(syntax_diagnostic(
@@ -605,8 +686,8 @@ fn analyze_syntax(source: &str) -> (QueryEditorAnalysis, Option<QueryPattern>) {
                         tolerant_complete = false;
                     }
                     root_count += 1;
-                } else if patterns[stack[stack.len() - 1]].head.is_none() {
-                    let parent = stack[stack.len() - 1];
+                } else if patterns[stack[stack.len() - 1].node].head.is_none() {
+                    let parent = stack[stack.len() - 1].node;
                     diagnostics.push(syntax_diagnostic(
                         QueryDiagnosticKind::MissingKind,
                         Some(byte_span(lexeme.span.start, lexeme.span.start)),
@@ -625,7 +706,12 @@ fn analyze_syntax(source: &str) -> (QueryEditorAnalysis, Option<QueryPattern>) {
                     nesting_limit_reported = true;
                     tolerant_complete = false;
                 }
-                let parent = stack.last().copied();
+                // A pending field label belongs to the child pattern this opener starts: the
+                // label is consumed here, and a frame never keeps it past its child.
+                let parent = stack.last().map(|frame| frame.node);
+                let field = stack
+                    .last_mut()
+                    .and_then(|frame| frame.pending_field.take());
                 let node_id = patterns.len();
                 patterns.push(QueryPatternNode {
                     parent,
@@ -633,17 +719,35 @@ fn analyze_syntax(source: &str) -> (QueryEditorAnalysis, Option<QueryPattern>) {
                     closing: None,
                     span: byte_span(lexeme.span.start, scan_end),
                     head: None,
+                    field,
                     children: Vec::new(),
                     capture: None,
                 });
                 if let Some(parent) = parent {
                     patterns[parent].children.push(node_id);
                 }
-                stack.push(node_id);
+                stack.push(OpenFrame {
+                    node: node_id,
+                    pending_field: None,
+                });
             }
             LexemeKind::Close => {
                 last_closed = None;
-                if let Some(node_id) = stack.pop() {
+                tokens.push(QueryToken {
+                    kind: QueryTokenKind::CloseDelimiter,
+                    span: lexeme.span,
+                });
+                if let Some(frame) = stack.pop() {
+                    let node_id = frame.node;
+                    // A field label whose child pattern never arrived is reported at the
+                    // label's boundary; the closed node simply carries no field fact.
+                    if let Some(pending) = frame.pending_field {
+                        diagnostics.push(expected_child_pattern_diagnostic(
+                            &pending,
+                            patterns[node_id].opening,
+                        ));
+                        tolerant_complete = false;
+                    }
                     if patterns[node_id].head.is_none() {
                         diagnostics.push(syntax_diagnostic(
                             QueryDiagnosticKind::MissingKind,
@@ -671,9 +775,55 @@ fn analyze_syntax(source: &str) -> (QueryEditorAnalysis, Option<QueryPattern>) {
                     tolerant_complete = false;
                 }
             }
-            LexemeKind::Name { .. } => {
+            LexemeKind::Name {
+                name_span,
+                category_span,
+                ..
+            } => {
                 last_closed = None;
-                let Some(&node_id) = stack.last() else {
+                // Position decides token class: a field-shaped name in child position is a
+                // label plus delimiter, while the same spelling in head position stays a
+                // (possibly qualified) kind name interpreted by the head rule.
+                let in_child_position = stack
+                    .last()
+                    .is_some_and(|frame| patterns[frame.node].head.is_some());
+                let field = if in_child_position {
+                    field_from_lexeme(lexeme)
+                } else {
+                    None
+                };
+                match &field {
+                    Some(field) => {
+                        tokens.push(QueryToken {
+                            kind: QueryTokenKind::FieldName,
+                            span: field.name_span,
+                        });
+                        tokens.push(QueryToken {
+                            kind: QueryTokenKind::FieldDelimiter,
+                            span: byte_span(field.span.end - 1, field.span.end),
+                        });
+                    }
+                    None => {
+                        if let Some(category_span) = category_span {
+                            tokens.push(QueryToken {
+                                kind: QueryTokenKind::CategoryPrefix,
+                                span: *category_span,
+                            });
+                            if name_span.end > name_span.start {
+                                tokens.push(QueryToken {
+                                    kind: QueryTokenKind::KindName,
+                                    span: *name_span,
+                                });
+                            }
+                        } else {
+                            tokens.push(QueryToken {
+                                kind: QueryTokenKind::KindName,
+                                span: lexeme.span,
+                            });
+                        }
+                    }
+                }
+                let Some(frame) = stack.last_mut() else {
                     let expected = (root_count == 0).then_some(ExpectedCategory::OpeningDelimiter);
                     diagnostics.push(syntax_diagnostic(
                         QueryDiagnosticKind::UnexpectedToken,
@@ -684,38 +834,86 @@ fn analyze_syntax(source: &str) -> (QueryEditorAnalysis, Option<QueryPattern>) {
                     tolerant_complete = false;
                     continue;
                 };
-                if patterns[node_id].head.is_some() {
-                    diagnostics.push(syntax_diagnostic(
-                        QueryDiagnosticKind::UnexpectedToken,
-                        Some(lexeme.span),
-                        Some(patterns[node_id].opening),
-                        None,
-                    ));
-                    tolerant_complete = false;
-                    continue;
+                if patterns[frame.node].head.is_some() {
+                    match field {
+                        Some(field) => {
+                            if frame.pending_field.is_some() {
+                                // The previous label introduced no child pattern: report it at
+                                // its boundary before this label starts its own pending.
+                                let previous = frame.pending_field.take().expect("checked above");
+                                diagnostics.push(expected_child_pattern_diagnostic(
+                                    &previous,
+                                    patterns[frame.node].opening,
+                                ));
+                                tolerant_complete = false;
+                            }
+                            frame.pending_field = Some(field);
+                        }
+                        None => {
+                            // Not field-shaped: any unresolved pending label is reported at its
+                            // boundary, and this token stays unexpected in child position,
+                            // which already marks the query incomplete.
+                            if let Some(previous) = frame.pending_field.take() {
+                                diagnostics.push(expected_child_pattern_diagnostic(
+                                    &previous,
+                                    patterns[frame.node].opening,
+                                ));
+                            }
+                            diagnostics.push(syntax_diagnostic(
+                                QueryDiagnosticKind::UnexpectedToken,
+                                Some(lexeme.span),
+                                Some(patterns[frame.node].opening),
+                                None,
+                            ));
+                            tolerant_complete = false;
+                        }
+                    }
+                } else {
+                    let head = head_from_lexeme(lexeme).expect("name lexeme has a head");
+                    if head.name.is_empty() {
+                        let expected = match head.category {
+                            Some(QueryCategory::Component) => ExpectedCategory::Component,
+                            Some(QueryCategory::Terminal) => ExpectedCategory::Terminal,
+                            None => ExpectedCategory::PatternHead,
+                        };
+                        diagnostics.push(syntax_diagnostic(
+                            QueryDiagnosticKind::MissingKind,
+                            Some(head.name_span),
+                            head.category_span,
+                            Some(expected),
+                        ));
+                        tolerant_complete = false;
+                    }
+                    patterns[frame.node].head = Some(head);
                 }
-                let head = head_from_lexeme(lexeme).expect("name lexeme has a head");
-                if head.name.is_empty() {
-                    let expected = match head.category {
-                        Some(QueryCategory::Component) => ExpectedCategory::Component,
-                        Some(QueryCategory::Terminal) => ExpectedCategory::Terminal,
-                        None => ExpectedCategory::PatternHead,
-                    };
-                    diagnostics.push(syntax_diagnostic(
-                        QueryDiagnosticKind::MissingKind,
-                        Some(head.name_span),
-                        head.category_span,
-                        Some(expected),
-                    ));
-                    tolerant_complete = false;
-                }
-                patterns[node_id].head = Some(head);
             }
             LexemeKind::Capture {
                 marker,
                 name,
                 name_span,
             } => {
+                tokens.push(QueryToken {
+                    kind: QueryTokenKind::CaptureMarker,
+                    span: *marker,
+                });
+                if let Some(name_span) = name_span {
+                    tokens.push(QueryToken {
+                        kind: QueryTokenKind::CaptureName,
+                        span: *name_span,
+                    });
+                }
+                // A capture arriving before the pending label's child pattern leaves the
+                // label unresolved; report it at the label's boundary, then treat the
+                // capture through its normal rules.
+                if let Some(frame) = stack.last_mut() {
+                    if let Some(pending) = frame.pending_field.take() {
+                        diagnostics.push(expected_child_pattern_diagnostic(
+                            &pending,
+                            patterns[frame.node].opening,
+                        ));
+                        tolerant_complete = false;
+                    }
+                }
                 if let Some(node_id) = last_closed.take() {
                     if patterns[node_id].capture.is_none() {
                         if let (Some(name), Some(name_span)) = (name, name_span) {
@@ -773,7 +971,15 @@ fn analyze_syntax(source: &str) -> (QueryEditorAnalysis, Option<QueryPattern>) {
         if !stack.is_empty() {
             tolerant_complete = false;
         }
-        for &node_id in &stack {
+        for frame in &stack {
+            let node_id = frame.node;
+            // End-of-input leaves a pending label unresolved like any other non-opener token.
+            if let Some(pending) = &frame.pending_field {
+                diagnostics.push(expected_child_pattern_diagnostic(
+                    pending,
+                    patterns[node_id].opening,
+                ));
+            }
             if patterns[node_id].head.is_none() {
                 diagnostics.push(syntax_diagnostic(
                     QueryDiagnosticKind::MissingKind,

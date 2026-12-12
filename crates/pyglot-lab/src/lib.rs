@@ -8,6 +8,7 @@ pub mod grammar_self;
 pub mod grammar_symbols;
 pub mod highlighting;
 pub mod query_editor;
+pub mod query_file;
 pub mod recipe;
 
 #[cfg(feature = "native-nvim")]

@@ -133,10 +133,15 @@ struct LanguageConfig {
     extensions: Vec<String>,
     #[allow(dead_code)]
     filetype: String,
-    grammar: String,
-    lexer: String,
+    /// Authored description sources. A manifest entry may omit them: the proposed `pyglot-query`
+    /// language routes editor filetypes before any grammar/lexer description exists, and the
+    /// server then offers no definition-driven features for those files. The optionality is
+    /// load-bearing for that proposal, not a general license to ship description-less languages.
+    grammar: Option<String>,
+    lexer: Option<String>,
     #[allow(dead_code)]
     example: Option<String>,
+    #[serde(default)]
     highlights: HighlightConfiguration,
 }
 
@@ -263,8 +268,14 @@ impl Workspace {
         };
 
         for config in manifest.languages {
-            let grammar_path = std::fs::canonicalize(root.join(&config.grammar))?;
-            let lexer_path = std::fs::canonicalize(root.join(&config.lexer))?;
+            // Languages without authored descriptions stay out of the definition-driven path:
+            // the proposed query language routes editor filetypes but has no grammar/lexer yet,
+            // so its files receive no analysis until descriptions exist.
+            let (Some(grammar), Some(lexer)) = (&config.grammar, &config.lexer) else {
+                continue;
+            };
+            let grammar_path = std::fs::canonicalize(root.join(grammar))?;
+            let lexer_path = std::fs::canonicalize(root.join(lexer))?;
             let grammar_source = std::fs::read_to_string(&grammar_path)?;
             let lexer_source = std::fs::read_to_string(&lexer_path)?;
             let grammar_uri = uri_for_path(&grammar_path)?;
