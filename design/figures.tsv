@@ -29,3 +29,7 @@ figure	design/shared-validation.typ	svg-pdf	shared-validation.typ
 figure	design/diagnostic-observations.typ	svg-pdf	diagnostic-observations.typ
 figure	design/authoring-domains.typ	svg-pdf	authoring-domains.typ
 figure	crates/kaleidoscope/tutorial/figures/pyglot-kaleidoscope-pipeline.typ	svg-pdf-png	-
+figure	design/scalar-equivalence.typ	svg-pdf	scalar-equivalence.typ
+figure	design/sequence-frontier.typ	svg-pdf	sequence-frontier.typ
+figure	design/scanner-construction-comparison.typ	svg-pdf	scanner-construction-comparison.typ
+figure	design/diagnostic-deployment.typ	svg-pdf	diagnostic-deployment.typ
