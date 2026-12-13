@@ -63,8 +63,9 @@ use crate::query_editor::{QueryToken, QueryTokenKind};
 /// validate a caller-supplied map before each unchecked computation.
 ///
 /// The retained runs are not exposed even read-only: a coordinate question is answered by
-/// `original_offset`, `stripped_offset` or `original_spans`, and handing out the
-/// raw pieces would re-export the endpoint arithmetic this type exists to prevent.
+/// `original_offset`, `stripped_offset`, `original_spans` or `original_anchor`, and
+/// handing out the raw pieces would re-export the endpoint arithmetic this type exists to
+/// prevent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueryFileSource {
     /// Exact original-file text, kept so every exposed coordinate stays checkable: boundary
@@ -257,9 +258,10 @@ impl QueryFileSource {
     /// A zero-width range converts to an empty list: a point has no bytes to copy, and a point at
     /// a removed comment has no single original position to report — the side read from the content
     /// before it and the side read from the content after it differ by exactly the comment's byte
-    /// length. Inventing one image would hide the only case where the choice matters, so the
-    /// consumer's affinity stays the consumer's decision. A point inside a retained run has one
-    /// image, available from [`QueryFileSource::original_offset`]. `None` is returned only for
+    /// length. Inventing one image here would hide the only case where the choice matters, so
+    /// the pair is reported by [`QueryFileSource::original_anchor`] instead; a point inside a
+    /// retained run has one image and can also be read from
+    /// [`QueryFileSource::original_offset`] directly. `None` is returned only for
     /// invalid input — `start > end`, or `end` past the stripped text's length. The empty and
     /// comment-only files accept `[0, 0)` by the same convention as
     /// [`QueryFileSource::original_offset`].
@@ -285,6 +287,60 @@ impl QueryFileSource {
         Some(converted)
     }
 
+    /// Original-file position of one zero-width point in stripped coordinates, the companion of
+    /// the empty-list answer [`QueryFileSource::original_spans`] gives for `p..p`.
+    ///
+    /// The pair makes the consumer's affinity explicit instead of inheriting a bias chosen inside
+    /// the adapter. Each side is the original position of the point taken from one side of the
+    /// stripped text:
+    ///
+    /// * `left` is where the point falls when read as the position *after* the preceding stripped
+    ///   byte — the end of that byte's retained run, or `0` at the start of the text.
+    /// * `right` is where the point falls when read as the position *of* the following stripped
+    ///   byte — the start of its retained run, or the file's own length at end-of-text.
+    ///
+    /// The two are equal exactly when both sides are the same retained run, and there the anchor
+    /// agrees with [`QueryFileSource::original_offset`]. They differ where a removed comment
+    /// occupies the position itself, and only there: the pair's gap is then precisely the byte
+    /// length of that comment, `left` is where it starts and `right` where it ends. A comment's
+    /// terminating line ending is retained byte for byte (CR, LF, or both bytes of CRLF) as the
+    /// start of the following run, so mid-file a comment is ambiguous only at its opening side; a
+    /// comment with no preceding retained byte, or no following one, is ambiguous at that missing
+    /// side too. Stripped coordinates cannot
+    /// denote a position inside a comment, so those are all the ambiguous points, and
+    /// `left <= right` holds always. Like span conversion, this is raw-byte: for a point on a
+    /// character boundary both positions are character boundaries of
+    /// [`QueryFileSource::source()`] (retained runs start and end at comment edges, which fall on
+    /// boundaries because `#` is one byte), and an unaligned point yields unaligned positions.
+    /// `None` marks a point past the stripped text's end, the same invalid input
+    /// `original_offset` refuses.
+    pub fn original_anchor(&self, stripped: usize) -> Option<QueryFileAnchor> {
+        if stripped > self.text.len() {
+            return None;
+        }
+        // Original position of the byte itself. The retained runs tile the stripped text without
+        // gaps and overlaps — `from_file_text` is the only way to build a snapshot, so that is
+        // true of every one — which makes the fallback below unreachable for a real snapshot.
+        let image_of_byte = |byte: usize| -> usize {
+            self.retained
+                .iter()
+                .find(|(_, kept)| kept.start <= byte && byte < kept.end)
+                .map_or(0, |(original, kept)| original.start + (byte - kept.start))
+        };
+        Some(QueryFileAnchor {
+            left: if stripped == 0 {
+                0
+            } else {
+                image_of_byte(stripped - 1) + 1
+            },
+            right: if stripped == self.text.len() {
+                self.source.len()
+            } else {
+                image_of_byte(stripped)
+            },
+        })
+    }
+
     /// Comment tokens in original-file coordinates for the file-dialect token view. The
     /// raw-syntax analyzer never emits `Comment` tokens; file consumers derive them from the
     /// recorded comment spans so comment regions can be styled without parentheses inside
@@ -298,6 +354,21 @@ impl QueryFileSource {
             })
             .collect()
     }
+}
+
+/// Original-file position of a zero-width point, as the pair of offsets a consumer may choose
+/// between ([`QueryFileSource::original_anchor`]).
+///
+/// The two sides agree at every point that falls inside a retained run and differ by exactly one
+/// removed comment where the point sits at a comment, which is the only case where placing a
+/// zero-width editor range needs an affinity. Carrying the pair rather than one number keeps that
+/// choice visible at the type instead of resolving it through an unspecified bias in the adapter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueryFileAnchor {
+    /// Original position of the point read from the content before it.
+    pub left: usize,
+    /// Original position of the point read from the content after it.
+    pub right: usize,
 }
 
 #[cfg(test)]
@@ -489,6 +560,10 @@ mod tests {
         }
     }
 
+    fn anchor(left: usize, right: usize) -> QueryFileAnchor {
+        QueryFileAnchor { left, right }
+    }
+
     fn reconstructed<'a>(source: &'a str, spans: &[ByteSpan]) -> Vec<u8> {
         let mut bytes = Vec::new();
         for s in spans {
@@ -602,6 +677,52 @@ mod tests {
     }
 
     #[test]
+    fn zero_width_anchor_names_the_comment_side_it_chooses() {
+        // "(A)# c\n": the comment is [3, 6) and the retained runs are (0, 3) and (6, 7).
+        let adapted = QueryFileSource::from_file_text("(A)# c\n");
+        assert_eq!(adapted.original_anchor(0), Some(anchor(0, 0)));
+        assert_eq!(adapted.original_anchor(2), Some(anchor(2, 2)));
+        // The point between ')' and the retained LF is the comment itself: left is where the
+        // comment starts, right is where it ends, and the gap is precisely its bytes.
+        assert_eq!(adapted.original_anchor(3), Some(anchor(3, 6)));
+        assert_eq!(&adapted.source()[3..6], "# c");
+        // End-of-text after a retained byte agrees on both sides, with `original_offset` too.
+        assert_eq!(adapted.original_anchor(4), Some(anchor(7, 7)));
+        assert_eq!(adapted.original_offset(4), Some(7));
+
+        // A comment with no following content is the ambiguous point at end-of-text instead, and
+        // `original_offset` — a single right-anchored number — silently picks the one side.
+        let trailing = QueryFileSource::from_file_text("(A) # mid");
+        assert_eq!(trailing.text, "(A) ");
+        assert_eq!(trailing.original_anchor(4), Some(anchor(4, 9)));
+        assert_eq!(trailing.original_offset(4), Some(4));
+
+        // A comment with no preceding content is ambiguous at the start of the text.
+        let leading = QueryFileSource::from_file_text("# λ\n(Ω)");
+        assert_eq!(leading.text, "\n(Ω)");
+        assert_eq!(leading.original_anchor(0), Some(anchor(0, 4)));
+        assert_eq!(leading.original_anchor(1), Some(anchor(5, 5)));
+
+        // CRLF: both line-ending bytes are retained as the start of the following run, so the
+        // ambiguity is only at the comment's opening side and the gap is still exactly `# c`.
+        let crlf = QueryFileSource::from_file_text("(A)# c\r\n(B)");
+        assert_eq!(crlf.text, "(A)\r\n(B)");
+        assert_eq!(crlf.original_anchor(3), Some(anchor(3, 6)));
+        assert_eq!(crlf.original_anchor(4), Some(anchor(7, 7)));
+        assert_eq!(crlf.original_offset(4), Some(7));
+
+        // Nothing retained: the file itself bounds the only point it has.
+        let only = QueryFileSource::from_file_text("# nothing");
+        assert_eq!(only.original_anchor(0), Some(anchor(0, 9)));
+        assert_eq!(
+            QueryFileSource::from_file_text("").original_anchor(0),
+            Some(anchor(0, 0))
+        );
+        // A point past the stripped text is refused, not clamped.
+        assert_eq!(adapted.original_anchor(5), None);
+    }
+
+    #[test]
     fn randomized_span_conversion_reconstructs_copied_bytes() {
         // Same alphabet and length range as the Python oracle: multi-byte scalars, both line
         // endings, comment openers and closers, so gaps, merges and boundaries all occur.
@@ -609,6 +730,7 @@ mod tests {
         let mut rng = Lcg(43);
         let mut widened_across_comments = 0;
         let mut aligned_ranges = 0;
+        let mut anchors_at_comments = 0;
         for _ in 0..2000 {
             let len = 1 + rng.below(79);
             let source: String = (0..len)
@@ -641,6 +763,37 @@ mod tests {
                 }
                 aligned_ranges += 1;
             }
+            // The zero-width anchor pair either agrees, and then it is `original_offset`, or it
+            // bounds exactly the removed comment the point sits at — never a partial comment,
+            // never a span of retained text.
+            let point = rng.below(adapted.text.len() + 1);
+            let anchor = adapted
+                .original_anchor(point)
+                .expect("a point inside the text");
+            assert!(anchor.left <= anchor.right && anchor.right <= source.len());
+            if adapted.text.is_char_boundary(point) {
+                for offset in [anchor.left, anchor.right] {
+                    assert!(
+                        source.is_char_boundary(offset),
+                        "aligned point {point} anchored at {offset} of {source:?}"
+                    );
+                }
+                if anchor.left < anchor.right {
+                    assert!(
+                        adapted.comments().iter().any(|comment| {
+                            comment.start == anchor.left && comment.end == anchor.right
+                        }),
+                        "anchor {anchor:?} at point {point} bounds no comment of {adapted:?}"
+                    );
+                    anchors_at_comments += 1;
+                } else if point < adapted.text.len() {
+                    assert_eq!(
+                        Some(anchor.left),
+                        adapted.original_offset(point),
+                        "agreeing anchor at point {point} disagrees with `original_offset`"
+                    );
+                }
+            }
             // The endpoint mapping is only valid when the range crosses no removed run;
             // the corpus must actually contain such ranges, or this differential would not
             // exercise the contract at all.
@@ -661,9 +814,9 @@ mod tests {
             "the random corpus never crossed a removed run; the discriminator is vacuous"
         );
         assert!(
-            aligned_ranges > 0,
-            "the random corpus produced no aligned range; the alignment invariant was \
-             never exercised"
+            aligned_ranges > 0 && anchors_at_comments > 0,
+            "the random corpus produced no aligned range ({aligned_ranges}) and no anchor at a \
+             comment ({anchors_at_comments}); neither new invariant was exercised"
         );
     }
 }
