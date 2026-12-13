@@ -113,6 +113,14 @@ every promotion. These rules apply independently of any external workflow config
 - Extract, improve and consolidate useful portions of existing work.
   Extend canonical implementations and documentation rather than
   creating competing versions.
+- Do not confuse redundant production implementations with independent
+  verification implementations. Handwritten oracles (for example the
+  handwritten meta-lexer kept independent of the generated front end),
+  generated-versus-handwritten differential pairs and reference fallback
+  paths are evidence, not duplication; before consolidating implementations,
+  assess which semantics and failure modes the independent counterpart
+  actually verifies, and never make an oracle depend on the implementation
+  it verifies merely to remove apparent duplication.
 
 ### Feature completion, documentation and discoverability
 
