@@ -880,11 +880,15 @@ fn persistent_server_handles_multiple_languages_and_live_edits() {
 // analyzed coordinates in either would name a position it can be shown to be wrong about. The
 // remaining documents pin the surface and the refusal policy.
 //
-// No structural schema is associated with query buffers through the server's per-language schema
-// association — the manifest entry has no description to compile — so the owner receives `None`
-// and the two consequences are pinned below as policy, not accident: schema-phase diagnostics
-// are suppressed at the owner, and kind candidates are limited to the schema-independent category
-// prefixes.
+// No structural schema is associated with query buffers through the shipped manifest — the
+// `pyglot-query` entry has no description to compile and declares no `schema_target`, so the
+// owner receives `None` and the two consequences are pinned below as policy, not accident:
+// schema-phase diagnostics are suppressed at the owner, and kind candidates are limited to the
+// schema-independent category prefixes. The manifest-side association that changes this — an
+// entry's optional `schema_target` naming another declared language whose compiled schema then
+// validates `.pgq` buffers — is pinned by the association tests at the end of this file against
+// generated manifests; the shipped catalog sets no target because no single catalog language is
+// the right schema for every query buffer.
 
 /// One server on the shipped manifest, initialized with utf-16 columns.
 struct QueryServer {
@@ -895,16 +899,18 @@ struct QueryServer {
 
 impl QueryServer {
     fn start() -> Self {
+        Self::start_on("crates/pyglot-lab/languages.json")
+    }
+
+    /// One server on an arbitrary `--manifest` argument, resolved against the workspace root the
+    /// way the server itself resolves it. Association tests run a generated manifest through
+    /// this; `start()` pins the shipped catalog on the same path.
+    fn start_on(manifest: &str) -> Self {
         let root = workspace_root();
         let binary =
             std::env::var("CARGO_BIN_EXE_pyglot-lsp").expect("Cargo provides the LSP binary");
         let child = Command::new(binary)
-            .args([
-                "--root",
-                root.to_str().unwrap(),
-                "--manifest",
-                "crates/pyglot-lab/languages.json",
-            ])
+            .args(["--root", root.to_str().unwrap(), "--manifest", manifest])
             .current_dir(&root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -966,6 +972,34 @@ impl QueryServer {
             message.get("id") == Some(&json!(id))
         })["result"]
             .clone()
+    }
+
+    /// Consume messages until `sentinel` matches, collecting the URI of every
+    /// `publishDiagnostics` notification seen on the way. An *absence* assertion cannot go
+    /// through `published`: that helper discards everything it does not match, so the very
+    /// unexpected publish that would prove spurious churn is exactly what it throws away.
+    /// The sentinel is a request response, and the server handles messages in order, so once
+    /// the response is on the stream every notification the preceding events produced —
+    /// including a query-buffer refresh, had there been one — has already been observed.
+    fn published_uris_until(&mut self, sentinel: impl Fn(&Value) -> bool) -> Vec<String> {
+        let mut uris = Vec::new();
+        loop {
+            let message = self
+                .messages
+                .recv_timeout(Duration::from_secs(30))
+                .expect("timed out waiting for the sentinel message");
+            if message["method"] == json!("textDocument/publishDiagnostics") {
+                uris.push(
+                    message["params"]["uri"]
+                        .as_str()
+                        .expect("publishDiagnostics names its document")
+                        .to_owned(),
+                );
+            }
+            if sentinel(&message) {
+                return uris;
+            }
+        }
     }
 
     /// Completion items for a file position. Every answer is a list, including a refusal's.
@@ -1441,5 +1475,388 @@ fn pgq_size_limit_counts_analyzed_bytes_and_refuses_completion_past_it() {
     for buffer in [oversized_buffer, control_buffer] {
         let _ = std::fs::remove_file(buffer);
     }
+    server.shutdown();
+}
+
+/// One generated association-test manifest, written under the ignored `target/` directory the
+/// way the C# protocol tests write their temporary manifests (pid-suffixed, so concurrent
+/// checkouts cannot collide). It declares the repository's real JSON grammar plus a
+/// description-less `pyglot-query` entry routed to `.pgq`; `schema_target` is added to that
+/// entry only when `target` is `Some`, which makes the association tests discriminating on the
+/// field itself rather than on any other difference between the manifests.
+fn temp_schema_manifest(name: &str, target: Option<&str>) -> String {
+    let root = workspace_root();
+    let manifest_relative = format!("target/pgq-schema-{name}-{}.json", std::process::id());
+    std::fs::create_dir_all(root.join("target")).unwrap();
+    let query_entry = match target {
+        Some(target) => json!({
+            "id": "pyglot-query",
+            "extensions": ["pgq"],
+            "filetype": "pyglot-query",
+            "schema_target": target
+        }),
+        None => json!({
+            "id": "pyglot-query",
+            "extensions": ["pgq"],
+            "filetype": "pyglot-query"
+        }),
+    };
+    std::fs::write(
+        root.join(&manifest_relative),
+        serde_json::to_vec(&json!({
+            "languages": [
+                {
+                    "id": "json",
+                    "extensions": ["json"],
+                    "filetype": "json",
+                    "grammar": "crates/pyglot-lab/grammars/json.pyglot",
+                    "lexer": "crates/pyglot-lab/grammars/json.lex"
+                },
+                query_entry
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    manifest_relative
+}
+
+/// A `schema_target` association makes the target language's structural schema validate `.pgq`
+/// buffers: a kind absent from that schema publishes `unknown_kind` at its own spelling, a kind
+/// the schema carries publishes nothing, kind completion draws its candidates from the schema
+/// instead of only offering the schema-independent category prefixes, and edits to the target's
+/// grammar re-publish the associated buffer with the cache's last-good discipline (no schema on
+/// a rejected definition, schema again on exact-source restoration).
+#[test]
+fn pgq_schema_target_association_publishes_unknown_kind() {
+    let _test_guard = LSP_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let manifest = temp_schema_manifest("fire", Some("json"));
+    let mut server = QueryServer::start_on(&manifest);
+    let buffer = temp_buffer("assoc");
+    let text = "(component:NoSuchKind)\n";
+    let uri = server.open(&buffer, text);
+
+    let params = server.published(&uri, 1);
+    let diagnostics = params["diagnostics"].as_array().unwrap();
+    assert_eq!(
+        diagnostics.len(),
+        1,
+        "the target schema is associated, so the unresolved kind is diagnosed, not suppressed: \
+         {diagnostics:?}"
+    );
+    let diagnostic = &diagnostics[0];
+    assert_eq!(diagnostic["code"], json!("unknown_kind"));
+    assert_eq!(
+        diagnostic["message"],
+        json!(
+            "unknown node kind \"NoSuchKind\" in this grammar schema (expected a component kind)"
+        ),
+        "the schema-phase message states the grammar-relative claim the association made sound"
+    );
+    assert_eq!(
+        diagnostic["severity"],
+        json!(1),
+        "a kind the target grammar cannot resolve is a rejection the strict compiler would confirm"
+    );
+    assert_eq!(diagnostic["source"], json!("Pyglot query file"));
+    assert_eq!(
+        text_in_range(text, &diagnostic["range"]),
+        "NoSuchKind",
+        "the range is the unresolved spelling itself, not the pattern or the category prefix"
+    );
+
+    // Kind completion now draws from the target schema: the typed name `Object` completes to the
+    // JSON grammar's `Object` component, where the unassociated document offers nothing at an
+    // explicit category. `Object` is itself schema-valid, so this buffer also proves the
+    // association accepts kinds its schema carries: without that, the firing above could be
+    // explained by "a schema is present, everything fires".
+    let kind_text = "(component:Object)\n";
+    let kind_buffer = temp_buffer("assockind");
+    let kind_uri = server.open(&kind_buffer, kind_text);
+    assert_eq!(
+        server.published(&kind_uri, 1)["diagnostics"],
+        json!([]),
+        "a kind the target schema carries is not diagnosed"
+    );
+    let items = server.completions(80, &kind_uri, &json!({ "line": 0, "character": 17 }));
+    let labels = items
+        .iter()
+        .map(|item| item["label"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        labels,
+        vec!["Object"],
+        "the candidates are the schema's component kinds filtered by the typed prefix"
+    );
+    assert_eq!(
+        items[0]["textEdit"]["newText"],
+        json!("Object"),
+        "under an explicit category the candidate inserts the bare kind name"
+    );
+
+    // The same association accepts what its schema carries on the diagnosed buffer too.
+    server.change(&uri, 2, "(component:Member)\n");
+    assert_eq!(
+        server.published(&uri, 2)["diagnostics"],
+        json!([]),
+        "a kind the target schema carries is not diagnosed"
+    );
+
+    // The association makes the target language's definition a dependency of the query buffer,
+    // with the cache's full last-good discipline: opening the target's grammar re-publishes the
+    // associated buffer; a rejected definition exposes no last-good schema, so the unknown-kind
+    // claim becomes undefined (suppressed) rather than judged against the previous plan; and
+    // restoring the exact source restores the schema and the firing.
+    let grammar_path = workspace_root().join("crates/pyglot-lab/grammars/json.pyglot");
+    let grammar_source = std::fs::read_to_string(&grammar_path).unwrap();
+    let grammar_uri = did_open(
+        &mut server.stdin,
+        &grammar_path,
+        "pyglot",
+        grammar_source.clone(),
+    );
+    assert_eq!(
+        server.published(&uri, 2)["diagnostics"],
+        json!([]),
+        "opening the associated language's grammar refreshes the query buffer, which stays clean \
+         on the accepted definition"
+    );
+    server.change(&uri, 3, "(component:NoSuchKind)\n");
+    let firing = server.published(&uri, 3);
+    assert_eq!(firing["diagnostics"].as_array().unwrap().len(), 1);
+    did_change(
+        &mut server.stdin,
+        &grammar_uri,
+        2,
+        &format!("{grammar_source}\nBroken = MissingTerminal\n"),
+    );
+    assert_eq!(
+        server.published(&uri, 3)["diagnostics"],
+        json!([]),
+        "an invalid definition exposes no last-good schema: the association resolves to absence, \
+         not to the previously prepared plan"
+    );
+    did_change(&mut server.stdin, &grammar_uri, 3, &grammar_source);
+    let refired = server.published(&uri, 3);
+    assert_eq!(
+        refired["diagnostics"].as_array().unwrap().len(),
+        1,
+        "the exact-source restoration restores the schema and the kind claim with it"
+    );
+    assert_eq!(refired["diagnostics"][0]["code"], json!("unknown_kind"));
+
+    for buffer in [buffer, kind_buffer] {
+        let _ = std::fs::remove_file(buffer);
+    }
+    server.shutdown();
+}
+
+/// The field boundary itself: the same manifest without `schema_target` keeps the association
+/// absent, so the identical unknown-kind document publishes nothing and completion offers no
+/// schema kind names — the owner-suppressed `None` contract, now pinned as a consequence of the
+/// field's absence rather than of the manifest's shape.
+#[test]
+fn pgq_absent_schema_target_keeps_schema_phase_diagnostics_suppressed() {
+    let _test_guard = LSP_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let manifest = temp_schema_manifest("absent", None);
+    let mut server = QueryServer::start_on(&manifest);
+    let buffer = temp_buffer("noassoc");
+    let text = "(component:NoSuchKind)\n";
+    let uri = server.open(&buffer, text);
+
+    assert_eq!(
+        server.published(&uri, 1)["diagnostics"],
+        json!([]),
+        "a compiled JSON entry is present in the manifest but not referenced: with no \
+         `schema_target` no grammar is associated and the unknown kind is undefined, not false"
+    );
+
+    // Same cursor the association test completes at: an explicit category with no schema draws
+    // candidates from nothing, so the answer is the empty list, not a prefix guess.
+    let kind_text = "(component:Object)\n";
+    let kind_buffer = temp_buffer("noassockind");
+    let kind_uri = server.open(&kind_buffer, kind_text);
+    let items = server.completions(81, &kind_uri, &json!({ "line": 0, "character": 17 }));
+    assert!(
+        items.is_empty(),
+        "without an association, kind completion proposes no names: {items:?}"
+    );
+
+    for buffer in [buffer, kind_buffer] {
+        let _ = std::fs::remove_file(buffer);
+    }
+    server.shutdown();
+}
+
+/// An unknown `schema_target` id is a manifest defect, not a runtime state: startup stops before
+/// the protocol begins with the existing manifest-error path, naming both the carrying entry and
+/// the unknown target. It is not silently dropped into schema absence — a typo must not look
+/// like the honest unassociated state.
+#[test]
+fn pgq_unknown_schema_target_stops_startup_with_a_named_diagnostic() {
+    let _test_guard = LSP_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let manifest = temp_schema_manifest("unknown", Some("nosuchlanguage"));
+    let root = workspace_root();
+    let binary = std::env::var("CARGO_BIN_EXE_pyglot-lsp").expect("Cargo provides the LSP binary");
+    let mut child = Command::new(binary)
+        .args(["--root", root.to_str().unwrap(), "--manifest", &manifest])
+        .current_dir(&root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start the server on the rejected manifest");
+    // Closing stdin bounds the wait deterministically: a manifest the server wrongly accepts
+    // reaches `initialize_start`, sees the closed pipe instead of an `initialize` request, and
+    // exits with an initialize failure whose stderr lacks the schema_target wording — so the
+    // assertion below still fails rather than hanging on a server waiting for input.
+    drop(child.stdin.take());
+    let output = child
+        .wait_with_output()
+        .expect("run the server on the rejected manifest");
+    assert!(
+        !output.status.success(),
+        "a manifest with an unknown schema_target must stop startup"
+    );
+    let stderr = String::from_utf8(output.stderr).expect("startup diagnostics are UTF-8");
+    assert!(
+        stderr.contains("pyglot-query")
+            && stderr.contains("schema_target")
+            && stderr.contains("nosuchlanguage"),
+        "the startup failure names the carrying entry and the unknown target: {stderr}"
+    );
+}
+
+/// A `schema_target` naming a declared language that never enters the definition cache — the
+/// C# frontend entry owns a frontend, not a compiled plan — resolves to schema absence exactly
+/// like an absent field: nothing is fabricated, no compile is triggered for the target, and the
+/// owner keeps suppressing schema-phase diagnostics. "Configured but not compiled" and "absent"
+/// share the `None` contract; only an unknown id is a startup defect.
+#[test]
+fn pgq_schema_target_without_compiled_schema_behaves_as_absence() {
+    let _test_guard = LSP_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let root = workspace_root();
+    let manifest_relative = format!("target/pgq-schema-dead-{}.json", std::process::id());
+    std::fs::create_dir_all(root.join("target")).unwrap();
+    std::fs::write(
+        root.join(&manifest_relative),
+        serde_json::to_vec(&json!({
+            "languages": [
+                {
+                    "id": "json",
+                    "extensions": ["json"],
+                    "filetype": "json",
+                    "grammar": "crates/pyglot-lab/grammars/json.pyglot",
+                    "lexer": "crates/pyglot-lab/grammars/json.lex"
+                },
+                {
+                    "id": "pyglot-query",
+                    "extensions": ["pgq"],
+                    "filetype": "pyglot-query",
+                    "schema_target": "csharp"
+                }
+            ],
+            "csharp": { "extensions": ["cs"], "language_version": null }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut server = QueryServer::start_on(&manifest_relative);
+    let buffer = temp_buffer("deadtarget");
+    let text = "(component:NoSuchKind)\n";
+    let uri = server.open(&buffer, text);
+
+    assert_eq!(
+        server.published(&uri, 1)["diagnostics"],
+        json!([]),
+        "a declared target without a compiled schema associates nothing; the unknown kind stays \
+         undefined, not false"
+    );
+    let _ = std::fs::remove_file(buffer);
+    server.shutdown();
+}
+
+/// The association filter is a churn promise, not just a correctness one: a grammar event
+/// re-publishes only the query buffers whose manifest association points at it. An open
+/// `.pgq` buffer with no `schema_target` must see no `publishDiagnostics` at all when an
+/// unrelated grammar is opened or edited — its schema answer is absence whatever that
+/// grammar compiles to, so a refresh would churn a publish without adding information.
+/// The absence is asserted on the message stream (a response sentinel bounds each window
+/// because the server handles messages in order), and the same window is required to
+/// contain the grammar document's own publish so the window cannot pass vacuously.
+#[test]
+fn pgq_grammar_event_republishes_only_associated_query_buffers() {
+    let _test_guard = LSP_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let manifest = temp_schema_manifest("churn", None);
+    let mut server = QueryServer::start_on(&manifest);
+    let buffer = temp_buffer("churn");
+    let uri = server.open(&buffer, "(component:NoSuchKind)\n");
+    assert_eq!(server.published(&uri, 1)["diagnostics"], json!([]));
+
+    let grammar_path = workspace_root().join("crates/pyglot-lab/grammars/json.pyglot");
+    let grammar_source = std::fs::read_to_string(&grammar_path).unwrap();
+    let grammar_uri = did_open(
+        &mut server.stdin,
+        &grammar_path,
+        "pyglot",
+        grammar_source.clone(),
+    );
+    request(
+        &mut server.stdin,
+        997,
+        "textDocument/completion",
+        json!({
+            "textDocument": { "uri": grammar_uri },
+            "position": { "line": 0, "character": 0 }
+        }),
+    );
+    let on_open = server.published_uris_until(|message| message.get("id") == Some(&json!(997)));
+    assert!(
+        on_open.contains(&grammar_uri),
+        "the grammar's own open published, so the absence window below is real: {on_open:?}"
+    );
+    assert!(
+        !on_open.contains(&uri),
+        "a buffer without a schema_target holds no dependency on this grammar; refreshing it \
+         would churn publishes whose content cannot change: {on_open:?}"
+    );
+
+    did_change(
+        &mut server.stdin,
+        &grammar_uri,
+        2,
+        &format!("{grammar_source}\nBroken = MissingTerminal\n"),
+    );
+    request(
+        &mut server.stdin,
+        996,
+        "textDocument/completion",
+        json!({
+            "textDocument": { "uri": grammar_uri },
+            "position": { "line": 0, "character": 0 }
+        }),
+    );
+    let on_change = server.published_uris_until(|message| message.get("id") == Some(&json!(996)));
+    assert!(
+        on_change.contains(&grammar_uri),
+        "the rejected definition published for the grammar document itself: {on_change:?}"
+    );
+    assert!(
+        !on_change.contains(&uri),
+        "a grammar edit reaches only associated query buffers; this one declares no target: \
+         {on_change:?}"
+    );
+
+    let _ = std::fs::remove_file(buffer);
     server.shutdown();
 }

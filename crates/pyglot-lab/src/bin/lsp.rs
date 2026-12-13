@@ -155,6 +155,21 @@ struct LanguageConfig {
     example: Option<String>,
     #[serde(default)]
     highlights: HighlightConfiguration,
+    /// Optional cross-language schema reference: the id of another declared manifest language
+    /// whose structural schema validates this entry's query buffers. Core's authored-role
+    /// machinery is intra-grammar child-position naming, not a cross-language reference, so
+    /// this manifest field is the only way to express "this query entry validates against
+    /// language X". It is consumed only by [`Workspace::query_schema`]; absent means no
+    /// cross-reference and today's own-id lookup, which is `None` for the description-less
+    /// query entry (the owner then suppresses schema-phase diagnostics). Resolution is one
+    /// hop: a self-referential or cyclic `schema_target` is accepted and inert, because the
+    /// target's own `schema_target` is never followed. The target must name a
+    /// declared language id — an unknown id stops startup in [`Workspace::load`] with the
+    /// target named in the error, the same failure path as duplicate ids and extensions. A
+    /// declared target whose language has no compiled schema yet (a description-less entry such
+    /// as the C# frontend, or a definition that has not compiled) resolves to absence like an
+    /// absent reference: nothing is fabricated and nothing is eagerly compiled.
+    schema_target: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -235,6 +250,27 @@ impl Workspace {
             for extension in &config.extensions {
                 if !extensions.insert(extension.clone()) {
                     return Err(format!("duplicate input extension {extension:?}").into());
+                }
+            }
+        }
+        // `ids` now holds every declared language id (the `languages` entries plus the reserved
+        // C# id when that section is present), so a `schema_target` reference is checked against
+        // the complete declaration set. An unknown reference is a manifest defect, not a runtime
+        // state: like the duplicate-id and duplicate-extension checks above it stops startup
+        // before any capability is advertised, and the error names both sides so the operator
+        // sees which entry carries the broken reference. A *declared* target that has no
+        // compiled schema is deliberately not rejected here — that is a transient or structural
+        // property of the target (an entry without a description never compiles; an invalid
+        // definition may compile later), and `query_schema` resolves it to schema absence, the
+        // same owner-suppressed contract as no reference at all.
+        for config in &manifest.languages {
+            if let Some(target) = &config.schema_target {
+                if !ids.contains(target) {
+                    return Err(format!(
+                        "language {:?} declares schema_target {target:?}, which is not a declared language id",
+                        config.id
+                    )
+                    .into());
                 }
             }
         }
@@ -446,6 +482,7 @@ impl Workspace {
                 self.analyze_description(&key);
                 self.rebuild_symbol_index(&language);
                 self.reanalyze_open_targets(&language, connection)?;
+                self.reanalyze_open_query_dependents(&language, connection)?;
                 self.reanalyze_open_descriptions(&language, connection)?;
                 self.publish_configuration(&language, &report, connection)?;
                 self.refresh_semantic_tokens(connection)?;
@@ -487,6 +524,7 @@ impl Workspace {
             };
             self.rebuild_symbol_index(&language);
             self.reanalyze_open_targets(&language, connection)?;
+            self.reanalyze_open_query_dependents(&language, connection)?;
             self.reanalyze_open_descriptions(&language, connection)?;
             self.publish_configuration(&language, &report, connection)?;
             self.refresh_semantic_tokens(connection)?;
@@ -650,6 +688,34 @@ impl Workspace {
         Ok(())
     }
 
+    /// Re-publish open query buffers whose manifest association points at a language whose
+    /// definition just changed. A `schema_target` makes that language's schema a definition
+    /// dependency of the query buffer exactly as it is for a target document of that language:
+    /// leaving the buffer alone would keep published `unknown_kind` diagnostics claiming a
+    /// schema the author has just replaced, and the next refresh would arrive only at the
+    /// query buffer's own next edit. Query buffers without an association pointing here are
+    /// skipped: their schema answer is absence whatever this language compiles to, so
+    /// re-analyzing them would churn publishes without adding information.
+    fn reanalyze_open_query_dependents(
+        &mut self,
+        language_id: &str,
+        connection: &Connection,
+    ) -> Result<(), Box<dyn Error>> {
+        let dependents = self
+            .documents
+            .iter()
+            .filter(|(_, document)| {
+                document.role == DocumentRole::Query
+                    && self.schema_target_for(&document.language) == Some(language_id)
+            })
+            .map(|(key, _)| key.clone())
+            .collect::<Vec<_>>();
+        for key in dependents {
+            self.analyze_query_document(&key, connection)?;
+        }
+        Ok(())
+    }
+
     fn description_language_for_role(&self, role: DocumentRole) -> Option<&str> {
         let language = match role {
             DocumentRole::Grammar => &self.description_languages.grammar,
@@ -795,26 +861,57 @@ impl Workspace {
         Ok(())
     }
 
-    /// The structural schema a query document is analyzed against, taken through the server's
-    /// existing schema association: a document is analyzed with the structural schema of the
-    /// language it routes to, which is the last-good schema the definition cache prepared for
-    /// that language (`DefinitionCache::structural_schema`, populated from its compiled plan).
+    /// The structural schema a query document is analyzed against, resolved through the
+    /// manifest-side cross-language association.
     ///
-    /// No query buffer has an associated schema yet. The manifest's `pyglot-query` entry carries
-    /// no authored description, so nothing ever configures that id and the lookup returns `None`;
-    /// the owner (`QueryEditor`) suppresses schema-phase diagnostics at absence (undefined, not
-    /// false) and completion proposes no kind names. Deciding *which* grammar a query file targets
-    /// (a header, a project setting, the active target buffer) is role-aware schema selection and
-    /// lives outside this server; this method is the single place that association grows into.
-    /// The existing authored-role machinery (`core/src/roles.rs`, `core/src/grammar_source/roles.rs`)
-    /// is intra-grammar child-position naming, not a cross-language schema reference; the manifest's
-    /// `LanguageConfig` has no target field. Expressing "this query entry validates against language
-    /// X" requires a manifest-side cross-reference (e.g. `schema_target`) that does not exist today.
+    /// The routed entry's optional [`LanguageConfig::schema_target`] names another declared
+    /// manifest language; the schema is that language's entry in the definition cache
+    /// (`DefinitionCache::structural_schema`, which prepares the schema lazily from the
+    /// language's last-good compiled plan on first request and returns `None` when that
+    /// language has no compiled plan — an unknown id never reaches this point because
+    /// [`Workspace::load`] rejects unknown references at startup). With no `schema_target`,
+    /// the entry's own id is looked up, which is the pre-association behavior: `None` for the
+    /// shipped `pyglot-query` entry, because it carries no authored description and the cache
+    /// never holds a plan for it.
+    ///
+    /// Every `None` result means no grammar is associated — undefined, not false — and the
+    /// owner (`QueryEditor`) suppresses schema-phase diagnostics and kind-name completion
+    /// accordingly. That includes a configured target whose language has no compiled schema:
+    /// a description-less entry such as the C# frontend never enters the cache, and an invalid
+    /// definition intentionally exposes no last-good schema. This method never fabricates a
+    /// schema and never triggers a compile itself; the cache's existing lazy preparation is
+    /// the only compile trigger. Deciding which schema an individual buffer targets beyond the
+    /// manifest association (a header, the active target buffer) stays role-aware schema
+    /// selection outside this server; the association this method follows is per manifest
+    /// entry, and the shipped manifest intentionally sets none (no single catalog language is
+    /// the right schema for every `.pgq` buffer).
     ///
     /// The schema is cloned out per analysis rather than cached in the workspace so a definition
-    /// edit that replaces the last-good schema shows up in the next query analysis.
+    /// edit that replaces the last-good schema shows up in the next query analysis — and a
+    /// description edit of the *referenced* language re-publishes associated query buffers
+    /// through [`Workspace::reanalyze_open_query_dependents`] instead of waiting for the query
+    /// buffer's own next edit.
     fn query_schema(&mut self, language: &str) -> Option<StructuralSchema> {
-        self.cache.structural_schema(language).cloned()
+        let target = self.schema_target_for(language).map(str::to_owned);
+        self.cache
+            .structural_schema(target.as_deref().unwrap_or(language))
+            .cloned()
+    }
+
+    /// The manifest `schema_target` of the entry routed to this document language, if any.
+    /// Both entry collections are searched because routing decides the collection, not the
+    /// reference: the shipped query entry lives in `routing_only`, while an entry that ever
+    /// gains a description moves to `languages` without its reference changing meaning.
+    fn schema_target_for(&self, language: &str) -> Option<&str> {
+        self.languages
+            .get(language)
+            .and_then(|state| state.config.schema_target.as_deref())
+            .or_else(|| {
+                self.routing_only
+                    .iter()
+                    .find(|config| config.id == language)
+                    .and_then(|config| config.schema_target.as_deref())
+            })
     }
 
     /// Analyze one query document through the file-dialect query projection and publish the
