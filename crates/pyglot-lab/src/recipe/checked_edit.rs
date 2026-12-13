@@ -302,6 +302,10 @@ mod tests {
     }
 
     #[test]
+    // The reversed range below is the tested input, and the lint level has to be declared here
+    // rather than at the assertion: attributes on a statement do not reach tokens inside the
+    // expansion of a macro from another crate, which is where `assert_eq!` evaluates its operands.
+    #[allow(clippy::reversed_empty_ranges)]
     fn validation_requires_same_snapshot_exact_bytes_bounds_and_utf8_edges() {
         let snapshot = SourceSnapshot::new("aλz".to_owned());
         let same_bytes_new_snapshot = SourceSnapshot::new("aλz".to_owned());
@@ -328,6 +332,8 @@ mod tests {
             edit(&snapshot, 0..1, b"", "x").validate(&snapshot),
             Err(CheckedEditError::ExpectedLengthMismatch)
         );
+        // A reversed range is the tested input here, not a call-site mistake: validation must
+        // refuse it rather than normalize it.
         assert_eq!(
             edit(&snapshot, 2..1, b"", "x").validate(&snapshot),
             Err(CheckedEditError::ReversedRange)

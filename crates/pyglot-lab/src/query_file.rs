@@ -1066,7 +1066,7 @@ mod tests {
         QueryFileAnchor { left, right }
     }
 
-    fn reconstructed<'a>(source: &'a str, spans: &[ByteSpan]) -> Vec<u8> {
+    fn reconstructed(source: &str, spans: &[ByteSpan]) -> Vec<u8> {
         let mut bytes = Vec::new();
         for s in spans {
             bytes.extend_from_slice(&source.as_bytes()[s.start..s.end]);
@@ -1100,6 +1100,10 @@ mod tests {
     }
 
     #[test]
+    // The reversed range below is the tested input, and the lint level has to be declared here
+    // rather than at the assertion: attributes on a statement do not reach tokens inside the
+    // expansion of a macro from another crate, which is where `assert_eq!` evaluates its operands.
+    #[allow(clippy::reversed_empty_ranges)]
     fn span_conversion_boundaries_and_empty_ranges_follow_the_half_open_contract() {
         let adapted = QueryFileSource::from_file_text("(A)# c\n");
         // Zero-width ranges convert to no spans: anchor bias is consumer policy.
