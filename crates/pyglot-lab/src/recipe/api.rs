@@ -1230,7 +1230,11 @@ impl RecipeRunError {
                 span: None,
                 details: None,
             },
-            ParserBuildError::ResourceLimit { rule } => Self::GrammarBuild {
+            // `..` deliberately: core widens this variant with the resource
+            // dimension, the limit and the saturated observed lower bound.
+            // This arm reports the authored rule only, so it must keep
+            // compiling while the payload grows.
+            ParserBuildError::ResourceLimit { rule, .. } => Self::GrammarBuild {
                 category: GrammarBuildCategory::ResourceLimit,
                 message: format!(
                     "parser plan could not be built: ResourceLimit {{ rule: {rule:?} }}"
