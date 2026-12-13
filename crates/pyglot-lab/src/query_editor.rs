@@ -33,6 +33,7 @@
 use pyglot::structural::{compile_query, validate_query, QueryPattern, StructuralSchema};
 
 use crate::analysis::ByteSpan;
+use crate::query_file::{QueryFileAnalysis, QueryFileSource};
 
 /// The strict compiler's UTF-8 byte limit. Editor tokenization is bounded by the same source limit.
 pub const MAX_QUERY_BYTES: usize = 16_384;
@@ -297,6 +298,32 @@ impl<'schema> QueryEditor<'schema> {
         cursor: usize,
     ) -> Result<QueryCompletion, QueryCompletionError> {
         complete_query(source, cursor, self.schema)
+    }
+
+    /// Analyze one query **file** in the file dialect, returning editor facts in original-file
+    /// coordinates.
+    ///
+    /// This is the whole file-mode surface: [`QueryFileSource`] adapts the bytes (every `#` comment
+    /// is stripped to its terminating line ending, byte-for-byte), the analysis above runs on the
+    /// stripped text, and the result additionally carries merged tokens and diagnostics in
+    /// original-file bytes plus [`QueryFileAnalysis::complete`] for file cursors. `analyze` and
+    /// [`complete_query`] remain the inline surface, where `#` is an ordinary name character and
+    /// the bytes analyzed are the bytes handed in.
+    ///
+    /// The two dialects are not interchangeable, and this entry point does not hide that: `(#) ` is
+    /// valid inline and invalid as a file, `(X) @#` likewise, while `(A)# c\n` is a valid file and
+    /// invalid inline. The mode is always the caller's decision, never inferred from bytes or from
+    /// a file extension; a caller that has already been handed exact query text uses `analyze`.
+    ///
+    /// The bytes the strict compiler may see are the snapshot's stripped text and nothing else —
+    /// the recovered projection is editor data, and its translated spans are derived by retained-run
+    /// intersection, never by mapping two endpoints and keeping the hull.
+    pub fn analyze_file(&self, source: &str) -> QueryFileAnalysis<'schema> {
+        let snapshot = QueryFileSource::from_file_text(source);
+        // Everything below is asked about the stripped bytes: original-file bytes, comment text
+        // included, must never reach the analysis or the compiler.
+        let inline = self.analyze(snapshot.text());
+        QueryFileAnalysis::from_parts(snapshot, self.schema, inline)
     }
 }
 

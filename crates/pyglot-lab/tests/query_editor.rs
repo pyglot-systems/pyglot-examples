@@ -1,9 +1,12 @@
-use pyglot::structural::compile_query;
+use pyglot::structural::{compile_query, StructuralSchema};
 use pyglot_lab::analysis::{ByteSpan, DefinitionCache};
 use pyglot_lab::query_editor::{
-    analyze_query_syntax, ExpectedCategory, QueryBracketSide, QueryCompletionContext,
-    QueryCompletionError, QueryDiagnosticKind, QueryDiagnosticPhase, QueryEditor, QueryField,
-    QueryTokenKind,
+    analyze_query_syntax, complete_query, ExpectedCategory, QueryBracketSide,
+    QueryCompletionContext, QueryCompletionError, QueryDiagnosticKind, QueryDiagnosticPhase,
+    QueryEditor, QueryField, QueryToken, QueryTokenKind,
+};
+use pyglot_lab::query_file::{
+    QueryFileAnchor, QueryFileCompletionError, QueryFileProjectionError, QueryFileSource,
 };
 
 const JSON_GRAMMAR: &str = include_str!("../grammars/json.pyglot");
@@ -573,4 +576,467 @@ fn field_tokens_split_label_and_delimiter_and_recover_on_the_child_node() {
         .iter()
         .any(|token| token.kind == QueryTokenKind::CategoryPrefix
             && token.span == ByteSpan { start: 12, end: 22 }));
+}
+
+/// Schema for the file-dialect tests below: the dialect decides *which* bytes are analyzed, and the
+/// schema decides which kinds exist, so file-mode assertions need both.
+fn json_schema() -> StructuralSchema {
+    let mut cache = DefinitionCache::default();
+    assert!(cache.configure("json", JSON_GRAMMAR, JSON_LEXER).ready);
+    cache
+        .structural_schema("json")
+        .expect("valid current schema")
+        .clone()
+}
+
+fn kinds_and_spans(tokens: &[QueryToken]) -> Vec<(QueryTokenKind, usize, usize)> {
+    tokens
+        .iter()
+        .map(|token| (token.kind, token.span.start, token.span.end))
+        .collect()
+}
+
+/// The merged token list is what a highlighter consumes whole, so it must tile the file: every byte
+/// in exactly one token, spans on character boundaries, no overlap and no gap.
+fn assert_tokens_partition_the_file(source: &str, tokens: &[QueryToken]) {
+    let mut expected_start = 0;
+    for token in tokens {
+        assert_eq!(token.span.start, expected_start, "gap before {token:?}");
+        assert!(
+            token.span.end > token.span.start,
+            "zero-width token {token:?}"
+        );
+        assert!(
+            source.is_char_boundary(token.span.start) && source.is_char_boundary(token.span.end),
+            "token {token:?} is not aligned to a character boundary"
+        );
+        expected_start = token.span.end;
+    }
+    assert_eq!(expected_start, source.len(), "tokens stop short of the end");
+}
+
+/// Maps an inline span through the same retained-run intersection the projection uses, refusing the
+/// hull, so the test oracle is independent of the projection's own bookkeeping.
+fn original_of(file: &QueryFileSource, span: ByteSpan) -> Option<ByteSpan> {
+    if span.start == span.end {
+        return file.original_anchor(span.start).map(|anchor| ByteSpan {
+            start: anchor.left,
+            end: anchor.left,
+        });
+    }
+    file.original_spans(span.start..span.end)
+        .filter(|spans| spans.len() == 1)
+        .map(|mut spans| spans.remove(0))
+}
+
+#[test]
+fn file_dialect_comments_join_the_token_stream_without_widening() {
+    let schema = json_schema();
+    let editor = QueryEditor::new(&schema);
+    let source = "(A)# c\n";
+    let analysis = editor.analyze_file(source);
+
+    assert_eq!(analysis.snapshot().text(), "(A)\n");
+    assert_eq!(
+        kinds_and_spans(&analysis.tokens),
+        vec![
+            (QueryTokenKind::OpenDelimiter, 0, 1),
+            (QueryTokenKind::KindName, 1, 2),
+            // The discriminator: the closing delimiter keeps its own byte. Mapping its two
+            // endpoints instead of intersecting them would report [2, 6) and swallow `# c`.
+            (QueryTokenKind::CloseDelimiter, 2, 3),
+            (QueryTokenKind::Comment, 3, 6),
+            (QueryTokenKind::Whitespace, 6, 7),
+        ]
+    );
+    assert_eq!(
+        analysis.tokens[2].span,
+        ByteSpan { start: 2, end: 3 },
+        "a delimiter before a comment must never widen across it"
+    );
+    assert_tokens_partition_the_file(source, &analysis.tokens);
+
+    // The strict compiler is handed the stripped bytes and nothing else. That the file's own bytes
+    // do not compile is the reason the recovered projection can never be executable input.
+    assert!(analysis.inline().strict_syntax_valid);
+    assert!(compile_query(analysis.snapshot().text()).is_ok());
+    assert!(compile_query(source).is_err());
+}
+
+#[test]
+fn comment_delimiters_are_never_reported_as_delimiters() {
+    let schema = json_schema();
+    let editor = QueryEditor::new(&schema);
+    let source = "()# )(\n";
+    let analysis = editor.analyze_file(source);
+
+    assert_eq!(
+        kinds_and_spans(&analysis.tokens),
+        vec![
+            (QueryTokenKind::OpenDelimiter, 0, 1),
+            (QueryTokenKind::CloseDelimiter, 1, 2),
+            // The `)` and `(` inside the comment are comment bytes: no bracket facts, no delimiter
+            // token, and the real boundary between `)` and `#` is exact.
+            (QueryTokenKind::Comment, 2, 6),
+            (QueryTokenKind::Whitespace, 6, 7),
+        ]
+    );
+    assert_tokens_partition_the_file(source, &analysis.tokens);
+    // Bracket facts stay in the analyzed (stripped) space, where the projection's mapped views are
+    // its tokens and diagnostics; the comment's parentheses are not among them.
+    let closes = analysis
+        .inline()
+        .bracket_facts
+        .iter()
+        .filter(|fact| fact.side == QueryBracketSide::Close)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        closes.iter().map(|fact| fact.span).collect::<Vec<_>>(),
+        vec![ByteSpan { start: 1, end: 2 }],
+        "only the real closing delimiter is a bracket fact"
+    );
+}
+
+#[test]
+fn file_and_inline_dialects_disagree_exactly_where_comments_are() {
+    let schema = json_schema();
+    let editor = QueryEditor::new(&schema);
+    for (source, file_valid, inline_valid) in [
+        // An inline `#` is an ordinary name character; a file `#` opens a comment to the line end.
+        ("(#) ", false, true),
+        ("(X) @#", false, true),
+        ("(A)# c\n", true, false),
+        // Without a comment the two modes analyze the same bytes and must agree.
+        ("(component:Member)", true, true),
+    ] {
+        let file = editor.analyze_file(source);
+        assert_eq!(
+            file.inline().strict_syntax_valid,
+            file_valid,
+            "file mode on {source:?}"
+        );
+        assert_eq!(
+            analyze_query_syntax(source).strict_syntax_valid,
+            inline_valid,
+            "inline mode on {source:?}"
+        );
+    }
+
+    // Same offsets, different dialects: the byte `#` at offset 3 is a name character inline and the
+    // start of a comment in a file.
+    let source = "(A)# c\n";
+    let file = editor.analyze_file(source);
+    assert_eq!(
+        kinds_and_spans(&analyze_query_syntax(source).tokens)[3],
+        (QueryTokenKind::KindName, 3, 4),
+        "inline mode reads the comment opener as an ordinary name character"
+    );
+    assert_eq!(
+        kinds_and_spans(&file.tokens)[3],
+        (QueryTokenKind::Comment, 3, 6)
+    );
+}
+
+#[test]
+fn file_diagnostics_report_original_bytes_and_choose_the_retained_side() {
+    let schema = json_schema();
+    let editor = QueryEditor::new(&schema);
+
+    let source = "(component:Me\r\n# c";
+    let analysis = editor.analyze_file(source);
+    let unclosed = analysis
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.kind == QueryDiagnosticKind::UnclosedPattern)
+        .expect("unclosed pattern");
+    assert_eq!(
+        unclosed.primary,
+        Some(ByteSpan { start: 0, end: 1 }),
+        "the opening delimiter keeps its own byte"
+    );
+    assert_eq!(
+        unclosed.related,
+        Some(ByteSpan { start: 15, end: 15 }),
+        "the end-of-text anchor must land on the retained byte before the comment, not inside it"
+    );
+    assert_eq!(
+        original_of(analysis.snapshot(), unclosed.primary.unwrap()),
+        unclosed.primary
+    );
+    assert!(
+        !source[15..].starts_with('\r') && !source[15..].starts_with('\n'),
+        "the anchor must not point at the comment's bytes"
+    );
+    for diagnostic in &analysis.diagnostics {
+        for span in [diagnostic.primary, diagnostic.related]
+            .into_iter()
+            .flatten()
+        {
+            assert_eq!(
+                original_of(analysis.snapshot(), span),
+                Some(span),
+                "{:?} is not the retained-run image of the inline span",
+                diagnostic.kind
+            );
+        }
+    }
+
+    // A file that is only a comment still reports the missing pattern at a real file position: the
+    // analyzed text is empty, and its end maps to the byte after the comment's terminator.
+    let source = "# only\n";
+    let analysis = editor.analyze_file(source);
+    assert_eq!(
+        analysis
+            .diagnostics
+            .iter()
+            .map(|diagnostic| (diagnostic.kind, diagnostic.primary))
+            .collect::<Vec<_>>(),
+        vec![(
+            QueryDiagnosticKind::MissingPattern,
+            Some(ByteSpan { start: 7, end: 7 })
+        )]
+    );
+    assert_eq!(analysis.snapshot().comments().len(), 1);
+}
+
+#[test]
+fn file_completion_refuses_a_cursor_inside_a_comment_and_publishes_its_anchor() {
+    let schema = json_schema();
+    let editor = QueryEditor::new(&schema);
+
+    let analysis = editor.analyze_file("(component:Me\r\n# c");
+    assert_eq!(
+        analysis.complete(18),
+        Err(QueryFileCompletionError::Projection(
+            QueryFileProjectionError::OriginalInsideComment {
+                comment: ByteSpan { start: 15, end: 18 },
+                anchor: QueryFileAnchor {
+                    left: 15,
+                    right: 18
+                },
+            }
+        )),
+        "a cursor in an end-of-file comment is refused, with the anchor published for the caller"
+    );
+    assert_eq!(
+        analysis.snapshot().original_anchor(15),
+        Some(QueryFileAnchor {
+            left: 15,
+            right: 18
+        }),
+        "the published anchor is the anchor `original_anchor` reports for that point"
+    );
+    // Order of the checks: past the file's end is named apart from a mid-scalar offset, and both
+    // are refused before any analysis is consulted.
+    assert_eq!(
+        analysis.complete(20),
+        Err(QueryFileCompletionError::Projection(
+            QueryFileProjectionError::OriginalPastEnd
+        ))
+    );
+    let analysis = editor.analyze_file("(KΩ) # c");
+    assert_eq!(
+        analysis.complete(3),
+        Err(QueryFileCompletionError::Projection(
+            QueryFileProjectionError::OriginalNotCharBoundary
+        )),
+        "the middle byte of Ω is not a file position"
+    );
+}
+
+#[test]
+fn clamping_a_comment_cursor_would_rewrite_text_the_user_never_selected() {
+    let schema = json_schema();
+    let editor = QueryEditor::new(&schema);
+    let source = "(Me#c\n";
+    let analysis = editor.analyze_file(source);
+
+    assert_eq!(
+        analysis.complete(3),
+        Err(QueryFileCompletionError::Projection(
+            QueryFileProjectionError::OriginalInsideComment {
+                comment: ByteSpan { start: 3, end: 5 },
+                anchor: QueryFileAnchor { left: 3, right: 5 },
+            }
+        ))
+    );
+    // What the refused alternative would have done: the anchor's left side is analyzed position 3,
+    // which is the end of the name `Me`, so the proposal rewrites that name.
+    let clamped =
+        complete_query(analysis.snapshot().text(), 3, &schema).expect("analyzed position");
+    assert_eq!(clamped.context, QueryCompletionContext::KindName(None));
+    assert_eq!(
+        clamped.replacement,
+        ByteSpan { start: 1, end: 3 },
+        "the clamped proposal replaces the kind name, not the comment"
+    );
+    let spliced = format!(
+        "{}{}{}",
+        &analysis.snapshot().text()[..1],
+        "Member",
+        &analysis.snapshot().text()[3..]
+    );
+    assert_eq!(spliced, "(Member\n");
+}
+
+#[test]
+fn file_completion_replacement_denotes_the_same_fragment_in_file_bytes() {
+    let schema = json_schema();
+    let editor = QueryEditor::new(&schema);
+
+    // A non-zero-width replacement shifted by an earlier comment: the name fragment is the same
+    // bytes in both spaces, and the mapped range stops exactly at the comment that follows.
+    let source = "# h\n(component:Me) # c\n";
+    let analysis = editor.analyze_file(source);
+    let completion = analysis.complete(16).expect("cursor inside the kind name");
+    assert_eq!(
+        completion.completion.context,
+        QueryCompletionContext::KindName(Some(pyglot_lab::query_editor::QueryCategory::Component))
+    );
+    assert_eq!(completion.replacement, ByteSpan { start: 15, end: 17 });
+    assert_eq!(
+        &source[completion.replacement.start..completion.replacement.end],
+        &analysis.snapshot().text()
+            [completion.completion.replacement.start..completion.completion.replacement.end]
+    );
+    let label = completion
+        .completion
+        .items
+        .first()
+        .expect("candidates for the `Me` prefix")
+        .label
+        .clone();
+    let spliced = format!(
+        "{}{label}{}",
+        &source[..completion.replacement.start],
+        &source[completion.replacement.end..]
+    );
+    assert_eq!(spliced, format!("# h\n(component:{label}) # c\n"));
+    let after = editor.analyze_file(&spliced);
+    assert!(after.inline().strict_syntax_valid);
+    assert_eq!(after.inline().schema_valid, Some(true));
+    assert_eq!(
+        after.snapshot().comments(),
+        &[
+            ByteSpan { start: 0, end: 3 },
+            ByteSpan { start: 23, end: 26 }
+        ]
+    );
+
+    // A zero-width replacement abutting a comment takes the anchor's left side, the retained side.
+    let analysis = editor.analyze_file("(A)# c\n");
+    let completion = analysis
+        .complete(6)
+        .expect("cursor on the comment terminator");
+    assert_eq!(
+        completion.completion.replacement,
+        ByteSpan { start: 3, end: 3 }
+    );
+    assert_eq!(completion.replacement, ByteSpan { start: 3, end: 3 });
+    assert_eq!(
+        analysis.snapshot().original_anchor(3),
+        Some(QueryFileAnchor { left: 3, right: 6 }),
+        "the point really is ambiguous, and left is what the contract selects"
+    );
+
+    // A zero-width answer whose file position differs from the analyzed one: everything before the
+    // cursor is comment bytes, so the translation is what makes the offset usable at all.
+    let analysis = editor.analyze_file("# λ\n(K) ");
+    let completion = analysis
+        .complete(5)
+        .expect("cursor before the opening delimiter");
+    assert_eq!(
+        completion.completion.replacement,
+        ByteSpan { start: 1, end: 1 }
+    );
+    assert_eq!(completion.replacement, ByteSpan { start: 5, end: 5 });
+
+    // The analyzed bound is measured on stripped bytes, so a cursor inside a trailing comment can
+    // also be past the analyzed limit. The comment refusal wins: it is the reason that is true at
+    // the coordinate the caller supplied, and a stripped-space reason would describe a position the
+    // file does not have.
+    let past_bound = "a".repeat(16_500) + "# c";
+    let analysis = editor.analyze_file(&past_bound);
+    assert!(
+        analysis.inline().truncated,
+        "the analyzed text is over the bound"
+    );
+    assert_eq!(
+        analysis.complete(past_bound.len()),
+        Err(QueryFileCompletionError::Projection(
+            QueryFileProjectionError::OriginalInsideComment {
+                comment: ByteSpan {
+                    start: 16_500,
+                    end: 16_503
+                },
+                anchor: QueryFileAnchor {
+                    left: 16_500,
+                    right: 16_503
+                },
+            }
+        ))
+    );
+    assert_eq!(
+        editor.complete(analysis.snapshot().text(), 16_500),
+        Err(QueryCompletionError::CursorBeyondAnalyzedLimit),
+        "the clamped position is the reason the caller must not be handed"
+    );
+}
+
+#[test]
+fn the_size_limit_is_measured_on_stripped_bytes_and_reported_in_file_bytes() {
+    let schema = json_schema();
+    let editor = QueryEditor::new(&schema);
+
+    // Five thousand comment lines put the file over the bound while the analyzed query is nowhere
+    // near it: the limit is on the text the compiler sees, so this file analyzes completely.
+    let commented_out = "# c\n".repeat(5_000) + "(component:Member)";
+    let analysis = editor.analyze_file(&commented_out);
+    assert_eq!(analysis.snapshot().text().len(), 5_018);
+    assert!(!analysis.inline().truncated);
+    assert!(analysis.inline().strict_syntax_valid);
+    assert!(analysis.diagnostics.is_empty());
+    assert!(
+        analyze_query_syntax(&commented_out).truncated,
+        "reading the same bytes in the inline dialect truncates, which is why the mode is chosen"
+    );
+
+    // And the other way: the analyzed text passes the bound, and the size diagnostic's primary
+    // covers the bytes past it. Those bytes include a comment, so the mapped primary is the first
+    // fragment rather than the hull that would cover comment bytes.
+    let over_bound = "(A)".repeat(6_000) + "# c\n";
+    let analysis = editor.analyze_file(&over_bound);
+    let inline = analysis
+        .inline()
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.kind == QueryDiagnosticKind::QueryTooLarge)
+        .expect("inline size diagnostic");
+    let file = analysis
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.kind == QueryDiagnosticKind::QueryTooLarge)
+        .expect("file size diagnostic");
+    assert_eq!(
+        inline.primary,
+        Some(ByteSpan {
+            start: 16_384,
+            end: 18_001
+        })
+    );
+    assert_eq!(
+        file.primary,
+        Some(ByteSpan {
+            start: 16_384,
+            end: 18_000
+        }),
+        "the first fragment ends at the comment edge, never at the hull end 18_004"
+    );
+    assert_eq!(
+        analysis.snapshot().comments(),
+        &[ByteSpan {
+            start: 18_000,
+            end: 18_003
+        }]
+    );
 }
