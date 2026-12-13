@@ -96,6 +96,7 @@ every promotion. These rules apply independently of any external workflow config
 ### API composition policy
 
 Compose Pyglot's supported semantic primitives; prefer the native frontend and reusable high-level helpers when they fit, but do not replicate generation, acquisition, artifact validation or structural semantics in applications. Repeated workarounds indicate a core API gap to correct at its owner. Keep genuine independent conformance oracles independent. Maintain runnable examples against explicit compatible revisions, and route application/language-specific policy to this repository rather than core.
+ Prefer deep modules and meaningful capability boundaries over maximal decomposition; composability does not require public internals or speculative extensibility.
 ## Engineering practices
 
 ### Implementation quality
