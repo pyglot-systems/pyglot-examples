@@ -1,0 +1,9 @@
+lexer
+LEFT = "("
+RIGHT = ")"
+WHITESPACE = [" " \t \r \n]+ -> skip
+
+parser
+axiom Document
+Document = Group*
+Group = LEFT Document RIGHT

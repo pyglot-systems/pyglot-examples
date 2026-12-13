@@ -1120,6 +1120,162 @@ fn corpus_schema_and_expectations_are_validated_before_execution() {
 }
 
 #[test]
+fn combined_description_matches_the_split_pair_evidence_and_verdicts() {
+    let combined = run(
+        &[
+            "corpus",
+            "parentheses-combined-corpus.json",
+            "--evidence",
+            "tokens",
+            "--format",
+            "json",
+        ],
+        None,
+    );
+    assert!(
+        combined.status.success(),
+        "{}",
+        String::from_utf8_lossy(&combined.stdout)
+    );
+    let split = run(
+        &[
+            "corpus",
+            "parentheses-corpus.json",
+            "--evidence",
+            "tokens",
+            "--format",
+            "json",
+        ],
+        None,
+    );
+    assert!(split.status.success());
+    let combined: serde_json::Value = serde_json::from_slice(&combined.stdout).unwrap();
+    let split: serde_json::Value = serde_json::from_slice(&split.stdout).unwrap();
+    // The combined source and the split pair author one language with one
+    // identity vocabulary, so every evidence class — verdicts (accept, failure
+    // kind, span) plus the token observations (terminal and authored rule
+    // identities, spans, lexemes, stop records) — must be exactly equal.
+    // Differing identities would be comparable only under a consumer-declared
+    // mapping; this fixture pair pins the identity-preserving case.
+    assert_eq!(combined, split);
+    assert_eq!(combined["passed"], 3);
+    assert_eq!(combined["failed"], 0);
+    // Evidence is opt-in: the verdict-only protocol output carries no scanner record.
+    let plain = run(
+        &[
+            "corpus",
+            "parentheses-combined-corpus.json",
+            "--format",
+            "json",
+        ],
+        None,
+    );
+    let plain: serde_json::Value = serde_json::from_slice(&plain.stdout).unwrap();
+    for case in plain["cases"].as_array().expect("plain corpus cases") {
+        assert!(case.get("scanner").is_none(), "unexpected evidence: {case}");
+    }
+}
+
+#[test]
+fn corpus_description_entry_and_evidence_selector_are_validated() {
+    use std::fs;
+    let directory = TestDirectory::new("corpus-entry");
+    fs::create_dir_all(directory.path().join("grammars")).unwrap();
+    fs::create_dir_all(directory.path().join("fixtures")).unwrap();
+    fs::copy(
+        "grammars/parentheses.pyglot",
+        directory.path().join("grammars/g.pyglot"),
+    )
+    .unwrap();
+    fs::copy(
+        "grammars/parentheses.lex",
+        directory.path().join("grammars/l.lex"),
+    )
+    .unwrap();
+    fs::copy(
+        "fixtures/parentheses-valid.txt",
+        directory.path().join("fixtures/v.txt"),
+    )
+    .unwrap();
+    let manifest = directory.path().join("manifest.json");
+    let one_case = serde_json::json!([{"name":"v","input":"fixtures/v.txt","accepted":true}]);
+    let invalid_entries = [
+        serde_json::json!({"language":"grammars/g.pyglot","grammar":"grammars/g.pyglot","lexer":"grammars/l.lex","cases":one_case}),
+        serde_json::json!({"language":"grammars/g.pyglot","grammar":"grammars/g.pyglot","cases":one_case}),
+        serde_json::json!({"grammar":"grammars/g.pyglot","cases":one_case}),
+        serde_json::json!({"cases":one_case}),
+    ];
+    for entry in invalid_entries {
+        fs::write(&manifest, entry.to_string()).unwrap();
+        let report = run(
+            &["corpus", manifest.to_str().unwrap(), "--format", "json"],
+            None,
+        );
+        assert!(!report.status.success());
+        let report: serde_json::Value = serde_json::from_slice(&report.stdout).unwrap();
+        assert_eq!(report["kind"], "corpus_format", "{report}");
+    }
+    // An unknown evidence selector is a usage error (exit 2, stderr), never a
+    // silently ignored flag that would downgrade evidence to verdicts.
+    let unknown = run(
+        &[
+            "corpus",
+            "parentheses-corpus.json",
+            "--evidence",
+            "structure",
+        ],
+        None,
+    );
+    assert!(!unknown.status.success());
+    assert!(
+        String::from_utf8_lossy(&unknown.stderr).contains("unsupported corpus evidence selector"),
+        "{}",
+        String::from_utf8_lossy(&unknown.stderr)
+    );
+    let _ = fs::remove_dir_all(directory.path());
+}
+
+#[test]
+fn corpus_refuses_combined_source_without_a_lexer_section() {
+    use std::fs;
+    let directory = TestDirectory::new("corpus-no-lexer");
+    fs::create_dir_all(directory.path().join("fixtures")).unwrap();
+    fs::copy(
+        "fixtures/parentheses-valid.txt",
+        directory.path().join("fixtures/v.txt"),
+    )
+    .unwrap();
+    // A parser-only combined source is a legitimate host-token unit (declared
+    // terminals, no lexical producer); it is not a corpus executable, because
+    // corpus cases are scanned from raw input.
+    fs::write(
+        directory.path().join("description.pyglot"),
+        "parser\naxiom Document\nterminal LEFT\nDocument = LEFT*\n",
+    )
+    .unwrap();
+    let manifest = directory.path().join("manifest.json");
+    fs::write(
+        &manifest,
+        serde_json::json!({"language":"description.pyglot","cases":[{"name":"v","input":"fixtures/v.txt","accepted":true}]}).to_string(),
+    )
+    .unwrap();
+    let report = run(
+        &["corpus", manifest.to_str().unwrap(), "--format", "json"],
+        None,
+    );
+    assert!(!report.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&report.stdout).unwrap();
+    assert_eq!(report["kind"], "corpus_format", "{report}");
+    assert!(
+        report["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("no lexer section")),
+        "{report}"
+    );
+    let _ = fs::remove_dir_all(directory.path());
+}
+
+#[test]
 fn authored_generated_json_frontend_matches_the_handwritten_reference_corpus() {
     let valid = [
         "null",

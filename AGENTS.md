@@ -206,6 +206,38 @@ commit, a worker report or an archive alone do not close a broader milestone.
 Canonical rule: the assistant-context delegation and live-steering operations doc,
 "Continuity across compaction and replacement".
 
+### Research integrity and disclosure
+
+Canonical rule: the shared evidence-and-experiment doctrine, "Auditability of
+substantive technical claims" and "Disclosure is separate from correctness".
+Locally enforceable:
+
+- Label definitions, established results, own derivations (with open proof
+  obligations), conjectures, design hypotheses, source observations and
+  executed evidence as such in code comments, docs, commit bodies and
+  figures; carry notation, assumptions, scope and open obligations across
+  handoffs and compaction; before treating a model result as a production
+  correctness invariant, demonstrate native correspondence; correct
+  overstrong inherited claims at the canonical owner — inherited
+  contributions are not exempt.
+- New research mechanisms and their revealing assets (proofs, conjectures,
+  alternative algorithms, revealing figures, experiments) belong to the
+  authorized nonpublic research owner until explicit maintainer publication
+  authorization; proven does not mean approved, and pushing a public draft
+  is not publication authorization. Ordinary public contracts and examples
+  may cover already-authorized behavior only.
+- Prefer durable queued contributions consumed at integration checkpoints;
+  interrupt running work only for consequential current divergence, risk or
+  a concrete blocker.
+- Substantial algorithms — including in experimental code — get precise
+  scientific credit in the implementing module documentation: primary
+  literature with authors, year, venue, stable DOI and the relevant
+  section/theorem, the verified correspondence class (faithful, adapted,
+  inspired, reference-use) with differences and open obligations; similar
+  terminology or results prove neither implementation nor originality.
+  Canonical: implementation-quality doctrine, "Scientific attribution and
+  literature correspondence".
+
 ### Commits
 
 - Organize commits into coherent, reasonably sized engineering

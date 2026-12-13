@@ -4,7 +4,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use pyglot::lex::{GlobalScanner, GlobalScannerPlan};
+use pyglot::lex::{GlobalScanner, GlobalScannerPlan, LexicalSpec};
 use pyglot::lexer_source;
 use pyglot::parser::{
     ParseFailure, ParseFailureKind, ParserBuildError, ParserConflictKind, ParserPlan,
@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 mod corpus;
 mod grammar_diff;
 
-const USAGE: &str = "Usage:\n  pyglot-lab check GRAMMAR.pyglot [--format text|json]\n  pyglot-lab scan LEXER_SOURCE --input FILE|- [--format text|json]\n  pyglot-lab parse GRAMMAR.pyglot --lexer LEXER_SOURCE --input FILE|- [--format text|json]\n  pyglot-lab search --grammar FILE --lexer FILE (--query EXPR|--query-file FILE|--recipe FILE) --input FILE_OR_DIR [--input FILE_OR_DIR ...] [--captures-only] [--format text|json]\n  pyglot-lab corpus CORPUS.json [--format text|json]\n\nGrammar and lexer descriptions are read from files. Search recursively expands input directories\nin deterministic path order and reuses one language plan and prepared query across the inputs.\nQuery files allow # line comments to end-of-line; inline --query text is used exactly as given.\nText output preserves ordered match/capture groups;\n--captures-only emits capture text for piping. Use --input - for stdin (alone). Legacy query JSON\nuses protocol version 1; saved recipe execution uses its separate versioned protocol. Search exits\n0 on matches, 1 on no matches, and 2 on query, grammar, lexical, or input errors.\n";
+const USAGE: &str = "Usage:\n  pyglot-lab check GRAMMAR.pyglot [--format text|json]\n  pyglot-lab scan LEXER_SOURCE --input FILE|- [--format text|json]\n  pyglot-lab parse GRAMMAR.pyglot --lexer LEXER_SOURCE --input FILE|- [--format text|json]\n  pyglot-lab search --grammar FILE --lexer FILE (--query EXPR|--query-file FILE|--recipe FILE) --input FILE_OR_DIR [--input FILE_OR_DIR ...] [--captures-only] [--format text|json]\n  pyglot-lab corpus CORPUS.json [--evidence tokens] [--format text|json]\n\nGrammar and lexer descriptions are read from files. A corpus manifest names exactly one\ndescription entry: a split grammar+lexer pair or one combined language source (a single\nsection-marked .pyglot file). Search recursively expands input directories\nin deterministic path order and reuses one language plan and prepared query across the inputs.\nQuery files allow # line comments to end-of-line; inline --query text is used exactly as given.\nText output preserves ordered match/capture groups;\n--captures-only emits capture text for piping. Use --input - for stdin (alone). --evidence tokens\nadds per-case scanner observations (terminal and authored rule identities, spans, stop cause) to\nthe corpus JSON output. Legacy query JSON\nuses protocol version 1; saved recipe execution uses its separate versioned protocol. Search exits\n0 on matches, 1 on no matches, and 2 on query, grammar, lexical, or input errors.\n";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OutputFormat {
@@ -49,6 +49,7 @@ enum Command {
     },
     Corpus {
         manifest: String,
+        evidence: corpus::Evidence,
         format: OutputFormat,
     },
     Search {
@@ -158,6 +159,30 @@ fn parse_search_arguments(arguments: &[String], format: OutputFormat) -> Result<
     })
 }
 
+/// Parses `corpus MANIFEST [--evidence tokens]`.
+///
+/// The argument shape stays closed: an unknown evidence selector is a usage
+/// error, never an ignored flag, so a consumer asking for evidence can never
+/// silently receive verdicts-only output.
+fn parse_corpus_arguments(
+    arguments: &[String],
+    format: OutputFormat,
+) -> Result<Option<Command>, String> {
+    let (manifest, evidence) = match arguments {
+        [manifest] => (manifest.clone(), corpus::Evidence::Verdicts),
+        [manifest, selector, value] if selector == "--evidence" => match value.as_str() {
+            "tokens" => (manifest.clone(), corpus::Evidence::Tokens),
+            other => return Err(format!("unsupported corpus evidence selector {other:?}")),
+        },
+        _ => return Err(USAGE.trim_end().to_owned()),
+    };
+    Ok(Some(Command::Corpus {
+        manifest,
+        evidence,
+        format,
+    }))
+}
+
 fn parse_arguments(arguments: &[String]) -> Result<Option<Command>, String> {
     if arguments.is_empty() || arguments == ["--help"] || arguments == ["-h"] {
         return Ok(None);
@@ -196,12 +221,9 @@ fn parse_arguments(arguments: &[String]) -> Result<Option<Command>, String> {
                 format,
             }))
         }
-        Some("corpus") if arguments.len() == 2 => Ok(Some(Command::Corpus {
-            manifest: arguments[1].clone(),
-            format,
-        })),
+        Some("corpus") => parse_corpus_arguments(&arguments[1..], format),
         Some("search") => parse_search_arguments(&arguments[1..], format).map(Some),
-        Some("check" | "scan" | "parse" | "corpus") => Err(USAGE.trim_end().to_owned()),
+        Some("check" | "scan" | "parse") => Err(USAGE.trim_end().to_owned()),
         Some(command) => Err(format!("unknown command {command:?}\n\n{USAGE}")),
         None => Ok(None),
     }
@@ -281,11 +303,22 @@ fn read_input(path: &str) -> Result<String, ToolError> {
     }
 }
 
-fn scanner_plan(source: &str) -> Result<GlobalScannerPlan, ToolError> {
+/// Builds a scanner plan together with the authored specification it validates.
+///
+/// Evidence producers that project snapshot-local rule ids to authored rule
+/// names (the corpus runner's scanner evidence) need the specification; the
+/// plan-only route below stays for callers that never project identities.
+/// Both share one parse-and-build route so plan and spec can never disagree.
+fn scanner_plan_with_spec(source: &str) -> Result<(LexicalSpec, GlobalScannerPlan), ToolError> {
     let spec = lexer_source::parse(source)
         .map_err(|error| ToolError::new("lexer_source", format!("{error:?}")))?;
-    GlobalScannerPlan::build_default(&spec)
-        .map_err(|error| ToolError::new("scanner_build", format!("{error:?}")))
+    let plan = GlobalScannerPlan::build_default(&spec)
+        .map_err(|error| ToolError::new("scanner_build", format!("{error:?}")))?;
+    Ok((spec, plan))
+}
+
+fn scanner_plan(source: &str) -> Result<GlobalScannerPlan, ToolError> {
+    scanner_plan_with_spec(source).map(|(_, plan)| plan)
 }
 
 // Rule IDs are snapshot-local; retain their debug form for human output only.
@@ -834,7 +867,9 @@ fn recipe_run_error_to_tool(error: RecipeRunError) -> ToolError {
 
 fn execute(command: &Command) -> Result<Report, ToolError> {
     match command {
-        Command::Corpus { manifest, .. } => corpus::run(manifest).map(Report::Corpus),
+        Command::Corpus {
+            manifest, evidence, ..
+        } => corpus::run(manifest, *evidence).map(Report::Corpus),
         Command::Search {
             grammar,
             lexer,
