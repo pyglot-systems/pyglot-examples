@@ -626,7 +626,7 @@ fn query_file_dialect_strips_comments_where_inline_mode_keeps_exact_bytes() {
 
     // The stripped file text compiles to captures byte-identical to the inline equivalent:
     // comment removal preserves match and capture coordinates exactly.
-    let stripped = pyglot_lab::query_file::QueryFileSource::from_file_text(commented).text;
+    let stripped = pyglot_lab::query_file::QueryFileSource::from_file_text(commented).into_text();
     let inline_stripped = search(("--query", &stripped));
     assert!(
         inline_stripped.status.success(),

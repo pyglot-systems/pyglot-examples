@@ -31,6 +31,13 @@
 //! mapping ([`QueryFileSource::original_spans`]): each retained run intersected with the
 //! requested stripped range translates with its own offset, so a removed comment becomes a gap
 //! in the original coordinates instead of being absorbed into a widened span.
+//!
+//! Conversion is raw-byte. It preserves scalar alignment — a range whose endpoints sit on
+//! character boundaries in one space converts to endpoints on character boundaries in the other —
+//! and it never creates alignment. The adapter keeps byte-exact copy semantics; validating
+//! boundaries before an editor projection is the consumer's job, and a consumer handed coordinates
+//! it did not produce — an editor cursor converted from another encoding — refuses them rather
+//! than widening them.
 
 use std::ops::Range;
 
@@ -39,23 +46,76 @@ use crate::query_editor::{QueryToken, QueryTokenKind};
 
 /// A query file adapted to the exact text the strict compiler must receive.
 ///
-/// `text` is what consumers pass to `compile_query` and the query editor: comment bytes removed,
-/// everything else preserved byte-for-byte. The remaining fields keep the original-file facts a
-/// consumer still needs for diagnostics and comment styling.
+/// [`QueryFileSource::text`] is what consumers pass to `compile_query` and to the query editor:
+/// comment bytes removed, everything else preserved byte-for-byte. The rest of the snapshot keeps
+/// the original-file facts a consumer still needs for diagnostics and comment styling.
+///
+/// The fields are private and [`QueryFileSource::from_file_text`] is the only constructor, by
+/// decision rather than caution. Every conversion below does unchecked arithmetic on the retained
+/// runs — `original.start + (stripped - kept.start)` assumes each run holds the same bytes at
+/// those two offsets and that the runs tile the stripped text with no gaps and no overlap, and the
+/// boundary checks a consumer performs before showing a span are statements about
+/// [`QueryFileSource::source`], which only the constructor guarantees is the string the map was
+/// derived from. Public fields would let a consumer assemble a snapshot whose map describes some
+/// other text, and that arithmetic then yields a debug-mode subtraction overflow, a wrapped offset
+/// or a silently wrong position instead of a refusal. Making the invariant structural — true of
+/// every live snapshot, not only of the ones this module built — is what removes the need to
+/// validate a caller-supplied map before each unchecked computation.
+///
+/// The retained runs are not exposed even read-only: a coordinate question is answered by
+/// `original_offset`, `stripped_offset` or `original_spans`, and handing out the
+/// raw pieces would re-export the endpoint arithmetic this type exists to prevent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueryFileSource {
+    /// Exact original-file text, kept so every exposed coordinate stays checkable: boundary
+    /// validation before an editor projection, and the end-of-file anchor, both state facts about
+    /// this string and nothing else.
+    source: String,
     /// Exact query text after comment stripping; the only input the strict compiler may see.
-    pub text: String,
+    text: String,
     /// Comment regions in original-file byte coordinates, from `#` through the terminating line
     /// ending (exclusive) or end-of-file. Sorted and non-overlapping by construction.
-    pub comments: Vec<ByteSpan>,
+    comments: Vec<ByteSpan>,
     /// Piecewise mapping between the two coordinate spaces: each retained run of bytes is one
     /// piece, `(original, stripped)`, sorted and non-overlapping in both spaces. Offsets inside
     /// a comment have no image in the other space.
-    pub retained: Vec<(ByteSpan, ByteSpan)>,
+    retained: Vec<(ByteSpan, ByteSpan)>,
 }
 
 impl QueryFileSource {
+    /// The exact original-file text this snapshot was adapted from, byte for byte.
+    ///
+    /// Every original coordinate this type returns is an offset into this string, so this is also
+    /// the only string a mapped span may be validated against (`str::is_char_boundary`) or sliced.
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    /// Exact query text after comment stripping.
+    ///
+    /// This is the only input the strict compiler may ever see: comment bytes are removed, every
+    /// other byte is preserved, so a length limit or a match result computed here is a statement
+    /// about the query the compiler actually receives.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Move the stripped text out of the snapshot, dropping the coordinate map with it.
+    ///
+    /// A consumer that only compiles or searches — a CLI reading `--query-file` — needs these
+    /// bytes and no coordinate at all. Taking them by move avoids copying up to the full query
+    /// bound, and leaves no snapshot behind whose offsets could still be handed to an editor
+    /// against text that is no longer there to map.
+    pub fn into_text(self) -> String {
+        self.text
+    }
+
+    /// Comment regions in original-file byte coordinates, from `#` through the terminating line
+    /// ending (exclusive) or end-of-file. Sorted and non-overlapping by construction.
+    pub fn comments(&self) -> &[ByteSpan] {
+        &self.comments
+    }
+
     /// Adapt one query-file snapshot: strip `#` comments to their line endings and record the
     /// original-file coordinates of the removed regions. The mode is explicit — callers choose
     /// this adapter for file sources; nothing here inspects a query to decide where it came from.
@@ -124,6 +184,7 @@ impl QueryFileSource {
             ));
         }
         Self {
+            source: source.to_owned(),
             text,
             comments,
             retained,
@@ -135,10 +196,9 @@ impl QueryFileSource {
     /// the file's end when the file ends inside a comment. An empty or comment-only file has no
     /// stripped text at all; `original_offset(0)` is `Some(0)` there by convention.
     ///
-    /// This is a single-byte anchor lookup. It does not convert spans: mapping both range
-    /// endpoints and keeping the interval between them widens the span across any comment that
-    /// starts or ends inside the range, so spans must go through
-    /// [`QueryFileSource::original_spans`] instead.
+    /// This is a single-offset lookup. It does not convert spans: mapping both range endpoints and
+    /// keeping the interval between them widens the span across any comment that starts or ends
+    /// inside the range, so spans must go through [`QueryFileSource::original_spans`] instead.
     pub fn original_offset(&self, stripped: usize) -> Option<usize> {
         if stripped > self.text.len() {
             return None;
@@ -161,8 +221,8 @@ impl QueryFileSource {
 
     /// Stripped-text byte offset of an original-file offset, or `None` when the offset lies
     /// inside a comment or past the last retained byte. Containment is half-open, so the file's
-    /// end offset is never an image of any retained run; use [`QueryFileSource::text`] length for
-    /// the stripped end-of-text position.
+    /// end offset is never an image of any retained run; use [`QueryFileSource::text()`] length
+    /// for the stripped end-of-text position.
     pub fn stripped_offset(&self, original: usize) -> Option<usize> {
         self.retained
             .iter()
@@ -179,15 +239,29 @@ impl QueryFileSource {
     /// offset, so removed comment regions become gaps in original coordinates rather than being
     /// absorbed: the endpoint image `original_offset(start)..original_offset(end)` is correct
     /// only while no comment starts or ends inside the range, and for `(A)# c\n` the stripped
-    /// span `[2, 3)` endpoint-maps to `2..6`, swallowing the comment bytes `# c`. The returned
-    /// spans are sorted and disjoint, each lies on character boundaries, and their original
+    /// span `[2, 3)` endpoint-maps to `2..6`, swallowing the comment bytes `# c`, while the exact
+    /// intersection is `[2, 3)`. The returned spans are sorted and disjoint, and their original
     /// bytes concatenated equal the requested stripped slice exactly.
     ///
-    /// A zero-width range converts to an empty list: anchor bias at a point is a consumer
-    /// policy (a zero-width anchor inside a retained run can use
-    /// [`QueryFileSource::original_offset`]), so no image is invented here. `None` is returned
-    /// only for invalid input — `start > end`, or `end` past the stripped text's length. The
-    /// empty and comment-only files accept `[0, 0)` by the same convention as
+    /// The conversion is explicitly raw-byte: it preserves scalar alignment and never creates it.
+    /// Every retained run starts at a character boundary in both spaces and holds identical bytes
+    /// there, so a range whose own endpoints sit on character boundaries of the stripped text
+    /// converts to spans whose endpoints sit on character boundaries of the file. A range that is
+    /// not character-aligned converts to a span that is not character-aligned either: for
+    /// `"λ# c\n(Ω)"`, `[1, 2)` yields `[1, 2)`, which splits `λ`. Nothing here widens or snaps such
+    /// a range, because the adapter's contract is byte-exact copy semantics. A consumer that shows
+    /// a span in an editor, or that received coordinates it did not derive from this conversion,
+    /// validates the boundaries itself (`str::is_char_boundary`) or refuses; widening is not an
+    /// available answer, because the extra bytes are comment text the query never contained.
+    ///
+    /// A zero-width range converts to an empty list: a point has no bytes to copy, and a point at
+    /// a removed comment has no single original position to report — the side read from the content
+    /// before it and the side read from the content after it differ by exactly the comment's byte
+    /// length. Inventing one image would hide the only case where the choice matters, so the
+    /// consumer's affinity stays the consumer's decision. A point inside a retained run has one
+    /// image, available from [`QueryFileSource::original_offset`]. `None` is returned only for
+    /// invalid input — `start > end`, or `end` past the stripped text's length. The empty and
+    /// comment-only files accept `[0, 0)` by the same convention as
     /// [`QueryFileSource::original_offset`].
     pub fn original_spans(&self, stripped: Range<usize>) -> Option<Vec<ByteSpan>> {
         if stripped.start > stripped.end || stripped.end > self.text.len() {
@@ -490,13 +564,41 @@ mod tests {
         let source = "λ# c\n(Ω)";
         let adapted = QueryFileSource::from_file_text(source);
         assert_eq!(adapted.text, "λ\n(Ω)");
-        // λ is two bytes; every returned span must split the original only at character
-        // boundaries, checked by slicing (which panics on a non-boundary).
+        // λ is two bytes: retained are λ at 0..2 and the retained LF plus "(Ω)" at 5..10.
+        // Character alignment of the result is the next test's subject.
         let spans = adapted.original_spans(0..adapted.text.len()).unwrap();
-        // Retained: λ at 0..2 and the retained LF plus "(Ω)" at 5..10.
         assert_eq!(spans, vec![span(0, 2), span(5, 10)]);
         let bytes = reconstructed(source, &spans);
         assert_eq!(bytes, adapted.text.as_bytes());
+    }
+
+    #[test]
+    fn span_conversion_preserves_character_alignment_and_never_creates_it() {
+        let source = "λ# c\n(Ω)";
+        let adapted = QueryFileSource::from_file_text(source);
+        // Character-aligned stripped offsets: λ (0,2), the retained LF (2,3), '(' (3,4),
+        // Ω (4,6), ')' (6,7). Every one of these ranges crosses, or sits inside, the gap left
+        // by the removed comment.
+        for range in [0..2usize, 2..3, 3..6, 6..7, 2..4, 0..7] {
+            for converted in adapted.original_spans(range.clone()).unwrap() {
+                assert!(
+                    source.is_char_boundary(converted.start)
+                        && source.is_char_boundary(converted.end),
+                    "aligned range {range:?} converted to {converted:?}, which splits a scalar"
+                );
+                // Slicing is the executable form of the same check: it panics on a split scalar.
+                let _ = &source[converted.start..converted.end];
+            }
+        }
+
+        // The map does not create alignment it was not handed: byte 1 of the stripped text is
+        // inside λ, and the byte-exact answer splits λ in the file too. Nothing widens or snaps
+        // it, because the adapter's contract is copied bytes; a consumer that shows the span in
+        // an editor validates the boundaries or refuses.
+        let split = adapted.original_spans(1..2).unwrap();
+        assert_eq!(split, vec![span(1, 2)]);
+        assert!(!source.is_char_boundary(split[0].start));
+        assert!(source.is_char_boundary(split[0].end));
     }
 
     #[test]
@@ -506,6 +608,7 @@ mod tests {
         let alphabet = ['a', '😀', 'λ', '#', '\r', '\n', ')'];
         let mut rng = Lcg(43);
         let mut widened_across_comments = 0;
+        let mut aligned_ranges = 0;
         for _ in 0..2000 {
             let len = 1 + rng.below(79);
             let source: String = (0..len)
@@ -526,6 +629,18 @@ mod tests {
                 adapted.text.as_bytes()[a..b],
                 "source {source:?} range {a}..{b}"
             );
+            // Alignment is inherited, never invented: a range that respects the stripped text's
+            // character boundaries converts to spans that respect the file's.
+            if adapted.text.is_char_boundary(a) && adapted.text.is_char_boundary(b) {
+                for converted in &spans {
+                    assert!(
+                        source.is_char_boundary(converted.start)
+                            && source.is_char_boundary(converted.end),
+                        "aligned range {a}..{b} produced {converted:?} in {source:?}"
+                    );
+                }
+                aligned_ranges += 1;
+            }
             // The endpoint mapping is only valid when the range crosses no removed run;
             // the corpus must actually contain such ranges, or this differential would not
             // exercise the contract at all.
@@ -544,6 +659,11 @@ mod tests {
         assert!(
             widened_across_comments > 0,
             "the random corpus never crossed a removed run; the discriminator is vacuous"
+        );
+        assert!(
+            aligned_ranges > 0,
+            "the random corpus produced no aligned range; the alignment invariant was \
+             never exercised"
         );
     }
 }

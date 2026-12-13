@@ -738,9 +738,8 @@ fn collect_directory_files(directory: &Path, output: &mut Vec<PathBuf>) -> Resul
 fn query_source(query: &Option<String>, query_file: &Option<String>) -> Result<String, ToolError> {
     match (query, query_file) {
         (Some(text), None) => Ok(text.clone()),
-        (None, Some(path)) => {
-            read_file(path, "query file").map(|text| QueryFileSource::from_file_text(&text).text)
-        }
+        (None, Some(path)) => read_file(path, "query file")
+            .map(|text| QueryFileSource::from_file_text(&text).into_text()),
         _ => Err(ToolError::new("internal", "invalid search query source")),
     }
 }
