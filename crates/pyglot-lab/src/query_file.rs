@@ -26,6 +26,13 @@
 //! ordinary name character even in the file-dialect consumer path; comments are adapted out of
 //! the source here, and [`QueryFileSource::comment_tokens`] bridges the recorded spans into the
 //! editor token model instead of teaching the raw lexer about comments.
+//!
+//! Span conversion across the two coordinate spaces is intersection-based, never an endpoint
+//! mapping ([`QueryFileSource::original_spans`]): each retained run intersected with the
+//! requested stripped range translates with its own offset, so a removed comment becomes a gap
+//! in the original coordinates instead of being absorbed into a widened span.
+
+use std::ops::Range;
 
 use crate::analysis::ByteSpan;
 use crate::query_editor::{QueryToken, QueryTokenKind};
@@ -127,6 +134,11 @@ impl QueryFileSource {
     /// text's end. Stripped end-of-text maps to the end of the last retained byte, which is not
     /// the file's end when the file ends inside a comment. An empty or comment-only file has no
     /// stripped text at all; `original_offset(0)` is `Some(0)` there by convention.
+    ///
+    /// This is a single-byte anchor lookup. It does not convert spans: mapping both range
+    /// endpoints and keeping the interval between them widens the span across any comment that
+    /// starts or ends inside the range, so spans must go through
+    /// [`QueryFileSource::original_spans`] instead.
     pub fn original_offset(&self, stripped: usize) -> Option<usize> {
         if stripped > self.text.len() {
             return None;
@@ -158,6 +170,45 @@ impl QueryFileSource {
                 original_span.start <= original && original < original_span.end
             })
             .map(|(original_span, kept)| kept.start + (original - original_span.start))
+    }
+
+    /// Convert a half-open stripped-text span `[start, end)` into the original-file byte spans
+    /// it corresponds to — never into one span.
+    ///
+    /// Each retained run intersected with the requested range translates with that run's own
+    /// offset, so removed comment regions become gaps in original coordinates rather than being
+    /// absorbed: the endpoint image `original_offset(start)..original_offset(end)` is correct
+    /// only while no comment starts or ends inside the range, and for `(A)# c\n` the stripped
+    /// span `[2, 3)` endpoint-maps to `2..6`, swallowing the comment bytes `# c`. The returned
+    /// spans are sorted and disjoint, each lies on character boundaries, and their original
+    /// bytes concatenated equal the requested stripped slice exactly.
+    ///
+    /// A zero-width range converts to an empty list: anchor bias at a point is a consumer
+    /// policy (a zero-width anchor inside a retained run can use
+    /// [`QueryFileSource::original_offset`]), so no image is invented here. `None` is returned
+    /// only for invalid input — `start > end`, or `end` past the stripped text's length. The
+    /// empty and comment-only files accept `[0, 0)` by the same convention as
+    /// [`QueryFileSource::original_offset`].
+    pub fn original_spans(&self, stripped: Range<usize>) -> Option<Vec<ByteSpan>> {
+        if stripped.start > stripped.end || stripped.end > self.text.len() {
+            return None;
+        }
+        let converted = self
+            .retained
+            .iter()
+            .filter_map(|(original, kept)| {
+                let overlap = stripped.start.max(kept.start)..stripped.end.min(kept.end);
+                if overlap.is_empty() {
+                    return None;
+                }
+                let shift = original.start - kept.start;
+                Some(ByteSpan {
+                    start: overlap.start + shift,
+                    end: overlap.end + shift,
+                })
+            })
+            .collect();
+        Some(converted)
     }
 
     /// Comment tokens in original-file coordinates for the file-dialect token view. The
@@ -346,5 +397,153 @@ mod tests {
         assert_eq!(adapted.comments, vec![span(0, 16)]);
         assert!(adapted.retained.is_empty());
         assert_eq!(adapted.original_offset(0), Some(0));
+    }
+
+    /// The recorded Python oracle (`experiments/factored-relation-reference/span_reference.py`
+    /// in the internal research repository) is adapted here, not copied case-for-case: the
+    /// random stream is a plain LCG rather than Python's Mersenne Twister, so the cases differ
+    /// while the invariants, alphabet and length ranges match.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn below(&mut self, bound: usize) -> usize {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((self.0 >> 33) as usize) % bound
+        }
+    }
+
+    fn reconstructed<'a>(source: &'a str, spans: &[ByteSpan]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for s in spans {
+            bytes.extend_from_slice(&source.as_bytes()[s.start..s.end]);
+        }
+        bytes
+    }
+
+    #[test]
+    fn span_conversion_across_a_removed_run_is_not_an_endpoint_mapping() {
+        let adapted = QueryFileSource::from_file_text("(A)# c\n");
+        assert_eq!(adapted.text, "(A)\n");
+        // The discriminator: original offsets 2 and 3 anchor on either side of the removed
+        // run `# c` (comment [3, 6)), so the endpoint image of any range crossing the
+        // boundary widens across comment bytes, while intersection conversion keeps the gap.
+        assert_eq!(adapted.original_offset(2), Some(2));
+        assert_eq!(adapted.original_offset(3), Some(6));
+        assert_eq!(
+            adapted.original_spans(2..3).unwrap(),
+            vec![span(2, 3)],
+            "the span ending at the comment start must not widen to 2..6"
+        );
+        assert_eq!(
+            adapted.original_spans(2..4).unwrap(),
+            vec![span(2, 3), span(6, 7)],
+            "a range continuing past the comment converts to spans on both retained runs"
+        );
+        assert_eq!(
+            &reconstructed("(A)# c\n", &adapted.original_spans(2..4).unwrap()),
+            b")\n"
+        );
+    }
+
+    #[test]
+    fn span_conversion_boundaries_and_empty_ranges_follow_the_half_open_contract() {
+        let adapted = QueryFileSource::from_file_text("(A)# c\n");
+        // Zero-width ranges convert to no spans: anchor bias is consumer policy.
+        assert_eq!(adapted.original_spans(3..3).unwrap(), vec![]);
+        assert_eq!(adapted.original_spans(0..0).unwrap(), vec![]);
+        assert_eq!(adapted.original_spans(4..4).unwrap(), vec![]);
+        // The full stripped text is exactly the retained originals.
+        assert_eq!(
+            adapted.original_spans(0..adapted.text.len()).unwrap(),
+            vec![span(0, 3), span(6, 7)]
+        );
+        // Invalid input is refused, not clamped.
+        assert_eq!(adapted.original_spans(3..2), None);
+        assert_eq!(adapted.original_spans(0..5), None);
+        // Empty and comment-only files accept the zero-width convention only.
+        let empty = QueryFileSource::from_file_text("");
+        assert_eq!(empty.original_spans(0..0).unwrap(), vec![]);
+        assert_eq!(empty.original_spans(0..1), None);
+        let comment_only = QueryFileSource::from_file_text("# only a comment");
+        assert_eq!(comment_only.original_spans(0..0).unwrap(), vec![]);
+        assert_eq!(comment_only.original_spans(0..1), None);
+    }
+
+    #[test]
+    fn crlf_and_multibyte_sources_keep_span_conversion_on_byte_boundaries() {
+        let source = "(A)# c\r\n(B)";
+        let adapted = QueryFileSource::from_file_text(source);
+        assert_eq!(adapted.text, "(A)\r\n(B)");
+        // The CRLF terminates the comment and is retained as the first byte after the gap.
+        assert_eq!(
+            adapted.original_spans(2..5).unwrap(),
+            vec![span(2, 3), span(6, 8)]
+        );
+        assert_eq!(
+            &reconstructed(source, &adapted.original_spans(2..5).unwrap()),
+            b")\r\n"
+        );
+
+        let source = "λ# c\n(Ω)";
+        let adapted = QueryFileSource::from_file_text(source);
+        assert_eq!(adapted.text, "λ\n(Ω)");
+        // λ is two bytes; every returned span must split the original only at character
+        // boundaries, checked by slicing (which panics on a non-boundary).
+        let spans = adapted.original_spans(0..adapted.text.len()).unwrap();
+        // Retained: λ at 0..2 and the retained LF plus "(Ω)" at 5..10.
+        assert_eq!(spans, vec![span(0, 2), span(5, 10)]);
+        let bytes = reconstructed(source, &spans);
+        assert_eq!(bytes, adapted.text.as_bytes());
+    }
+
+    #[test]
+    fn randomized_span_conversion_reconstructs_copied_bytes() {
+        // Same alphabet and length range as the Python oracle: multi-byte scalars, both line
+        // endings, comment openers and closers, so gaps, merges and boundaries all occur.
+        let alphabet = ['a', '😀', 'λ', '#', '\r', '\n', ')'];
+        let mut rng = Lcg(43);
+        let mut widened_across_comments = 0;
+        for _ in 0..2000 {
+            let len = 1 + rng.below(79);
+            let source: String = (0..len)
+                .map(|_| alphabet[rng.below(alphabet.len())])
+                .collect();
+            let adapted = QueryFileSource::from_file_text(&source);
+            let a = rng.below(adapted.text.len() + 1);
+            let b = a + rng.below(adapted.text.len() + 1 - a);
+            let spans = adapted.original_spans(a..b).unwrap();
+
+            // Sorted and disjoint by construction; asserted so a refactor cannot silently
+            // drop the ordering the consumer contract documents.
+            assert!(spans.windows(2).all(|w| w[0].end <= w[1].start));
+            // Copied-byte reconstruction: the original span bytes concatenated equal the
+            // requested stripped slice exactly — this fails the moment a gap is swallowed.
+            assert_eq!(
+                reconstructed(&source, &spans),
+                adapted.text.as_bytes()[a..b],
+                "source {source:?} range {a}..{b}"
+            );
+            // The endpoint mapping is only valid when the range crosses no removed run;
+            // the corpus must actually contain such ranges, or this differential would not
+            // exercise the contract at all.
+            if let (Some(start), Some(end)) =
+                (adapted.original_offset(a), adapted.original_offset(b))
+            {
+                if spans.len() > 1
+                    || spans
+                        .first()
+                        .is_some_and(|s| s.end - s.start != end - start)
+                {
+                    widened_across_comments += 1;
+                }
+            }
+        }
+        assert!(
+            widened_across_comments > 0,
+            "the random corpus never crossed a removed run; the discriminator is vacuous"
+        );
     }
 }
