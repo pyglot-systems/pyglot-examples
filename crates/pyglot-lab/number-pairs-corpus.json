@@ -1,0 +1,15 @@
+{
+  "language": "grammars/number-pairs-combined.pyglot",
+  "cases": [
+    {"name": "pair", "input": "fixtures/number-pairs-first.txt", "accepted": true},
+    {"name": "second-pair", "input": "fixtures/number-pairs-second.txt", "accepted": true},
+    {"name": "accepted-boundary", "input": "fixtures/number-pairs-pair.txt", "accepted": true},
+    {
+      "name": "single-number-at-eof",
+      "input": "fixtures/number-pairs-single.txt",
+      "accepted": false,
+      "failure_kind": "early_eof",
+      "span": {"start": 2, "end": 2}
+    }
+  ]
+}

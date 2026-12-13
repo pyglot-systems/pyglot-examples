@@ -110,6 +110,7 @@ The gallery currently includes:
 | --- | --- | --- |
 | [Quickstart](crates/quickstart/README.md) | Shortest complete path: generated scanner and parser from authored text, structural query, `include_str!` language files, lexical identity, located rejections | `cargo run --locked -p quickstart --bin scan_and_parse` |
 | [Grammar lab](crates/pyglot-lab/) | Generic `check`, `scan`, `parse`, structured output, and authored JSON specifications | Commands above |
+| [Combined number-pairs example](crates/pyglot-lab/grammars/number-pairs-combined.pyglot) | One section-marked language file (lexer section, parser rule with authored `@left`/`@right` roles) through the corpus runner and the structural query API: pair acceptance, EOF refusal, role-qualified capture reused across inputs from one preparation, and the captured-pair fold | `cargo run --locked -p pyglot-lab -- corpus crates/pyglot-lab/number-pairs-corpus.json` |
 | [Visual Parser Workbench](crates/pyglot-visualizer/README.md) | Native interactive view of generated canonical ELR pilot, scanner spans, component reductions, and diagnostics | `cargo run --locked -p pyglot-visualizer` |
 | [Custom token source](crates/token-source/README.md) | Parser-only integration when another tool owns tokenization | `cargo run --locked -p token-source` |
 | [Neovim JSON](editors/neovim/README.md) | Generated scanner + ELR parser over authored JSON specs; full-buffer diagnostics | `cargo build --locked -p pyglot-lab && nvim --headless -u NONE -l tests/neovim-json.lua` |

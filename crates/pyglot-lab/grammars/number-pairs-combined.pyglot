@@ -1,0 +1,37 @@
+# Number pairs: one combined language description with both declaration
+# domains of one language — a `lexer` section and a `parser` section — in a
+# single file. Consumers compile it through `pyglot::source_environment::compile`
+# (the recognition-only route the pyglot-lab corpus runner takes), or through
+# `source_environment::compile_with` when they opt in to authored roles; no
+# split `.pyglot`/`.lex` pair and no path overrides. See
+# `number-pairs-corpus.json` and `tests/number_pairs_combined.rs`.
+
+lexer
+# One or more ASCII digits. In a combined source a bare lexer rule emits its
+# own name as the terminal identity, so this produces the terminal `NUMBER`.
+NUMBER = [0-9]+
+# Skip exactly the space class. The skip set is deliberately narrow: fixture
+# inputs carry no trailing newline because an unskippable byte is a lexical
+# failure at that byte, which would mask the EOF boundary this example pins.
+WS = [\x20]+ -> skip
+
+parser
+# A complete input is exactly one pair of numbers.
+axiom Pair
+# `@left` and `@right` are authored role annotations on the pair's two NUMBER
+# children; the parser section shares the grammar-source front end that owns
+# role syntax, so one combined description carries the role authoring directly.
+Pair = @left NUMBER @right NUMBER
+# The capture the role authoring exists for is role-qualified:
+# `(Pair left: (NUMBER) @first)` binds only the `@left` child, which a
+# positional `(NUMBER)` field cannot express because it matches either child.
+# Query role fields resolve against the authored role projection, and the
+# combined front end embeds that projection in the compiled plan for an opt-in
+# build -- `source_environment::compile_with` with
+# `BuildOptions { authored_roles: true, .. }` -- so the query prepares against
+# this one description and captures `12` from `12 34` and `7` from `7 89` from
+# a single preparation. The recognition-only default
+# (`source_environment::compile`, the corpus runner's route) carries no
+# projection and refuses the same query at preparation; that asymmetry is the
+# opt-in contract, and both sides of it are pinned in
+# `tests/number_pairs_combined.rs`.
