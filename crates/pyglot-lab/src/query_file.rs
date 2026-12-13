@@ -392,6 +392,10 @@ pub struct QueryFileAnchor {
 /// * [`tokens`](Self::tokens) and [`diagnostics`](Self::diagnostics) are the editor's own view of
 ///   the file: every span is a byte range of [`QueryFileSource::source()`], so an editor showing
 ///   them needs no further conversion.
+/// * `inline`'s `bracket_facts` are deliberately NOT projected here: they stay in analyzed
+///   coordinates only, and a consumer that wants bracket matching in file bytes must run the same
+///   intersection translation ([`QueryFileSource::original_spans`]) itself rather than show the
+///   analyzed offsets as file offsets.
 ///
 /// Translation is intersection-based ([`QueryFileSource::original_spans`]) and therefore never
 /// widens: a range whose stripped bytes lie on either side of a removed comment becomes two spans

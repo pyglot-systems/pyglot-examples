@@ -9,6 +9,7 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use pyglot_lab::query_editor::MAX_QUERY_BYTES;
 use serde_json::{json, Value};
 use url::Url;
 
@@ -867,121 +868,577 @@ fn persistent_server_handles_multiple_languages_and_live_edits() {
     );
 }
 
-// The proposed `.pgq` registration routes editor filetypes to `pyglot-query`, but that manifest
-// entry carries no authored description yet, so the server must treat `.pgq` buffers as
-// unanalyzed: the document is never stored, nothing is published for it, and symbol/token
-// requests degrade to empty results instead of panicking or guessing. This pins the
-// proposal's "registration only" boundary until a description exists.
+// The shipped manifest registers `pyglot-query` without an authored description, and `.pgq`
+// buffers are analyzed through the file-dialect query projection: `#` comments are stripped only
+// on the way to the strict compiler, so every position the server hands the editor must be a
+// position in the *file*. A single-line comment above code is the easy case that proves nothing:
+// the projection keeps the comment's line ending, so file and analyzed line/column pairs come out
+// equal. The discriminating documents here are the one whose comment holds a parenthesis and
+// swallows a line (`pgq_completion_and_diagnostics_never_reparse_the_stripped_text`) and the
+// oversized query whose reported fragment is truncated at a comment edge
+// (`pgq_size_limit_counts_analyzed_bytes_and_refuses_completion_past_it`); a server publishing
+// analyzed coordinates in either would name a position it can be shown to be wrong about. The
+// remaining documents pin the surface and the refusal policy.
+//
+// No structural schema is associated with query buffers through the server's per-language schema
+// association — the manifest entry has no description to compile — and the two consequences are
+// pinned below as policy, not accident: schema-phase diagnostics are withheld, and kind
+// candidates are limited to the schema-independent category prefixes.
+
+/// One server on the shipped manifest, initialized with utf-16 columns.
+struct QueryServer {
+    child: ChildGuard,
+    stdin: std::process::ChildStdin,
+    messages: Receiver<Value>,
+}
+
+impl QueryServer {
+    fn start() -> Self {
+        let root = workspace_root();
+        let binary =
+            std::env::var("CARGO_BIN_EXE_pyglot-lsp").expect("Cargo provides the LSP binary");
+        let child = Command::new(binary)
+            .args([
+                "--root",
+                root.to_str().unwrap(),
+                "--manifest",
+                "crates/pyglot-lab/languages.json",
+            ])
+            .current_dir(&root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("start local LSP server");
+        let mut child = ChildGuard(child);
+        let messages = output_receiver(child.stdout.take().unwrap());
+        let mut stdin = child.stdin.take().unwrap();
+        send(
+            &mut stdin,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "processId": null,
+                    "rootUri": file_uri(&root),
+                    "capabilities": { "general": { "positionEncodings": ["utf-16"] } }
+                }
+            }),
+        );
+        let initialized = receive_until(&messages, |message| message.get("id") == Some(&json!(1)));
+        assert!(
+            initialized["result"]["capabilities"]["completionProvider"].is_object(),
+            "the server advertises completion, because a refused completion answers with an empty \
+             list rather than with \"not supported\""
+        );
+        send(&mut stdin, notification("initialized", json!({})));
+        Self {
+            child,
+            stdin,
+            messages,
+        }
+    }
+
+    fn open(&mut self, path: &Path, text: &str) -> String {
+        did_open(&mut self.stdin, path, "pyglot-query", text.to_owned())
+    }
+
+    fn change(&mut self, uri: &str, version: i32, text: &str) {
+        did_change(&mut self.stdin, uri, version, text);
+    }
+
+    /// The diagnostics published for `uri` at `version`. The server handles messages in order, so
+    /// waiting on the version also proves this change was the one analyzed.
+    fn published(&mut self, uri: &str, version: i32) -> Value {
+        receive_until(&self.messages, |message| {
+            message["method"] == json!("textDocument/publishDiagnostics")
+                && message["params"]["uri"] == json!(uri)
+                && message["params"]["version"] == json!(version)
+        })["params"]
+            .clone()
+    }
+
+    /// The `result` of response `id`, skipping anything published before it.
+    fn response(&mut self, id: i64) -> Value {
+        receive_until(&self.messages, |message| {
+            message.get("id") == Some(&json!(id))
+        })["result"]
+            .clone()
+    }
+
+    /// Completion items for a file position. Every answer is a list, including a refusal's.
+    fn completions(&mut self, id: i64, uri: &str, position: &Value) -> Vec<Value> {
+        request(
+            &mut self.stdin,
+            id,
+            "textDocument/completion",
+            json!({ "textDocument": { "uri": uri }, "position": position }),
+        );
+        let result = self.response(id);
+        assert_eq!(
+            result["isIncomplete"],
+            json!(false),
+            "the candidate list the projection produced is complete for the cursor it analyzed"
+        );
+        result["items"]
+            .as_array()
+            .expect("completion answers with an item list, never a null result")
+            .clone()
+    }
+
+    /// Drive the session to a clean exit: the server neither panicked nor wedged on the buffers.
+    fn shutdown(mut self) {
+        request(&mut self.stdin, 9999, "shutdown", json!(null));
+        receive_until(&self.messages, |message| {
+            message.get("id") == Some(&json!(9999))
+        });
+        send(&mut self.stdin, notification("exit", json!({})));
+        drop(self.stdin);
+        assert!(
+            self.child.wait().unwrap().success(),
+            "LSP server exited unsuccessfully"
+        );
+    }
+}
+
+/// The byte offset an LSP position names in `text`, counting columns in utf-16 code units the way
+/// this session negotiated. A column inside a surrogate pair, or past the end of its line, names
+/// no byte here: the helper panics instead of clamping, so a wrong server-side column fails the
+/// test rather than quietly matching a different span.
+fn byte_of_position(text: &str, position: &Value) -> usize {
+    let line = position["line"].as_u64().expect("position has a line") as usize;
+    let character = position["character"]
+        .as_u64()
+        .expect("position has a character") as usize;
+    let line_start = text
+        .split_inclusive('\n')
+        .take(line)
+        .map(str::len)
+        .sum::<usize>();
+    let line_text = text[line_start..].split('\n').next().unwrap_or_default();
+    let mut units = 0;
+    for (offset, value) in line_text.char_indices() {
+        if units == character {
+            return line_start + offset;
+        }
+        units += value.len_utf16();
+        assert!(
+            units <= character,
+            "column {character} falls inside `{value}` on line {line}, which is not a position"
+        );
+    }
+    assert!(
+        units >= character,
+        "column {character} is past the end of line {line}"
+    );
+    line_start + line_text.len()
+}
+
+/// The document text an LSP range selects.
+fn text_in_range(text: &str, range: &Value) -> String {
+    text[byte_of_position(text, &range["start"])..byte_of_position(text, &range["end"])].to_owned()
+}
+
+/// Apply a completion edit the way a client does: splice `newText` over the edit's range.
+fn apply_completion(text: &str, item: &Value) -> String {
+    let edit = &item["textEdit"];
+    let start = byte_of_position(text, &edit["range"]["start"]);
+    let end = byte_of_position(text, &edit["range"]["end"]);
+    let mut edited = String::with_capacity(text.len());
+    edited.push_str(&text[..start]);
+    edited.push_str(edit["newText"].as_str().expect("edit carries text"));
+    edited.push_str(&text[end..]);
+    edited
+}
+
+fn temp_buffer(name: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("pyglot-pgq-{name}-{}.pgq", std::process::id()))
+}
+
+/// A comment-bearing `.pgq` document gets its diagnostics at file byte positions, the publish is
+/// refreshed on every change, and the definition-driven features stay empty because a query file
+/// has no grammar symbols.
 #[test]
-fn pgq_buffers_are_routed_but_never_analyzed() {
+fn pgq_diagnostics_are_published_at_file_byte_positions() {
     let _test_guard = LSP_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let root = workspace_root();
-    let binary = std::env::var("CARGO_BIN_EXE_pyglot-lsp").expect("Cargo provides the LSP binary");
-    let child = Command::new(binary)
-        .args([
-            "--root",
-            root.to_str().unwrap(),
-            "--manifest",
-            "crates/pyglot-lab/languages.json",
-        ])
-        .current_dir(&root)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .expect("start local LSP server");
-    let mut child = ChildGuard(child);
-    let messages = output_receiver(child.stdout.take().unwrap());
-    let mut stdin = child.stdin.take().unwrap();
+    let mut server = QueryServer::start();
+    let buffer = temp_buffer("unclosed");
+    let text = "# heading comment\n(A\n";
+    let uri = server.open(&buffer, text);
 
-    send(
-        &mut stdin,
-        json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "processId": null,
-                "rootUri": file_uri(&root),
-                "capabilities": { "general": { "positionEncodings": ["utf-16"] } }
-            }
-        }),
+    let params = server.published(&uri, 1);
+    assert_eq!(
+        params["version"],
+        json!(1),
+        "the publish carries the document version"
     );
-    let initialized = receive_until(&messages, |message| message.get("id") == Some(&json!(1)));
-    assert!(
-        initialized.get("result").is_some(),
-        "the server initializes with the manifest carrying the description-less entry"
+    let diagnostics = params["diagnostics"].as_array().unwrap();
+    assert_eq!(
+        diagnostics.len(),
+        1,
+        "one unclosed pattern: {diagnostics:?}"
     );
-    send(&mut stdin, notification("initialized", json!({})));
-
-    // A `.pgq` buffer in the editor's proposed language. The file need not exist for the
-    // server's path-based classification; it is written anyway so the probe is realistic.
-    let buffer = std::env::temp_dir().join(format!("pyglot-pgq-probe-{}.pgq", std::process::id()));
-    std::fs::write(&buffer, "(component:Member)\n").unwrap();
-    let uri = did_open(
-        &mut stdin,
-        &buffer,
-        "pyglot-query",
-        "(component:Member)\n".to_owned(),
+    let diagnostic = &diagnostics[0];
+    assert_eq!(diagnostic["code"], json!("unclosed_pattern"));
+    assert_eq!(
+        diagnostic["message"],
+        json!("query pattern is not closed (expected a closing delimiter)"),
+        "the expectation the projection states travels in the message"
+    );
+    assert_eq!(
+        diagnostic["severity"],
+        json!(1),
+        "a rejection of the query the compiler would receive is an error"
+    );
+    assert_eq!(diagnostic["source"], json!("Pyglot query file"));
+    // The reported byte is the pattern opener. On the code line, with a single-line comment in
+    // front of it, file and analyzed coordinates happen to agree; the comment-dependent proof is
+    // the multi-line case in `pgq_completion_and_diagnostics_never_reparse_the_stripped_text`.
+    assert_eq!(
+        diagnostic["range"],
+        json!({ "start": position_of(text, "(A", 0), "end": { "line": 1, "character": 1 } }),
+        "the range is the opener's own byte in file coordinates"
+    );
+    assert_eq!(
+        text_in_range(text, &diagnostic["range"]),
+        "(",
+        "the published range selects the query byte it diagnoses"
     );
 
-    // The server processes messages in order, so anything published in response to didOpen
-    // arrives before the answer to a later request. Consume everything up to the symbol
-    // response and assert that nothing targeted the buffer.
+    // A change re-analyzes and republishes. This text is syntactically complete and its only
+    // diagnostic is the empty-schema `unknown_kind`, a schema-phase statement about a grammar no
+    // query buffer is associated with, so the refreshed publish is empty rather than a false claim.
+    server.change(&uri, 2, "(component:Member)\n");
+    let refreshed = server.published(&uri, 2);
+    assert_eq!(
+        refreshed["diagnostics"],
+        json!([]),
+        "schema-phase diagnostics are withheld while no schema is associated"
+    );
+
+    // The query surface adds no definition-driven features: a query file has no grammar symbols,
+    // so an empty answer is honest where a guessed symbol would not be.
     request(
-        &mut stdin,
+        &mut server.stdin,
         30,
         "textDocument/documentSymbol",
-        json!({ "textDocument": {"uri": uri} }),
+        json!({ "textDocument": { "uri": uri } }),
     );
-    let mut seen = Vec::new();
-    loop {
-        let message = messages
-            .recv_timeout(Duration::from_secs(30))
-            .expect("timed out waiting for the documentSymbol response");
-        if message.get("method").and_then(Value::as_str) == Some("textDocument/publishDiagnostics")
-        {
-            assert_ne!(
-                message["params"]["uri"].as_str(),
-                Some(uri.as_str()),
-                "the proposed language must not receive diagnostics until a description exists"
-            );
-        }
-        let is_response = message.get("id") == Some(&json!(30));
-        seen.push(message);
-        if is_response {
-            break;
-        }
-    }
     assert_eq!(
-        seen.last().unwrap()["result"],
+        server.response(30),
         json!([]),
-        "an unanalyzed buffer yields no document symbols"
+        "a query buffer has no grammar symbols to list"
     );
-
     request(
-        &mut stdin,
+        &mut server.stdin,
         31,
         "textDocument/semanticTokens/full",
-        json!({ "textDocument": {"uri": uri} }),
+        json!({ "textDocument": { "uri": uri } }),
     );
-    let tokens = receive_until(&messages, |message| message.get("id") == Some(&json!(31)));
     assert_eq!(
-        tokens["result"],
+        server.response(31),
         json!({ "data": [] }),
-        "an unanalyzed buffer yields no semantic tokens"
+        "semantic tokens are the definition-driven surface and stay empty for a query buffer"
+    );
+    let _ = std::fs::remove_file(&buffer);
+    server.shutdown();
+}
+
+/// Query diagnostics publish columns in the position encoding the client negotiated. The emoji is
+/// one character, two UTF-16 code units and four UTF-8 bytes, so the published width says which
+/// one the server used. The trailing comment on the same line pins that the range was measured
+/// against the file's own bytes rather than re-derived on the comment-free text.
+#[test]
+fn pgq_diagnostics_use_the_negotiated_position_encoding() {
+    let _test_guard = LSP_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut server = QueryServer::start();
+    let buffer = temp_buffer("encoding");
+    let text = "# heading comment\n(A) \u{1f600} # trailing\n";
+    let uri = server.open(&buffer, text);
+
+    let params = server.published(&uri, 1);
+    let diagnostics = params["diagnostics"].as_array().unwrap();
+    assert_eq!(
+        diagnostics.len(),
+        1,
+        "the emoji is the only query token the language rejects: {diagnostics:?}"
+    );
+    assert_eq!(diagnostics[0]["code"], json!("unexpected_token"));
+    let start = position_of(text, "\u{1f600}", 0);
+    assert_eq!(diagnostics[0]["range"]["start"], start);
+    assert_eq!(
+        diagnostics[0]["range"]["end"]["character"],
+        start["character"].as_u64().unwrap() + 2,
+        "two UTF-16 code units wide: a byte column would report four, a character column one"
+    );
+    assert_eq!(
+        text_in_range(text, &diagnostics[0]["range"]),
+        "\u{1f600}",
+        "the published range selects the token it names"
+    );
+    let _ = std::fs::remove_file(&buffer);
+    server.shutdown();
+}
+
+/// Completion in a comment-bearing document edits at file byte positions, so applying an item is
+/// a plain splice of the document the editor holds.
+#[test]
+fn pgq_completion_edits_apply_at_file_byte_positions() {
+    let _test_guard = LSP_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut server = QueryServer::start();
+    let buffer = temp_buffer("complete");
+    let text = "# component:Member, no code above\n(\n";
+    let uri = server.open(&buffer, text);
+    server.published(&uri, 1);
+
+    // The cursor is right after the opener, on the code line, and the replacement is zero-width:
+    // for a single-line comment ahead of it, file and analyzed coordinates agree, so what this
+    // case pins is that the edit is the cursor's own file position and the splice lands on the
+    // code line with the comment bytes untouched.
+    let cursor = json!({ "line": 1, "character": 1 });
+    let items = server.completions(40, &uri, &cursor);
+    let labels = items
+        .iter()
+        .map(|item| item["label"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        labels,
+        vec!["component:", "terminal:"],
+        "with no schema associated only the schema-independent category prefixes are offered; the \
+         comment's `component:Member` contributes nothing because comment bytes are not query text"
+    );
+    for item in &items {
+        let label = item["label"].as_str().unwrap();
+        assert_eq!(
+            item["textEdit"]["range"],
+            json!({ "start": cursor, "end": cursor }),
+            "the replacement is the zero-width file position the cursor is at"
+        );
+        assert_eq!(
+            item["textEdit"]["newText"],
+            json!(label),
+            "the edit inserts the candidate's own spelling"
+        );
+    }
+    assert_eq!(
+        apply_completion(text, &items[0]),
+        "# component:Member, no code above\n(component:\n",
+        "applying the edit splices the document the client holds, with nothing to re-parse"
     );
 
-    // Clean shutdown proves the server neither panicked nor wedged on the unanalyzed buffer.
-    request(&mut stdin, 5, "shutdown", json!(null));
-    receive_until(&messages, |message| message.get("id") == Some(&json!(5)));
-    send(&mut stdin, notification("exit", json!(null)));
-    drop(stdin);
-    let _ = std::fs::remove_file(&buffer);
+    // Inside the comment there is nothing to complete: the comment's own name fragment is not a
+    // completion site, even though the same spelling appears there.
+    let refused = server.completions(41, &uri, &json!({ "line": 0, "character": 2 }));
     assert!(
-        child.wait().unwrap().success(),
-        "LSP server exited unsuccessfully"
+        refused.is_empty(),
+        "a cursor inside a comment refuses to a list with no items: {refused:?}"
     );
+    let _ = std::fs::remove_file(&buffer);
+    server.shutdown();
+}
+
+/// A refusal is an empty list, never an error and never a relocated completion.
+#[test]
+fn pgq_completion_inside_a_comment_is_refused_as_an_empty_list() {
+    let _test_guard = LSP_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut server = QueryServer::start();
+    let buffer = temp_buffer("comment");
+    let text = "#\n(\n";
+    let uri = server.open(&buffer, text);
+    server.published(&uri, 1);
+
+    // The refusal carries an anchor at the comment's boundary, which is advisory context for the
+    // caller and never a completion site: completing at the position beside it would splice a
+    // candidate against comment bytes. So the answer is empty, and the answer is a result rather
+    // than an error because LSP completion has no "nothing to propose" failure.
+    let refused = server.completions(50, &uri, &json!({ "line": 0, "character": 0 }));
+    assert!(
+        refused.is_empty(),
+        "the cursor in the comment's only byte gets no candidates: {refused:?}"
+    );
+
+    // The same document, same request, one line down does answer: the empty list above is this
+    // refusal, not a disabled or broken completion path.
+    let items = server.completions(51, &uri, &json!({ "line": 1, "character": 1 }));
+    assert_eq!(
+        items
+            .iter()
+            .map(|item| item["label"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["component:", "terminal:"],
+        "the code position beside the comment completes"
+    );
+    let _ = std::fs::remove_file(&buffer);
+    server.shutdown();
+}
+
+/// The empty list is the documented answer for malformed and non-query requests too: LSP
+/// completion has no "nothing to propose" failure, and server-internal state must not surface
+/// as a failed request. A never-opened uri and a params object without a position are the two
+/// protocol-reachable shapes of that promise (the non-boundary byte refusal is library-level
+/// only, because the shared position conversion snaps negotiated columns first).
+#[test]
+fn pgq_completion_answers_the_empty_list_for_requests_naming_no_analyzable_position() {
+    let _test_guard = LSP_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut server = QueryServer::start();
+    let buffer = temp_buffer("malformed");
+    let open_uri = server.open(&buffer, "(\n");
+    server.published(&open_uri, 1);
+
+    // A uri the server never opened: not an open query buffer, so the answer is the empty
+    // list — while the same request shape on the open buffer still answers with items.
+    let ghost = file_uri(&temp_buffer("ghost"));
+    let items = server.completions(60, &ghost, &json!({ "line": 0, "character": 1 }));
+    assert!(
+        items.is_empty(),
+        "a never-opened uri gets the empty list, not an error: {items:?}"
+    );
+    let items = server.completions(61, &open_uri, &json!({ "line": 0, "character": 1 }));
+    assert!(
+        !items.is_empty(),
+        "the open buffer's own code position still completes"
+    );
+
+    // Params naming no position at all: still a result with an empty list, never an error
+    // response.
+    request(
+        &mut server.stdin,
+        62,
+        "textDocument/completion",
+        json!({ "textDocument": { "uri": open_uri } }),
+    );
+    let result = server.response(62);
+    assert_eq!(
+        result,
+        json!({ "isIncomplete": false, "items": [] }),
+        "a position-less completion is answered, not rejected"
+    );
+
+    let _ = std::fs::remove_file(&buffer);
+    server.shutdown();
+}
+
+/// Nothing re-analyzes the stripped text as the document: a parenthesis inside a comment is not
+/// query syntax, and the code's positions survive the comment bytes in front of it.
+#[test]
+fn pgq_completion_and_diagnostics_never_reparse_the_stripped_text() {
+    let _test_guard = LSP_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut server = QueryServer::start();
+    let buffer = temp_buffer("stripped");
+    let text = "# (\n(A\n";
+    let uri = server.open(&buffer, text);
+
+    let params = server.published(&uri, 1);
+    let diagnostics = params["diagnostics"].as_array().unwrap();
+    assert_eq!(
+        diagnostics.len(),
+        1,
+        "only the real pattern is unclosed; the commented parenthesis is not query syntax: \
+         {diagnostics:?}"
+    );
+    assert_eq!(
+        text_in_range(text, &diagnostics[0]["range"]),
+        "(",
+        "the one diagnostic points at the code's opener, past the comment bytes"
+    );
+
+    // The analyzed text is "(\n(A\n": its name sits at line 0 column 2, so an analyzed-coordinate
+    // answer would replace a byte on the comment line.
+    let items = server.completions(60, &uri, &position_of(text, "A", 0));
+    assert_eq!(items.len(), 2, "candidates are offered at the code's name");
+    assert_eq!(
+        items[0]["textEdit"]["range"],
+        json!({ "start": position_of(text, "A", 0), "end": { "line": 1, "character": 2 } }),
+        "the replacement covers the whole name fragment in file coordinates"
+    );
+    assert_eq!(
+        apply_completion(text, &items[0]),
+        "# (\n(component:\n",
+        "the splice replaces the typed name, comment bytes untouched"
+    );
+    let _ = std::fs::remove_file(&buffer);
+    server.shutdown();
+}
+
+/// The size bound counts analyzed bytes, not file bytes, and past it the document still publishes
+/// its first-fragment diagnostic while completion answers with nothing.
+#[test]
+fn pgq_size_limit_counts_analyzed_bytes_and_refuses_completion_past_it() {
+    let _test_guard = LSP_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut server = QueryServer::start();
+
+    // One byte of query text past the bound, with a comment immediately after the bound so the
+    // oversized run straddles it. The projection reports the first fragment — the byte where the
+    // problem begins, truncated at the comment edge — and the hull swallowing "\nC)" would name a
+    // range the analyzed text does not contain.
+    let oversized_buffer = temp_buffer("oversized");
+    let oversized = format!("(A{}B# c\nC)", "x".repeat(MAX_QUERY_BYTES - 2));
+    let uri = server.open(&oversized_buffer, &oversized);
+    let params = server.published(&uri, 1);
+    let diagnostics = params["diagnostics"].as_array().unwrap();
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0]["code"], json!("query_too_large"));
+    assert_eq!(
+        diagnostics[0]["message"],
+        json!(format!("query exceeds the {MAX_QUERY_BYTES}-byte limit"))
+    );
+    assert_eq!(
+        text_in_range(&oversized, &diagnostics[0]["range"]),
+        "B",
+        "the first fragment only: the byte just past the analyzed bound"
+    );
+
+    // Past the bound there is no analyzed position to complete at, and inside the comment the
+    // cursor is not a code position: both answer with an empty list on the same live document.
+    for (id, needle, reason) in [
+        (
+            70,
+            "C",
+            "past the analyzed bound there is nothing to complete in",
+        ),
+        (
+            71,
+            "#",
+            "inside a comment the cursor is not a code position",
+        ),
+    ] {
+        let refused = server.completions(id, &uri, &position_of(&oversized, needle, 0));
+        assert!(refused.is_empty(), "{reason}: {refused:?}");
+    }
+
+    // The other direction of the same boundary: this file is larger than the bound in *file* bytes
+    // and stays under it once comments are stripped, so no size refusal is published at all.
+    let control_buffer = temp_buffer("bounded");
+    let control = format!("(A{}# comment\n)", "x".repeat(MAX_QUERY_BYTES - 11));
+    assert!(
+        control.len() > MAX_QUERY_BYTES,
+        "the control file must exceed the bound in file bytes: {}",
+        control.len()
+    );
+    let control_uri = server.open(&control_buffer, &control);
+    assert_eq!(
+        server.published(&control_uri, 1)["diagnostics"],
+        json!([]),
+        "the bound counts analyzed bytes; comment bytes do not push a document over it"
+    );
+
+    for buffer in [oversized_buffer, control_buffer] {
+        let _ = std::fs::remove_file(buffer);
+    }
+    server.shutdown();
 }

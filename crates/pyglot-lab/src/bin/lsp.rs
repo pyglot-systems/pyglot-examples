@@ -2,6 +2,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::LazyLock;
 
 use csharp_modernize::{
     ByteSpan as CSharpByteSpan, CSharpFrontend, CoverageIssue, CoverageIssueKind,
@@ -11,8 +12,10 @@ use csharp_modernize::{
 };
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, RequestId, Response};
 use lsp_types::{
-    Diagnostic, DiagnosticSeverity, Position, PublishDiagnosticsParams, Range, SymbolKind, Uri,
+    CompletionItem, CompletionItemKind, CompletionTextEdit, Diagnostic, DiagnosticSeverity,
+    Position, PublishDiagnosticsParams, Range, SymbolKind, TextEdit, Uri,
 };
+use pyglot::structural::StructuralSchema;
 use pyglot_lab::analysis::{
     AnalysisDiagnostic, ByteSpan, ConfigureReport, DefinitionCache, InspectionReport, StructureNode,
 };
@@ -21,6 +24,11 @@ use pyglot_lab::grammar_symbols::{
     SymbolKind as GrammarSymbolKind,
 };
 use pyglot_lab::highlighting::{apply_highlights, HighlightConfiguration};
+use pyglot_lab::query_editor::{
+    ExpectedCategory, QueryCompletionKind, QueryDiagnostic, QueryDiagnosticKind,
+    QueryDiagnosticPhase, QueryEditor,
+};
+use pyglot_lab::query_file::{QueryFileAnalysis, QueryFileCompletion};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use url::Url;
@@ -52,6 +60,18 @@ const BASE_TOKEN_TYPES: &[&str] = &[
 ];
 
 const CSHARP_LANGUAGE_ID: &str = "csharp";
+
+/// The manifest language whose buffers are query sources in the file dialect (`.pgq`).
+/// Extension routing is manifest-driven; this names the language that owns the two
+/// query-specific features (published diagnostics, completion) rather than a grammar.
+const QUERY_SOURCE: &str = "pyglot-query";
+
+/// The schema of a grammar with no kinds, used only as the analysis placeholder when no
+/// structural schema is associated with query buffers (see `Workspace::query_schema`).
+/// It fabricates nothing: with no kinds the tolerant projection proposes no kind names, and
+/// the only diagnostics it could produce are schema-phase ones, which the publish policy
+/// withholds until a schema is associated.
+static EMPTY_SCHEMA: LazyLock<StructuralSchema> = LazyLock::new(StructuralSchema::default);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PositionEncoding {
@@ -133,10 +153,11 @@ struct LanguageConfig {
     extensions: Vec<String>,
     #[allow(dead_code)]
     filetype: String,
-    /// Authored description sources. A manifest entry may omit them: the proposed `pyglot-query`
-    /// language routes editor filetypes before any grammar/lexer description exists, and the
-    /// server then offers no definition-driven features for those files. The optionality is
-    /// load-bearing for that proposal, not a general license to ship description-less languages.
+    /// Authored description sources. A manifest entry may omit them: the `pyglot-query`
+    /// language routes editor filetypes without a grammar/lexer of its own, and the server
+    /// then offers no definition-driven features for those files — query sources are analyzed
+    /// through the file-dialect query projection instead. The optionality is load-bearing for
+    /// that language, not a general license to ship description-less languages.
     grammar: Option<String>,
     lexer: Option<String>,
     #[allow(dead_code)]
@@ -150,6 +171,9 @@ enum DocumentRole {
     Grammar,
     Lexer,
     Target,
+    /// A source in the query file dialect (`.pgq`): analyzed through the file-mode query
+    /// projection, never through the target-language recognition path.
+    Query,
 }
 
 struct LanguageState {
@@ -179,6 +203,9 @@ struct Workspace {
     semantic_tokens_refresh_supported: bool,
     next_refresh_id: i32,
     languages: HashMap<String, LanguageState>,
+    /// Manifest entries without authored descriptions. Only the query language's extensions
+    /// route to a document role; the others stay unrouted until descriptions exist.
+    routing_only: Vec<LanguageConfig>,
     cache: DefinitionCache,
     csharp_config: Option<CSharpLanguageConfig>,
     csharp_frontend: Option<CSharpFrontend>,
@@ -259,6 +286,7 @@ impl Workspace {
             semantic_tokens_refresh_supported: false,
             next_refresh_id: -1,
             languages: HashMap::new(),
+            routing_only: Vec::new(),
             cache: DefinitionCache::default(),
             csharp_config,
             csharp_frontend,
@@ -269,9 +297,10 @@ impl Workspace {
 
         for config in manifest.languages {
             // Languages without authored descriptions stay out of the definition-driven path:
-            // the proposed query language routes editor filetypes but has no grammar/lexer yet,
-            // so its files receive no analysis until descriptions exist.
+            // the query language routes editor filetypes but has no grammar/lexer of its own,
+            // so its buffers get the file-dialect query analysis, not grammar-driven features.
             let (Some(grammar), Some(lexer)) = (&config.grammar, &config.lexer) else {
+                workspace.routing_only.push(config);
                 continue;
             };
             let grammar_path = std::fs::canonicalize(root.join(grammar))?;
@@ -356,6 +385,24 @@ impl Workspace {
                 return Some((id.clone(), DocumentRole::Target));
             }
         }
+        // The query language has no authored description (a query file dialect needs no
+        // grammar of its own), so it never enters the definition-driven routing above. Its
+        // buffers are analyzed through the file-dialect query projection instead. Any other
+        // description-less manifest entry keeps the proposed-registration boundary: its
+        // extensions are not routed at all until a description exists.
+        for config in &self.routing_only {
+            if config.id != QUERY_SOURCE {
+                continue;
+            }
+            if extension.is_some_and(|extension| {
+                config
+                    .extensions
+                    .iter()
+                    .any(|candidate| candidate == extension)
+            }) {
+                return Some((config.id.clone(), DocumentRole::Query));
+            }
+        }
         None
     }
 
@@ -413,6 +460,7 @@ impl Workspace {
                 self.refresh_semantic_tokens(connection)?;
             }
             DocumentRole::Target => self.analyze_document(&key, connection)?,
+            DocumentRole::Query => self.analyze_query_document(&key, connection)?,
         }
         Ok(())
     }
@@ -615,7 +663,7 @@ impl Workspace {
         let language = match role {
             DocumentRole::Grammar => &self.description_languages.grammar,
             DocumentRole::Lexer => &self.description_languages.lexer,
-            DocumentRole::Target => return None,
+            DocumentRole::Target | DocumentRole::Query => return None,
         };
         (!language.is_empty()).then_some(language.as_str())
     }
@@ -756,6 +804,132 @@ impl Workspace {
         Ok(())
     }
 
+    /// The structural schema a query document is analyzed against, taken through the server's
+    /// existing schema association: a document is analyzed with the structural schema of the
+    /// language it routes to, which is the last-good schema the definition cache prepared for
+    /// that language (`DefinitionCache::structural_schema`, populated from its compiled plan).
+    ///
+    /// No query buffer has an associated schema yet. The manifest's `pyglot-query` entry carries
+    /// no authored description, so nothing ever configures that id and the lookup finds nothing;
+    /// query sources then analyze against the empty schema, and the publish policy withholds
+    /// schema-phase diagnostics while kind candidates stay limited to what is schema-independent.
+    /// Deciding *which* grammar a query file targets (a header, a project setting, the active
+    /// target buffer) is role-aware schema selection and lives outside this server; this method
+    /// is the single place that association grows into.
+    ///
+    /// The schema is cloned out per analysis rather than cached in the workspace so a definition
+    /// edit that replaces the last-good schema shows up in the next query analysis.
+    fn query_schema(&mut self, language: &str) -> Option<StructuralSchema> {
+        self.cache.structural_schema(language).cloned()
+    }
+
+    /// Analyze one query document through the file-dialect query projection and publish the
+    /// diagnostics with their mapped file-byte ranges.
+    ///
+    /// The document text is analyzed exactly as the client holds it: the projection strips the
+    /// file dialect's `#` comments internally and translates every diagnostic span back into
+    /// file bytes, so the published ranges index the *document*, never the stripped text the
+    /// strict compiler receives. That stripped text is handed only to the projection and to the
+    /// compiler behind it; treating it as the document would publish ranges inside comment
+    /// bytes and desynchronize every client-side application of an edit.
+    fn analyze_query_document(
+        &mut self,
+        key: &str,
+        connection: &Connection,
+    ) -> Result<(), Box<dyn Error>> {
+        let Some(language) = self
+            .documents
+            .get(key)
+            .map(|document| document.language.clone())
+        else {
+            return Ok(());
+        };
+        // The schema lookup takes the cache mutably, so the document is read from the map again
+        // afterwards rather than held across it.
+        let schema = self.query_schema(&language);
+        let Some(document) = self.documents.get(key) else {
+            return Ok(());
+        };
+        let analysis =
+            QueryEditor::new(schema.as_ref().unwrap_or(&EMPTY_SCHEMA)).analyze_file(&document.text);
+        let diagnostics = query_lsp_diagnostics(
+            &analysis,
+            &document.text,
+            self.position_encoding,
+            schema.is_some(),
+            connection,
+            &document.uri,
+        );
+        publish_diagnostics(
+            connection,
+            document.uri.clone(),
+            Some(document.version),
+            diagnostics,
+        )
+    }
+
+    /// Answer one `textDocument/completion` for a query buffer through the file-mode projection.
+    ///
+    /// Every refusal becomes an empty completion list — never a protocol error and never a
+    /// relocated completion:
+    ///
+    /// * A cursor inside a comment is refused with its adjacent anchor. That anchor is
+    ///   advisory caller-visible context, never a completion site: completing at the position
+    ///   beside a comment would invent a location the user did not choose and splice a
+    ///   candidate into or against comment bytes, so the anchor is not consulted here.
+    /// * A cursor that is not on a character boundary of the file is refused by the projection.
+    ///   Over the protocol this branch is unreachable: `byte_offset_for_position` snaps every
+    ///   negotiated encoding to a boundary before a byte offset is ever formed, so it guards
+    ///   library-level callers only. Snapping or widening a raw non-boundary offset would
+    ///   splice across bytes the user did not point at.
+    /// * A cursor past the file's end has no analyzed position to complete at. Past the size
+    ///   limit it is the ANALYZED position that runs out: cursors whose analyzed offset is
+    ///   still under the bound complete normally even in a file whose stripped text is over
+    ///   it, because the bound and the cursor live in the same stripped coordinate space.
+    ///
+    /// An empty list is also the answer for any document that is not an open query buffer:
+    /// LSP completion has no "nothing to propose" error, and a server-internal state must not
+    /// surface to the user as a failed request.
+    fn query_completion(&mut self, params: &Value) -> Value {
+        let empty = || json!({ "isIncomplete": false, "items": [] });
+        let Ok(uri) = request_uri(params) else {
+            return empty();
+        };
+        let position = params
+            .get("position")
+            .cloned()
+            .and_then(|value| serde_json::from_value::<Position>(value).ok());
+        // Only open query buffers have a file-dialect projection; any other document, or a
+        // request without a usable position, gets the empty list. The cursor enters the
+        // projection as a file-byte offset converted with the encoding this client negotiated;
+        // the projection validates that coordinate and refuses ones it did not derive, which is
+        // the check that keeps a splice out of the middle of a multi-byte character.
+        let Some((language, cursor, text)) = position.and_then(|position| {
+            let document = self
+                .documents
+                .get(uri.as_str())
+                .filter(|document| document.role == DocumentRole::Query)?;
+            Some((
+                document.language.clone(),
+                byte_offset_for_position(&document.text, position, self.position_encoding),
+                document.text.clone(),
+            ))
+        }) else {
+            return empty();
+        };
+        let schema = self.query_schema(&language);
+        let Ok(completion) = QueryEditor::new(schema.as_ref().unwrap_or(&EMPTY_SCHEMA))
+            .analyze_file(&text)
+            .complete(cursor)
+        else {
+            return empty();
+        };
+        json!({
+            "isIncomplete": false,
+            "items": query_completion_items(&completion, &text, self.position_encoding),
+        })
+    }
+
     fn document_version(&self, uri: &str) -> Option<i32> {
         self.documents.get(uri).map(|document| document.version)
     }
@@ -795,7 +969,7 @@ impl Workspace {
         let symbol_document = match document.role {
             DocumentRole::Grammar => DescriptionDocument::Grammar,
             DocumentRole::Lexer => DescriptionDocument::Lexer,
-            DocumentRole::Target => return None,
+            DocumentRole::Target | DocumentRole::Query => return None,
         };
         let position = serde_json::from_value::<Position>(params.get("position")?.clone()).ok()?;
         let byte = byte_offset_for_position(&document.text, position, self.position_encoding);
@@ -1052,7 +1226,7 @@ impl Workspace {
         let description_document = match document.role {
             DocumentRole::Grammar => Some(DescriptionDocument::Grammar),
             DocumentRole::Lexer => Some(DescriptionDocument::Lexer),
-            DocumentRole::Target => None,
+            DocumentRole::Target | DocumentRole::Query => None,
         };
         if let (Some(description_document), Some(index)) = (
             description_document,
@@ -1311,6 +1485,20 @@ fn run() -> Result<(), Box<dyn Error>> {
         "positionEncoding": position_encoding.name(),
         "textDocumentSync": { "openClose": true, "change": 1 },
         "documentSymbolProvider": true,
+        // Completion covers the query file dialect only (see `Workspace::query_completion`);
+        // the declaration is workspace-wide because LSP capability negotiation has no
+        // per-language granularity, and every other document answers with an empty list.
+        // Candidates carry no snippet placeholders and no client-side re-parsing is implied, so
+        // items are declared plain text inserted exactly as sent: a client-side application is
+        // the projected splice and nothing else. The format/mode pair is 1/1 —
+        // PlainText + AsIs; declaring 2/2 would promise snippet parsing and client-side
+        // indentation adjustment, either of which could rewrite the projected splice.
+        // (LSP 3.17 places both keys under completionItem; the client-side snippetSupport
+        // capability is deliberately not echoed here — it is not a server field.)
+        "completionProvider": {
+            "resolveProvider": false,
+            "completionItem": { "insertTextFormat": 1, "insertTextMode": 1 }
+        },
         "definitionProvider": true,
         "referencesProvider": true,
         "hoverProvider": true,
@@ -1349,7 +1537,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 if connection.handle_shutdown(&request)? {
                     break;
                 }
-                handle_request(&workspace, &connection, request)?;
+                handle_request(&mut workspace, &connection, request)?;
             }
             Message::Response(_) => {}
         }
@@ -1406,7 +1594,7 @@ fn handle_notification(
 }
 
 fn handle_request(
-    workspace: &Workspace,
+    workspace: &mut Workspace,
     connection: &Connection,
     request: Request,
 ) -> Result<(), Box<dyn Error>> {
@@ -1433,6 +1621,9 @@ fn handle_request(
             false,
         )),
         "textDocument/codeAction" => Some(workspace.code_actions(&request.params)),
+        // Routed through the file-dialect projection: every refusal is an empty item list, so
+        // this arm answers for every document and never fails a completion request.
+        "textDocument/completion" => Some(workspace.query_completion(&request.params)),
         "pyglot/csharpStatus" => {
             let uri = request_uri(&request.params)?;
             Some(workspace.csharp_status(uri.as_str()))
@@ -1565,6 +1756,149 @@ fn to_lsp_diagnostic(
         None,
         None,
     ))
+}
+
+/// Convert the file-dialect query diagnostics of one document into LSP diagnostics.
+///
+/// The projected ranges are already file-byte spans of the document: the projection translated
+/// them out of the analyzed text (first fragment for a span that crosses a removed comment,
+/// left anchor for a zero-width point), so this function only converts bytes into the position
+/// encoding the client negotiated. It never re-derives a range, and it never sees the stripped
+/// text the strict compiler received — publishing analyzed offsets would point at comment bytes.
+///
+/// `code` carries the semantic diagnostic kind and `message` the expectation the projection
+/// states, so a client groups by kind and a human reads the expectation without a second
+/// request. The phase needs no separate field: [`QueryDiagnostic::phase`] is a pure function of
+/// the kind, so `code` preserves it and a client can partition syntax from schema. Severity is
+/// `ERROR` throughout because every published diagnostic is a rejection of the query the strict
+/// compiler would receive; the projection offers no severity gradation to preserve.
+///
+/// Two contract facts are deliberately not projected. A diagnostic whose primary is absent
+/// (whole-query schema validation) is reported as a window message rather than pinned to a
+/// guessed position, matching the target-language path. The `related` span is not published as
+/// LSP related information: that structure requires a message the projection does not supply,
+/// and inventing prose for it would put words in the client that no contract owns.
+///
+/// Without an associated structural schema the analysis runs against the empty schema, and the
+/// schema-phase diagnostics it would produce (`unknown_kind`, `schema_validation`) are withheld:
+/// they state that a name does not resolve *in a grammar*, and no grammar is associated, so
+/// publishing them would send the author to fix names in a grammar that does not exist. Once a
+/// schema is associated the filter passes everything, because then those statements are about a
+/// real grammar.
+fn query_lsp_diagnostics(
+    analysis: &QueryFileAnalysis<'_>,
+    text: &str,
+    encoding: PositionEncoding,
+    schema_associated: bool,
+    connection: &Connection,
+    uri: &Uri,
+) -> Vec<Diagnostic> {
+    let mut diagnostics = Vec::new();
+    for diagnostic in &analysis.diagnostics {
+        if !schema_associated && diagnostic.phase() == QueryDiagnosticPhase::Schema {
+            continue;
+        }
+        let Some(primary) = diagnostic.primary else {
+            let _ = log_message(
+                connection,
+                format!("{}: {}", uri.as_str(), query_diagnostic_message(diagnostic)),
+            );
+            continue;
+        };
+        diagnostics.push(Diagnostic::new(
+            range_for_span(text, primary, encoding),
+            Some(DiagnosticSeverity::ERROR),
+            Some(lsp_types::NumberOrString::String(
+                query_diagnostic_code(diagnostic.kind).to_owned(),
+            )),
+            Some("Pyglot query file".into()),
+            query_diagnostic_message(diagnostic),
+            None,
+            None,
+        ));
+    }
+    diagnostics
+}
+
+/// The `code` a client groups by: one stable identifier per projected diagnostic kind, so a new
+/// kind in the projection has to be given one here instead of silently publishing nothing.
+fn query_diagnostic_code(kind: QueryDiagnosticKind) -> &'static str {
+    match kind {
+        QueryDiagnosticKind::UnexpectedToken => "unexpected_token",
+        QueryDiagnosticKind::MissingPattern => "missing_pattern",
+        QueryDiagnosticKind::MissingKind => "missing_kind",
+        QueryDiagnosticKind::MissingCaptureName => "missing_capture_name",
+        QueryDiagnosticKind::ExpectedChildPattern => "expected_child_pattern",
+        QueryDiagnosticKind::UnclosedPattern => "unclosed_pattern",
+        QueryDiagnosticKind::QueryTooLarge => "query_too_large",
+        QueryDiagnosticKind::NestingLimit => "nesting_limit",
+        QueryDiagnosticKind::UnknownKind => "unknown_kind",
+        QueryDiagnosticKind::SchemaValidation => "schema_validation",
+    }
+}
+
+fn query_diagnostic_message(diagnostic: &QueryDiagnostic) -> String {
+    match diagnostic.expected {
+        Some(expected) => format!(
+            "{} (expected {})",
+            diagnostic.message(),
+            expected_category_phrase(expected)
+        ),
+        None => diagnostic.message(),
+    }
+}
+
+/// The expectation stays prose rather than a second code: it names what the language accepts at
+/// the primary span, and the projection states one only where exactly one is sound.
+fn expected_category_phrase(expected: ExpectedCategory) -> &'static str {
+    match expected {
+        ExpectedCategory::OpeningDelimiter => "an opening delimiter",
+        ExpectedCategory::PatternHead => "a pattern head",
+        ExpectedCategory::Component => "a component kind",
+        ExpectedCategory::Terminal => "a terminal kind",
+        ExpectedCategory::CaptureName => "a capture name",
+        ExpectedCategory::ClosingDelimiter => "a closing delimiter",
+    }
+}
+
+/// Map a file-dialect completion to LSP items whose `textEdit` is the projected replacement
+/// range, in file bytes, with the candidate's exact insert spelling as `newText`.
+///
+/// A client-side application is therefore a plain splice: the projection's contract is that the
+/// replacement covers the entire fragment a candidate replaces (letters already typed included),
+/// and applying it re-parses nothing. The range is never re-derived here, and the insert spelling
+/// is used verbatim rather than the label, because an ambiguous kind name inserts its
+/// `component:`/`terminal:` prefix while its label stays the bare name.
+fn query_completion_items(
+    completion: &QueryFileCompletion,
+    text: &str,
+    encoding: PositionEncoding,
+) -> Vec<CompletionItem> {
+    let range = range_for_span(text, completion.replacement, encoding);
+    completion
+        .completion
+        .items
+        .iter()
+        .enumerate()
+        .map(|(rank, item)| CompletionItem {
+            label: item.label.clone(),
+            kind: Some(match item.kind {
+                QueryCompletionKind::CategoryPrefix => CompletionItemKind::FIELD,
+                QueryCompletionKind::ComponentKind => CompletionItemKind::CLASS,
+                QueryCompletionKind::TerminalKind => CompletionItemKind::CONSTANT,
+                QueryCompletionKind::Capture => CompletionItemKind::VARIABLE,
+            }),
+            text_edit: Some(CompletionTextEdit::Edit(TextEdit::new(
+                range,
+                item.insert_text.clone(),
+            ))),
+            // The projection orders candidates by usefulness and LSP sorts lexically by `sortText`,
+            // so the rank goes in as a fixed-width prefix: clients that sort keep the projection's
+            // order, and ties break by label.
+            sort_text: Some(format!("{rank:03}:{}", item.label)),
+            ..Default::default()
+        })
+        .collect()
 }
 
 fn range_for_span(text: &str, span: ByteSpan, encoding: PositionEncoding) -> Range {
