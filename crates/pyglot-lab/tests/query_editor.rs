@@ -120,7 +120,7 @@ fn query_schema_errors_point_at_the_kind_spelling() {
         .structural_schema("json")
         .expect("valid current schema")
         .clone();
-    let editor = QueryEditor::new(&schema);
+    let editor = QueryEditor::new(Some(&schema));
     let source = "(component:Missing)";
     let analysis = editor.analyze(source);
 
@@ -153,7 +153,7 @@ fn schema_completion_replaces_only_the_name_fragment() {
         .structural_schema("json")
         .expect("valid current schema")
         .clone();
-    let editor = QueryEditor::new(&schema);
+    let editor = QueryEditor::new(Some(&schema));
 
     let component_query = "(component:Mem";
     let component = editor
@@ -231,7 +231,7 @@ fn capture_completion_respects_marker_boundaries_and_selected_edit_compiles() {
         .structural_schema("json")
         .expect("valid current schema")
         .clone();
-    let editor = QueryEditor::new(&schema);
+    let editor = QueryEditor::new(Some(&schema));
     let source = "(A (B) @inner (C) @)";
     assert!(compile_query(source).is_err());
 
@@ -321,7 +321,7 @@ fn query_only_facade_has_no_target_parse_input_or_path() {
         .structural_schema("json")
         .expect("valid current schema")
         .clone();
-    let editor = QueryEditor::new(&schema);
+    let editor = QueryEditor::new(Some(&schema));
 
     for query in ["(component:Member)", "(terminal:STRING)"] {
         let analysis = editor.analyze(query);
@@ -632,7 +632,7 @@ fn original_of(file: &QueryFileSource, span: ByteSpan) -> Option<ByteSpan> {
 #[test]
 fn file_dialect_comments_join_the_token_stream_without_widening() {
     let schema = json_schema();
-    let editor = QueryEditor::new(&schema);
+    let editor = QueryEditor::new(Some(&schema));
     let source = "(A)# c\n";
     let analysis = editor.analyze_file(source);
 
@@ -666,7 +666,7 @@ fn file_dialect_comments_join_the_token_stream_without_widening() {
 #[test]
 fn comment_delimiters_are_never_reported_as_delimiters() {
     let schema = json_schema();
-    let editor = QueryEditor::new(&schema);
+    let editor = QueryEditor::new(Some(&schema));
     let source = "()# )(\n";
     let analysis = editor.analyze_file(source);
 
@@ -700,7 +700,7 @@ fn comment_delimiters_are_never_reported_as_delimiters() {
 #[test]
 fn file_and_inline_dialects_disagree_exactly_where_comments_are() {
     let schema = json_schema();
-    let editor = QueryEditor::new(&schema);
+    let editor = QueryEditor::new(Some(&schema));
     for (source, file_valid, inline_valid) in [
         // An inline `#` is an ordinary name character; a file `#` opens a comment to the line end.
         ("(#) ", false, true),
@@ -740,7 +740,7 @@ fn file_and_inline_dialects_disagree_exactly_where_comments_are() {
 #[test]
 fn file_diagnostics_report_original_bytes_and_choose_the_retained_side() {
     let schema = json_schema();
-    let editor = QueryEditor::new(&schema);
+    let editor = QueryEditor::new(Some(&schema));
 
     let source = "(component:Me\r\n# c";
     let analysis = editor.analyze_file(source);
@@ -802,7 +802,7 @@ fn file_diagnostics_report_original_bytes_and_choose_the_retained_side() {
 #[test]
 fn file_completion_refuses_a_cursor_inside_a_comment_and_publishes_its_anchor() {
     let schema = json_schema();
-    let editor = QueryEditor::new(&schema);
+    let editor = QueryEditor::new(Some(&schema));
 
     let analysis = editor.analyze_file("(component:Me\r\n# c");
     assert_eq!(
@@ -847,7 +847,7 @@ fn file_completion_refuses_a_cursor_inside_a_comment_and_publishes_its_anchor() 
 #[test]
 fn clamping_a_comment_cursor_would_rewrite_text_the_user_never_selected() {
     let schema = json_schema();
-    let editor = QueryEditor::new(&schema);
+    let editor = QueryEditor::new(Some(&schema));
     let source = "(Me#c\n";
     let analysis = editor.analyze_file(source);
 
@@ -863,7 +863,7 @@ fn clamping_a_comment_cursor_would_rewrite_text_the_user_never_selected() {
     // What the refused alternative would have done: the anchor's left side is analyzed position 3,
     // which is the end of the name `Me`, so the proposal rewrites that name.
     let clamped =
-        complete_query(analysis.snapshot().text(), 3, &schema).expect("analyzed position");
+        complete_query(analysis.snapshot().text(), 3, Some(&schema)).expect("analyzed position");
     assert_eq!(clamped.context, QueryCompletionContext::KindName(None));
     assert_eq!(
         clamped.replacement,
@@ -882,7 +882,7 @@ fn clamping_a_comment_cursor_would_rewrite_text_the_user_never_selected() {
 #[test]
 fn file_completion_replacement_denotes_the_same_fragment_in_file_bytes() {
     let schema = json_schema();
-    let editor = QueryEditor::new(&schema);
+    let editor = QueryEditor::new(Some(&schema));
 
     // A non-zero-width replacement shifted by an earlier comment: the name fragment is the same
     // bytes in both spaces, and the mapped range stops exactly at the comment that follows.
@@ -986,7 +986,7 @@ fn file_completion_replacement_denotes_the_same_fragment_in_file_bytes() {
 #[test]
 fn the_size_limit_is_measured_on_stripped_bytes_and_reported_in_file_bytes() {
     let schema = json_schema();
-    let editor = QueryEditor::new(&schema);
+    let editor = QueryEditor::new(Some(&schema));
 
     // Five thousand comment lines put the file over the bound while the analyzed query is nowhere
     // near it: the limit is on the text the compiler sees, so this file analyzes completely.
@@ -1038,5 +1038,124 @@ fn the_size_limit_is_measured_on_stripped_bytes_and_reported_in_file_bytes() {
             start: 18_000,
             end: 18_003
         }]
+    );
+}
+
+// The None-vs-Some(empty) discriminator: the owner distinguishes schema ABSENCE (no grammar
+// associated: schema-phase diagnostics are undefined) from schema EMPTINESS (an associated grammar
+// with zero kinds: every kind reference is genuinely unknown in that grammar). A consumer that
+// collapses them by passing an empty schema to simulate absence produces spurious unknown-kind
+// claims about a grammar that does not exist.
+
+#[test]
+fn no_schema_suppresses_schema_phase_diagnostics_entirely() {
+    // Absence: no grammar is associated with the query source.
+    let editor = QueryEditor::new(None);
+    let source = "(component:Member)";
+    let analysis = editor.analyze(source);
+
+    assert!(
+        analysis.strict_syntax_valid,
+        "the query is syntactically valid regardless of schema"
+    );
+    assert!(
+        analysis.schema_valid.is_none(),
+        "schema_valid must be None when no schema is associated"
+    );
+    assert!(
+        !analysis
+            .diagnostics
+            .iter()
+            .any(|d| d.phase() == QueryDiagnosticPhase::Schema),
+        "no schema-phase diagnostics must appear when no schema is associated: {:?}",
+        analysis
+            .diagnostics
+            .iter()
+            .filter(|d| d.phase() == QueryDiagnosticPhase::Schema)
+            .map(|d| (&d.kind, &d.spelling))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn empty_schema_reports_unknown_kinds_as_a_real_grammar() {
+    // Emptiness: an associated grammar with zero kinds — every reference is genuinely unknown.
+    let empty = StructuralSchema::default();
+    let editor = QueryEditor::new(Some(&empty));
+    let source = "(component:Member)";
+    let analysis = editor.analyze(source);
+
+    assert!(
+        analysis.strict_syntax_valid,
+        "the query is syntactically valid regardless of schema content"
+    );
+    assert_eq!(
+        analysis.schema_valid,
+        Some(false),
+        "schema_valid is computed (false: the grammar does not know this kind)"
+    );
+    let unknown = analysis
+        .diagnostics
+        .iter()
+        .find(|d| d.kind == QueryDiagnosticKind::UnknownKind)
+        .expect("unknown-kind diagnostic must fire: the grammar is associated and knows no kinds");
+    assert_eq!(unknown.phase(), QueryDiagnosticPhase::Schema);
+    assert_eq!(
+        unknown.spelling.as_deref(),
+        Some("Member"),
+        "the diagnostic names the unresolvable kind"
+    );
+}
+
+#[test]
+fn no_schema_completion_offers_category_prefixes_but_no_kind_names() {
+    // With no schema, the user still sees category prefixes (component:, terminal:) since those
+    // are query-language syntax, not grammar facts. But no kind names are offered — there is no
+    // grammar to draw them from.
+    let editor = QueryEditor::new(None);
+    let source = "(";
+    let completion = editor.complete(source, source.len()).unwrap();
+    assert!(
+        !completion.items.is_empty(),
+        "category prefixes are schema-independent and still offered"
+    );
+    assert!(
+        completion
+            .items
+            .iter()
+            .all(|item| item.kind == pyglot_lab::query_editor::QueryCompletionKind::CategoryPrefix),
+        "no kind-name items when schema is None: {:?}",
+        completion
+            .items
+            .iter()
+            .map(|i| (&i.label, i.kind))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn empty_schema_completion_offers_no_kind_names_either() {
+    // An empty grammar has no kinds to offer either, so completion behavior matches None.
+    // The observable difference is exclusively in diagnostics, not completion.
+    let empty = StructuralSchema::default();
+    let editor = QueryEditor::new(Some(&empty));
+    let source = "(";
+    let completion = editor.complete(source, source.len()).unwrap();
+    // Category prefixes are still there (language syntax), but no kind names.
+    assert!(
+        !completion.items.is_empty(),
+        "category prefixes are schema-independent and must remain under Some(empty)"
+    );
+    assert!(
+        completion
+            .items
+            .iter()
+            .all(|item| item.kind == pyglot_lab::query_editor::QueryCompletionKind::CategoryPrefix),
+        "empty schema has no kinds to offer: {:?}",
+        completion
+            .items
+            .iter()
+            .map(|i| (&i.label, i.kind))
+            .collect::<Vec<_>>()
     );
 }

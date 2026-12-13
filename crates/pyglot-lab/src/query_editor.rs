@@ -267,24 +267,41 @@ pub struct QueryEditorAnalysis {
 /// to a tree from a different schema. A definition change must therefore produce a fresh
 /// `QueryEditor`: the borrow keeps this one pinned to the snapshot it was built from instead of
 /// silently republishing kinds a newer plan removed.
+///
+/// Schema absence is the owner's semantic decision, not a consumer policy: `None` means no grammar
+/// is associated, so schema-phase diagnostics (unknown-kind, schema-validation) are undefined — not
+/// false — and this facade suppresses them. `Some(empty_schema)` means a grammar is associated and
+/// it has no kinds: every kind reference is genuinely unknown in that grammar, and the diagnostics
+/// fire normally. A consumer must never fabricate an empty schema to simulate absence.
 pub struct QueryEditor<'schema> {
-    schema: &'schema StructuralSchema,
+    schema: Option<&'schema StructuralSchema>,
 }
 
 impl<'schema> QueryEditor<'schema> {
     /// Bind lightweight query feedback to one prepared schema without retaining the parser.
-    pub fn new(schema: &'schema StructuralSchema) -> Self {
+    ///
+    /// Pass `None` when no structural schema is associated with the query source: schema-phase
+    /// diagnostics are then suppressed at the owner (absence means undefined, not false), and
+    /// completion proposes no kind names. Pass `Some(schema)` — including a zero-kind schema —
+    /// when a grammar is associated; even an empty grammar makes kind references genuinely
+    /// unknown.
+    pub fn new(schema: Option<&'schema StructuralSchema>) -> Self {
         Self { schema }
     }
 
     /// Analyze one query snapshot. The recovered projection never supplies input to strict compile.
+    ///
+    /// Schema-phase diagnostics (unknown-kind, schema-validation) are produced only when a schema
+    /// is associated (`Some`). With no schema (`None`), `schema_valid` stays `None` and no
+    /// schema-phase diagnostic is appended: a kind reference against no grammar is undefined, not
+    /// a false claim about a real one.
     pub fn analyze(&self, source: &str) -> QueryEditorAnalysis {
         let (mut analysis, strict_pattern) = analyze_syntax(source);
-        if let Some(pattern) = strict_pattern {
+        if let (Some(schema), Some(pattern)) = (self.schema, strict_pattern) {
             analysis.schema_valid = Some(append_schema_diagnostics(
                 &mut analysis.diagnostics,
                 &analysis.patterns,
-                self.schema,
+                schema,
                 &pattern,
             ));
         }
@@ -1123,10 +1140,14 @@ fn append_schema_diagnostics(
 }
 
 /// Complete names and category prefixes at a byte cursor without constructing a target document.
+///
+/// With no schema (`None`), kind-name candidates are suppressed (no grammar to draw names from)
+/// while category prefixes and capture-name completions stay available — they are schema-independent.
+/// With `Some(schema)`, including a zero-kind schema, kind candidates are drawn from that schema.
 pub fn complete_query(
     source: &str,
     cursor: usize,
-    schema: &StructuralSchema,
+    schema: Option<&StructuralSchema>,
 ) -> Result<QueryCompletion, QueryCompletionError> {
     if cursor > source.len() {
         return Err(QueryCompletionError::CursorOutOfBounds);
@@ -1280,12 +1301,14 @@ fn category_items(prefix: &str) -> Vec<QueryCompletionItem> {
 }
 
 fn kind_items(
-    schema: &StructuralSchema,
+    schema: Option<&StructuralSchema>,
     category: Option<QueryCategory>,
     prefix: &str,
 ) -> Vec<QueryCompletionItem> {
-    let components = schema.components().map(str::to_owned).collect::<Vec<_>>();
-    let terminals = schema.terminals().map(str::to_owned).collect::<Vec<_>>();
+    let components: Vec<String> =
+        schema.map_or_else(Vec::new, |s| s.components().map(str::to_owned).collect());
+    let terminals: Vec<String> =
+        schema.map_or_else(Vec::new, |s| s.terminals().map(str::to_owned).collect());
     let mut items = Vec::new();
     if category.is_none()
         && (prefix.is_empty()

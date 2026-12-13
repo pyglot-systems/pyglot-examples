@@ -408,7 +408,7 @@ pub struct QueryFileAnchor {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueryFileAnalysis<'schema> {
     snapshot: QueryFileSource,
-    schema: &'schema StructuralSchema,
+    schema: Option<&'schema StructuralSchema>,
     inline: QueryEditorAnalysis,
     /// Every token of the file in original-file byte coordinates: the inline projection's tokens
     /// translated run-by-run, and the comment regions inserted as
@@ -571,7 +571,7 @@ impl<'schema> QueryFileAnalysis<'schema> {
     /// the inline analysis of the snapshot's stripped text.
     pub(crate) fn from_parts(
         snapshot: QueryFileSource,
-        schema: &'schema StructuralSchema,
+        schema: Option<&'schema StructuralSchema>,
         inline: QueryEditorAnalysis,
     ) -> Self {
         let tokens = merge_tokens(&snapshot, &inline);
@@ -1604,7 +1604,7 @@ mod tests {
         // two-byte and a four-byte scalar and a delimiter, so removed runs, splits, mid-scalar
         // cursors and split tokens all occur within a few dozen bytes.
         let alphabet = ['a', '\u{1F600}', '\u{03BB}', '#', '\r', '\n', ')'];
-        let editor = QueryEditor::new(json_schema());
+        let editor = QueryEditor::new(Some(json_schema()));
         let mut rng = Lcg(43);
         let mut counters = Counters::default();
         for _ in 0..300 {
@@ -1673,7 +1673,7 @@ mod tests {
             "\r",
             "\u{03BB}",
         ];
-        let editor = QueryEditor::new(json_schema());
+        let editor = QueryEditor::new(Some(json_schema()));
         let mut rng = Lcg(917);
         let mut counters = Counters::default();
         for _ in 0..300 {

@@ -2,7 +2,6 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::LazyLock;
 
 use csharp_modernize::{
     ByteSpan as CSharpByteSpan, CSharpFrontend, CoverageIssue, CoverageIssueKind,
@@ -25,8 +24,7 @@ use pyglot_lab::grammar_symbols::{
 };
 use pyglot_lab::highlighting::{apply_highlights, HighlightConfiguration};
 use pyglot_lab::query_editor::{
-    ExpectedCategory, QueryCompletionKind, QueryDiagnostic, QueryDiagnosticKind,
-    QueryDiagnosticPhase, QueryEditor,
+    ExpectedCategory, QueryCompletionKind, QueryDiagnostic, QueryDiagnosticKind, QueryEditor,
 };
 use pyglot_lab::query_file::{QueryFileAnalysis, QueryFileCompletion};
 use serde::Deserialize;
@@ -65,13 +63,6 @@ const CSHARP_LANGUAGE_ID: &str = "csharp";
 /// Extension routing is manifest-driven; this names the language that owns the two
 /// query-specific features (published diagnostics, completion) rather than a grammar.
 const QUERY_SOURCE: &str = "pyglot-query";
-
-/// The schema of a grammar with no kinds, used only as the analysis placeholder when no
-/// structural schema is associated with query buffers (see `Workspace::query_schema`).
-/// It fabricates nothing: with no kinds the tolerant projection proposes no kind names, and
-/// the only diagnostics it could produce are schema-phase ones, which the publish policy
-/// withholds until a schema is associated.
-static EMPTY_SCHEMA: LazyLock<StructuralSchema> = LazyLock::new(StructuralSchema::default);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PositionEncoding {
@@ -810,12 +801,15 @@ impl Workspace {
     /// that language (`DefinitionCache::structural_schema`, populated from its compiled plan).
     ///
     /// No query buffer has an associated schema yet. The manifest's `pyglot-query` entry carries
-    /// no authored description, so nothing ever configures that id and the lookup finds nothing;
-    /// query sources then analyze against the empty schema, and the publish policy withholds
-    /// schema-phase diagnostics while kind candidates stay limited to what is schema-independent.
-    /// Deciding *which* grammar a query file targets (a header, a project setting, the active
-    /// target buffer) is role-aware schema selection and lives outside this server; this method
-    /// is the single place that association grows into.
+    /// no authored description, so nothing ever configures that id and the lookup returns `None`;
+    /// the owner (`QueryEditor`) suppresses schema-phase diagnostics at absence (undefined, not
+    /// false) and completion proposes no kind names. Deciding *which* grammar a query file targets
+    /// (a header, a project setting, the active target buffer) is role-aware schema selection and
+    /// lives outside this server; this method is the single place that association grows into.
+    /// The existing authored-role machinery (`core/src/roles.rs`, `core/src/grammar_source/roles.rs`)
+    /// is intra-grammar child-position naming, not a cross-language schema reference; the manifest's
+    /// `LanguageConfig` has no target field. Expressing "this query entry validates against language
+    /// X" requires a manifest-side cross-reference (e.g. `schema_target`) that does not exist today.
     ///
     /// The schema is cloned out per analysis rather than cached in the workspace so a definition
     /// edit that replaces the last-good schema shows up in the next query analysis.
@@ -850,13 +844,11 @@ impl Workspace {
         let Some(document) = self.documents.get(key) else {
             return Ok(());
         };
-        let analysis =
-            QueryEditor::new(schema.as_ref().unwrap_or(&EMPTY_SCHEMA)).analyze_file(&document.text);
+        let analysis = QueryEditor::new(schema.as_ref()).analyze_file(&document.text);
         let diagnostics = query_lsp_diagnostics(
             &analysis,
             &document.text,
             self.position_encoding,
-            schema.is_some(),
             connection,
             &document.uri,
         );
@@ -918,7 +910,7 @@ impl Workspace {
             return empty();
         };
         let schema = self.query_schema(&language);
-        let Ok(completion) = QueryEditor::new(schema.as_ref().unwrap_or(&EMPTY_SCHEMA))
+        let Ok(completion) = QueryEditor::new(schema.as_ref())
             .analyze_file(&text)
             .complete(cursor)
         else {
@@ -1779,25 +1771,19 @@ fn to_lsp_diagnostic(
 /// LSP related information: that structure requires a message the projection does not supply,
 /// and inventing prose for it would put words in the client that no contract owns.
 ///
-/// Without an associated structural schema the analysis runs against the empty schema, and the
-/// schema-phase diagnostics it would produce (`unknown_kind`, `schema_validation`) are withheld:
-/// they state that a name does not resolve *in a grammar*, and no grammar is associated, so
-/// publishing them would send the author to fix names in a grammar that does not exist. Once a
-/// schema is associated the filter passes everything, because then those statements are about a
-/// real grammar.
+/// Without an associated structural schema, the owner (`QueryEditor` with `None`) suppresses
+/// schema-phase diagnostics (`unknown_kind`, `schema_validation`) because they state that a name
+/// does not resolve *in a grammar*, and no grammar is associated — the claim is undefined, not
+/// false. The consumer publishes every diagnostic the owner produced: there is no filter here.
 fn query_lsp_diagnostics(
     analysis: &QueryFileAnalysis<'_>,
     text: &str,
     encoding: PositionEncoding,
-    schema_associated: bool,
     connection: &Connection,
     uri: &Uri,
 ) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
     for diagnostic in &analysis.diagnostics {
-        if !schema_associated && diagnostic.phase() == QueryDiagnosticPhase::Schema {
-            continue;
-        }
         let Some(primary) = diagnostic.primary else {
             let _ = log_message(
                 connection,

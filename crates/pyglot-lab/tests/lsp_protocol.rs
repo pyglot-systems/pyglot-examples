@@ -881,9 +881,10 @@ fn persistent_server_handles_multiple_languages_and_live_edits() {
 // remaining documents pin the surface and the refusal policy.
 //
 // No structural schema is associated with query buffers through the server's per-language schema
-// association — the manifest entry has no description to compile — and the two consequences are
-// pinned below as policy, not accident: schema-phase diagnostics are withheld, and kind
-// candidates are limited to the schema-independent category prefixes.
+// association — the manifest entry has no description to compile — so the owner receives `None`
+// and the two consequences are pinned below as policy, not accident: schema-phase diagnostics
+// are suppressed at the owner, and kind candidates are limited to the schema-independent category
+// prefixes.
 
 /// One server on the shipped manifest, initialized with utf-16 columns.
 struct QueryServer {
@@ -1108,15 +1109,15 @@ fn pgq_diagnostics_are_published_at_file_byte_positions() {
         "the published range selects the query byte it diagnoses"
     );
 
-    // A change re-analyzes and republishes. This text is syntactically complete and its only
-    // diagnostic is the empty-schema `unknown_kind`, a schema-phase statement about a grammar no
-    // query buffer is associated with, so the refreshed publish is empty rather than a false claim.
+    // A change re-analyzes and republishes. This text is syntactically complete and would produce
+    // an `unknown_kind` diagnostic only if a grammar were associated; no schema is associated, so
+    // the owner suppresses schema-phase diagnostics and the refreshed publish is empty.
     server.change(&uri, 2, "(component:Member)\n");
     let refreshed = server.published(&uri, 2);
     assert_eq!(
         refreshed["diagnostics"],
         json!([]),
-        "schema-phase diagnostics are withheld while no schema is associated"
+        "schema-phase diagnostics are suppressed at the owner when no schema is associated"
     );
 
     // The query surface adds no definition-driven features: a query file has no grammar symbols,
