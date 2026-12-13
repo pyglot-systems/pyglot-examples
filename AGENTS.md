@@ -106,6 +106,12 @@ every promotion. These rules apply independently of any external workflow config
   what the code already expresses. Keep comments accurate.
 - Prefer simple, maintainable designs. Introduce abstractions,
   dependencies and infrastructure only for justified needs.
+- Architectural improvement belongs at the actual semantic owner: when a
+  needed capability is missing, repair the implementation that owns the
+  data and invariants (in core, where core owns them) rather than adding
+  surrounding wrappers or recomputing semantics in editor or application
+  layers; repeated consumer-side workarounds are evidence the owner's
+  interface is the defect.
 - Keep repositories curated. Remove obsolete implementations,
   redundant files and superseded documentation. Preserve valuable
   knowledge and evidence, not unnecessary artifacts or exact
