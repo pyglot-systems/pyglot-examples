@@ -93,6 +93,9 @@ the development bookmark, followed by a receipt naming the bookmark, the current
 remote revision and the proposed local revision. The user performs every push and
 every promotion. These rules apply independently of any external workflow configuration.
 
+### API composition policy
+
+Compose Pyglot's supported semantic primitives; prefer the native frontend and reusable high-level helpers when they fit, but do not replicate generation, acquisition, artifact validation or structural semantics in applications. Repeated workarounds indicate a core API gap to correct at its owner. Keep genuine independent conformance oracles independent. Maintain runnable examples against explicit compatible revisions, and route application/language-specific policy to this repository rather than core.
 ## Engineering practices
 
 ### Implementation quality
