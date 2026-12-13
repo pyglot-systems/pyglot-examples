@@ -22,3 +22,4 @@ figure	design/visualizer-concept.typ	svg-pdf	visualizer-concept.typ
 figure	design/grammar-navigation-architecture.typ	svg-pdf	grammar-navigation-architecture.typ
 figure	design/observed-derivation.typ	svg-pdf	observed-derivation.typ
 figure	crates/kaleidoscope/tutorial/figures/pyglot-kaleidoscope-pipeline.typ	svg-pdf-png	-
+figure	design/byte-offset-versus-span.typ	svg-pdf	byte-offset-versus-span.typ
