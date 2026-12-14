@@ -1,10 +1,12 @@
 # Number pairs: one combined language description with both declaration
 # domains of one language — a `lexer` section and a `parser` section — in a
-# single file. Consumers compile it through `pyglot::source_environment::compile`
-# (the recognition-only route the pyglot-lab corpus runner takes), or through
-# `source_environment::compile_with` when they opt in to authored roles; no
-# split `.pyglot`/`.lex` pair and no path overrides. See
-# `number-pairs-corpus.json` and `tests/number_pairs_combined.rs`.
+# single file. The ordinary consumer entry is the one-call text product
+# `pyglot::source_environment::TextLanguage::build`, or `TextLanguage::build_with`
+# when the product must carry authored roles; the intermediate handles
+# `source_environment::compile` (the recognition-only route the pyglot-lab corpus
+# runner takes) and `compile_with` stay the explicit-control route. No split
+# `.pyglot`/`.lex` pair and no path overrides. See `number-pairs-corpus.json` and
+# `tests/number_pairs_combined.rs`.
 
 lexer
 # One or more ASCII digits. In a combined source a bare lexer rule emits its
@@ -27,7 +29,8 @@ Pair = @left NUMBER @right NUMBER
 # positional `(NUMBER)` field cannot express because it matches either child.
 # Query role fields resolve against the authored role projection, and the
 # combined front end embeds that projection in the compiled plan for an opt-in
-# build -- `source_environment::compile_with` with
+# build -- `TextLanguage::build_with`, or the handle route
+# `source_environment::compile_with`, each with
 # `BuildOptions { authored_roles: true, .. }` -- so the query prepares against
 # this one description and captures `12` from `12 34` and `7` from `7 89` from
 # a single preparation. The recognition-only default

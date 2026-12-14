@@ -364,6 +364,17 @@ for matched in query(document.tree(), &prepared_query).unwrap() {
 }
 ```
 
+The snippet above builds the two plans from two texts the caller owns
+separately. For a language authored as one section-marked description,
+`TextLanguage::build` is the ordinary entry: it compiles, links and validates both
+sections in one call, and `TextLanguage::build_with` is the variant that can carry the
+authored role projection a role-qualified field such as `left:` resolves against, when
+its `BuildOptions { authored_roles: true, .. }` asks for one. The
+[quickstart's combined-source step](../../crates/quickstart/README.md#one-combined-description-one-call)
+shows that route; the explicit sequence stays the path for a caller who needs the
+lowered `LexicalSpec`, the scanner plan yielded separately from compilation, or a
+parser-only description compiled into a plan driven from a host token source.
+
 `StructuralPlan::compile_query` is a convenience that composes query syntax
 compilation with schema preparation. Keep the plan and prepared query for all
 files using the same grammar; parse each source separately. The query stores

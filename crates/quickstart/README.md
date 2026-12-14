@@ -24,6 +24,10 @@ Every output below is copied from an actual run, and
 [`tests/quickstart_cli.rs`](tests/quickstart_cli.rs) asserts each one exactly, so
 none of it can drift from the implementation.
 
+Steps 1 to 5 assemble two plans from two authored texts. When a language is authored as
+*one* section-marked `.pyglot` description instead, [one call](#one-combined-description-one-call)
+builds the same reusable product.
+
 ## Step 1 — generate a scanner and a parser, then parse
 
 ```text
@@ -186,6 +190,121 @@ limits — so they are not two scanners. Four things are asserted rather than cl
   character no rule admits must produce the same tokens, the same `no_token_cause()`
   and the same stop offset from both plans, with the located span naming the offending
   byte and not the position where skipping stopped.
+
+## One combined description, one call
+
+Everything above authors the lexer and the grammar as two texts and assembles the two
+plans by hand. A language can also be authored as **one** section-marked `.pyglot`
+description — a `lexer` section and a `parser` section, like the lab's
+[number-pairs description](../pyglot-lab/grammars/number-pairs-combined.pyglot) — and
+then the ordinary entry is one call:
+
+```rust
+use pyglot::source_environment::{BuildOptions, TextLanguage};
+use pyglot::structural::{query, StructuralDocument, StructuralPlan};
+
+const SOURCE: &str = "lexer\nNUMBER = [0-9]+ -> NUMBER\nWS = [\\x20]+ -> skip\n\
+    parser\naxiom Pair\nPair = @left NUMBER @right NUMBER\n";
+
+// One call: section structure, linkage, grammar lowering, parser generation and the
+// validated scanner plan. Per input, `recognize` allocates only a `GlobalScanner`.
+let text = TextLanguage::build(SOURCE).expect("combined description builds");
+assert!(text.recognize("12 34").is_ok());
+assert!(
+    text.recognize("12").is_err(),
+    "an unpaired number is not in the language"
+);
+
+// Optional evidence is opt-in: it changes retained records, never the language.
+let evidence = BuildOptions {
+    authored_roles: true,
+    diagnostics: true,
+    ..BuildOptions::default()
+};
+let text = TextLanguage::build_with(SOURCE, evidence).expect("builds with evidence");
+assert!(text.parser().authored_roles().is_some());
+assert!(!text.diagnostic_entries().is_empty());
+
+// Structural work pairs with the product's own plans. The authored field schema is
+// carried by the parser plan, so `left:` resolves with nothing else threaded through.
+let structural = StructuralPlan::new(text.parser());
+let prepared = structural
+    .compile_query("(Pair left: (NUMBER) @first)")
+    .expect("role-qualified query prepares");
+let document =
+    StructuralDocument::parse(&structural, text.scanner_plan(), "12 34").expect("parses");
+let matched = query(document.tree(), &prepared)
+    .expect("query runs")
+    .remove(0);
+assert_eq!(document.text(matched.captures[0].1), Some("12"));
+```
+
+`build` is `compile_with(source, BuildOptions::default())` followed by
+`into_text_language()` — the same executable plan and the same validated scanner plan,
+not a second builder. `build_with` is the call that decides which optional projections
+the product carries: `authored_roles` embeds the grammar's `@name` projection inside the
+parser plan, which is what a role-qualified query such as `left:` resolves against, and
+`diagnostics` retains the per-edge authored diagnostic records. A parser-only
+description has no lexical rules, so no scanner is derivable and `TextLanguage::build`
+refuses it by name; that description is a host-token-source language, reached through
+the handle below.
+
+The multi-step route stays the explicit-control path, and composes the identical
+product:
+
+```rust
+use pyglot::source_environment::{self, BuildOptions, TextLanguage, TextLanguageBuildError};
+use pyglot::structural::{StructuralDocument, StructuralPlan};
+
+const SOURCE: &str = "lexer\nNUMBER = [0-9]+ -> NUMBER\nWS = [\\x20]+ -> skip\n\
+    parser\naxiom Pair\nPair = @left NUMBER @right NUMBER\n";
+
+let evidence = BuildOptions {
+    authored_roles: true,
+    ..BuildOptions::default()
+};
+let linked = source_environment::compile_with(SOURCE, evidence).expect("compiles");
+assert!(
+    linked.lexical_spec().is_some(),
+    "the lexer section lowered a LexicalSpec"
+);
+// The handle yields the scanner plan separately from compilation: `None` when the
+// source has no lexer section, `Err` when valid lexical rules violate the scanner
+// boundary. The product names both refusals too — `TextLanguageBuildError` carries
+// `NoLexerSection` and `ScannerGeneration` — but hands out only the already-validated
+// `&GlobalScannerPlan`, and it refuses a parser-only source outright rather than
+// compiling the plan a host `TokenSource` would drive.
+let scanner = linked
+    .scanner_plan()
+    .expect("has a lexer section")
+    .expect("scanner builds");
+let structural = StructuralPlan::new(linked.parser());
+let document = StructuralDocument::parse(&structural, &scanner, "7 89").expect("parses");
+assert_eq!(document.root_node().kind(), "Pair");
+let text = linked
+    .into_text_language()
+    .expect("the handle still yields the product");
+assert!(text.recognize("7 89").is_ok());
+
+let refusal = TextLanguage::build("parser\naxiom E\nE = \"a\"\n");
+assert!(matches!(
+    refusal,
+    Err(TextLanguageBuildError::NoLexerSection)
+));
+```
+
+Keep the handle when you need what only the handle carries: the lowered `LexicalSpec`,
+the scanner plan yielded separately from compilation, the emitted / declared / external
+terminal linkage evidence, or a parser-only description compiled into a plan you drive
+from your own `TokenSource`. The lab's corpus runner is exactly that consumer, which is
+why the [number-pairs test](../pyglot-lab/tests/number_pairs_combined.rs) compiles
+through the handle while the product route above is the ordinary entry.
+
+Both blocks are executable evidence, not illustration:
+[`tests/combined_description.rs`](tests/combined_description.rs) holds each fence
+verbatim apart from indentation as its own `#[test]`, so the documented construction,
+its named refusals and the role-qualified capture are asserted against the pinned core
+by `cargo test -p quickstart`.
 
 ## What this example deliberately is not
 

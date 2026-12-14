@@ -12,6 +12,8 @@ cargo run --locked -p quickstart --bin scan_and_parse
 
 `accepted {"x": 1}` is the whole first lesson. The [quickstart](crates/quickstart/README.md) continues in four more binaries: a structural query over the same parse, the identical language as authored `.pyglot`/`.lex` files with rejections located by byte span, a lexer that keeps rule identity, emitted terminal, `skip` and dominance visibly separate, and a `LexicalSpec::builder()` construction proven to recognize the authored language token-for-token, alongside the native string rule checked against the streams its pre-native spelling was recorded producing and identical failure classification. Every printed line there is asserted by `cargo test -p quickstart`.
 
+A language authored as one section-marked `.pyglot` description — a `lexer` section and a `parser` section — is built in one call instead: `TextLanguage::build(source)` returns the reusable text product, and `TextLanguage::build_with(source, options)` is the same call when the product must carry the authored role projection or the per-edge diagnostic records. [One combined description, one call](crates/quickstart/README.md#one-combined-description-one-call) shows that entry and the explicit multi-step route it composes.
+
 For a grammar-and-scanner workbench rather than a guided sequence, use the lab:
 
 ```sh
@@ -54,7 +56,7 @@ The package [calculator](crates/calculator/README.md) is a small external consum
 cargo run --locked -p calculator -- "2 + 3 * 4"
 ```
 
-Expected output is `14`. For a progressive integration path, start with [a handwritten token source](crates/token-source/README.md), inspect generated tokens independently with `pyglot-lab scan`, then use the calculator for generated scanner + parser + semantic evaluation. For grammar-only conflict diagnostics, see [convergence](crates/convergence/README.md). The core repository also provides a JSON text-to-value example in its [JSON module](https://github.com/pyglot-systems/pyglot/blob/main/core/src/json.rs) and [stdin example](https://github.com/pyglot-systems/pyglot/blob/main/core/examples/json-parse.rs).
+Expected output is `14`. The ordinary construction entry for a language authored as one combined description is `TextLanguage::build`; the calculator's separate grammar and lexer texts are the explicit-control route, which keeps the lowered `LexicalSpec` in the caller's hands. For a progressive integration path, start with [a handwritten token source](crates/token-source/README.md), inspect generated tokens independently with `pyglot-lab scan`, then use the calculator for generated scanner + parser + semantic evaluation. For grammar-only conflict diagnostics, see [convergence](crates/convergence/README.md). The core repository also provides a JSON text-to-value example in its [JSON module](https://github.com/pyglot-systems/pyglot/blob/main/core/src/json.rs) and [stdin example](https://github.com/pyglot-systems/pyglot/blob/main/core/examples/json-parse.rs).
 
 ## C# subset toolchain
 
