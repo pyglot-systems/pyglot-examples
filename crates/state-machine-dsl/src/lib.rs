@@ -1441,7 +1441,13 @@ mod tests {
         lexical.skip_regex(r"\s+");
         let scanner = pyglot::lex::GlobalScannerPlan::build_default(&lexical.build())
             .expect("scanner for the authored grammar compiles");
-        let structural = pyglot::structural::StructuralPlan::with_authored_roles(&parser);
+        // The structural constructor reads the authored projection out of the very plan
+        // it is handed, so this schema is the one `build_with_roles` prepared from this
+        // grammar snapshot — the retired pairing call delegated here unchanged. The
+        // discrimination this test needs survives: with no projection embedded the same
+        // field read is `Unavailable`, not `Many`, so a silently role-less plan could
+        // not pass for a repeating one.
+        let structural = pyglot::structural::StructuralPlan::new(&parser);
         let document =
             pyglot::structural::StructuralDocument::parse(&structural, &scanner, "{ a b }")
                 .expect("source repeating the annotated role parses");

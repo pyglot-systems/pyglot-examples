@@ -1058,6 +1058,7 @@ pub enum UnsupportedRecipeCategory {
 pub enum GrammarBuildCategory {
     Source,
     Unsupported,
+    GraphValidation,
     Conflict,
     ResourceLimit,
     Internal,
@@ -1227,6 +1228,24 @@ impl RecipeRunError {
             ParserBuildError::Unsupported(error) => Self::GrammarBuild {
                 category: GrammarBuildCategory::Unsupported,
                 message: format!("parser plan could not be built: {error:?}"),
+                span: None,
+                details: None,
+            },
+            // `GraphValidation` is the variant core added for refusals of the
+            // programmatic-graph construction route: an input whose graph shape the
+            // canonical construction refuses to interpret at all. It stays deliberately
+            // distinct from `Conflict`, which reports a valid normalized grammar the
+            // ELR(1) class cannot execute, and from `ResourceLimit`, which reports a
+            // declared budget being saturated. This route builds from authored grammar
+            // text, where core still reports a normalization refusal as `Internal`, so
+            // the arm is unreachable today; it exists so that if the refusal ever
+            // reaches this surface it renders its own typed payload instead of being
+            // classified as an internal malfunction. `code()` keeps mapping it to the
+            // generic `grammar` code until the arm becomes reachable and a consumer
+            // actually needs to tell the two refusals apart.
+            ParserBuildError::GraphValidation(error) => Self::GrammarBuild {
+                category: GrammarBuildCategory::GraphValidation,
+                message: format!("parser plan could not be built: GraphValidation({error:?})"),
                 span: None,
                 details: None,
             },

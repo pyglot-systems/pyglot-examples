@@ -13,8 +13,9 @@
 //! role projection, and the combined front end embeds that projection in the
 //! compiled plan only for a build that opts in —
 //! `source_environment::compile_with` with `BuildOptions { authored_roles:
-//! true, .. }`; the corpus runner itself stays on the recognition-only
-//! `compile` default.
+//! true, .. }`, the intermediate-handle route (the one-call product entry
+//! `TextLanguage::build_with` composes the identical opt-in); the corpus runner
+//! itself stays on the recognition-only `compile` default.
 
 use pyglot::source_environment::{self, BuildOptions};
 use pyglot::structural::{compile_query, query, StructuralDocument, StructuralPlan};
@@ -194,18 +195,25 @@ fn role_qualified_captures_reuse_prepared_artifacts_and_fold_arithmetically() {
     assert!(std::ptr::eq(structural.schema(), second.schema()));
 }
 
-/// The role projection is opt-in, and `compile_with` is the combined route.
-/// The recognition-only default build of this same description compiles and
-/// parses, but its plan carries no projection, so the identical role-qualified
-/// query refuses preparation with `unknown authored role` — the contract of
-/// the default build, not a missing capability. `StructuralPlan::new` picks the
-/// projection up from the plan, so no separate paired type has to be threaded
-/// through for role capture to resolve.
+/// The role projection is opt-in. The ordinary entry for a combined description
+/// is the one-call `TextLanguage::build_with(source, BuildOptions { authored_roles:
+/// true, .. })`; this test deliberately stays on the intermediate handle
+/// `compile_with`, because it pins the handle's own fallible `scanner_plan()`
+/// channel — the text product hands out an already-validated plan and carries no
+/// such refusal to exercise. The recognition-only default build of this same
+/// description compiles and parses, but its plan carries no projection, so the
+/// identical role-qualified query refuses preparation with `unknown authored
+/// role` — the contract of the default build, not a missing capability.
+/// `StructuralPlan::new` picks the projection up from the plan, so no separate
+/// paired type has to be threaded through for role capture to resolve.
 ///
 /// `ParserPlan::build_with_roles` stays the standalone-grammar constructor and
-/// still refuses a combined source, whose bare `lexer`/`parser` headers are not
-/// grammar-source declarations: role authoring over one combined description
-/// travels through the combined front end, not the standalone builder.
+/// still refuses a combined source: the grammar frontend rejects the bare
+/// `lexer`/`parser` headers as a grammar-source syntax error, before roles are
+/// consulted at all (observed at the pinned revision as
+/// `Source(GrammarSourceError { kind: ExpectedEquals, .. })`). Role authoring
+/// over one combined description therefore travels through the combined front
+/// end, not the standalone builder.
 #[test]
 fn authored_role_projection_is_opt_in_for_combined_sources() {
     let recognition_only =
