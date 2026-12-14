@@ -1,0 +1,2 @@
+let threshold = 42;
+let accent = #1a2b3c;	return accent;

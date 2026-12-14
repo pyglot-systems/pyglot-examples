@@ -1,0 +1,34 @@
+{
+  "language": "grammars/mini-script-combined.pyglot",
+  "cases": [
+    {"name": "program", "input": "fixtures/mini-script-program.txt", "accepted": true},
+    {
+      "name": "missing-value",
+      "input": "fixtures/mini-script-missing-value.txt",
+      "accepted": false,
+      "failure_kind": "unexpected_token",
+      "span": {"start": 8, "end": 9}
+    },
+    {
+      "name": "short-color",
+      "input": "fixtures/mini-script-short-color.txt",
+      "accepted": false,
+      "failure_kind": "lexical_failure",
+      "span": {"start": 8, "end": 9}
+    },
+    {
+      "name": "keyword-in-name-slot",
+      "input": "fixtures/mini-script-keyword-name.txt",
+      "accepted": false,
+      "failure_kind": "unexpected_token",
+      "span": {"start": 4, "end": 7}
+    },
+    {
+      "name": "incomplete-return",
+      "input": "fixtures/mini-script-incomplete-return.txt",
+      "accepted": false,
+      "failure_kind": "early_eof",
+      "span": {"start": 8, "end": 8}
+    }
+  ]
+}

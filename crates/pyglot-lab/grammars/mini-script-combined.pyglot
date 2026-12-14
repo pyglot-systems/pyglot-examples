@@ -1,0 +1,60 @@
+# Mini script: the concise authoring surface, end to end in one runnable
+# language description. Every construct below is an ordinary declaration of the
+# existing authored languages — this file adds no new syntax — and the point of
+# the example is that a small language needs no named terminal vocabulary and no
+# split `.pyglot`/`.lex` pair: one file, one call to
+# `pyglot::source_environment::TextLanguage::build` — or `build_with` where the
+# authored role projection is wanted — and the language scans
+# and parses raw text with authored roles. See `tests/mini_script_combined.rs`
+# for the executable witnesses (acceptance, lexical identity, dominance, skip,
+# counted-repetition refusal, located rejection and role-qualified capture), and
+# `mini-script-corpus.json` for the same description driven through the lab
+# corpus runner with no `--lexer` argument.
+
+lexer
+# A generic named group of literal rules: each member is an ordinary lexical rule
+# whose emitted terminal identity is its decoded spelling. `Reserved` is only a
+# name for the collection, addressed collectively in dominance below; there is
+# no built-in keyword category.
+group Reserved "let" "return"
+
+# Members may instead sit one TAB deeper than the header. Punctuation keeps its
+# own rule and terminal identity per symbol, exactly as a group member does.
+group Punctuation
+	"="
+	";"
+
+# Fragments are reusable lexical structure, never scanner competitors, and are
+# referenced by name from an expression.
+fragment DIGIT = [0-9]
+fragment HEX = [0-9a-fA-F]
+
+# A bare lexer rule emits its own name as its terminal identity.
+NAME = [A-Za-z_] [A-Za-z_0-9]*
+NUMBER = DIGIT+
+# A counted repeat bounds exactly one primary: exactly six hex digits, so a
+# five-digit spelling produces no token at all rather than a short colour, and a
+# seventh digit lexes as a separate NAME.
+COLOR = "#" HEX{6}
+
+# Skip is an explicit disposition on its own rule; the skipped class is written
+# with the native whitespace spellings.
+WS = [" " \t \r \n]+ -> skip
+
+# Group-to-rule dominance: every member of `Reserved` wins over `NAME` where the
+# two match the same bytes. `let x` therefore scans as the literal terminal `let`
+# followed by `NAME`, while `letx` stays one `NAME`.
+Reserved > NAME
+
+parser
+# A program is a sequence of statements; whitespace between them is skipped.
+axiom Program
+Program = Statement*
+# Authored roles `@name`, `@value` and `@result` label individual occurrences so
+# a consumer can ask for the bound name without addressing child positions. The
+# quoted literals name the terminals the groups above emit — a spelling alone
+# never invents a producer, so these links are checked against the lexer section.
+Statement = "let" @name NAME "=" @value Value ";" | "return" @result NAME ";"
+# One alternative per value shape; `@value` labels the component, so a query can
+# capture the assigned value as a unit regardless of which shape matched.
+Value = NUMBER | COLOR
