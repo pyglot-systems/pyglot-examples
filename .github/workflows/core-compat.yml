@@ -19,11 +19,11 @@ jobs:
         with:
           path: pyglot-examples
           persist-credentials: false
-      - name: Check out current public core draft
+      - name: Check out current public core main
         uses: actions/checkout@v4
         with:
           repository: pyglot-systems/pyglot
-          ref: draft
+          ref: main
           path: pyglot
           persist-credentials: false
       - name: Install Python
