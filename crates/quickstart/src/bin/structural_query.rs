@@ -15,10 +15,10 @@
 //! authored EBNF occurrence path — and the example language has no comments, so
 //! this file's own `WS` rule is a skip rule whose spans are simply absent here.
 
-use pyglot::lex::GlobalScannerPlan;
-use pyglot::lexer_source;
+use pyglot::lexer::GlobalScannerPlan;
 use pyglot::parser::ParserPlan;
 use pyglot::structural::{query, StructuralDocument, StructuralPlan};
+use pyglot::syntax::lexer as lexer_source;
 
 fn main() {
     let grammar = r#"

@@ -115,18 +115,12 @@ dependencies = [
 [[package]]
 name = "pyglot"
 version = "0.1.0"
-source = "git+https://github.com/pyglot-systems/pyglot?rev=db891b08aa9e1fa27413a3fd6bd830ac7e871b06#db891b08aa9e1fa27413a3fd6bd830ac7e871b06"
+source = "git+https://github.com/pyglot-systems/pyglot?rev=52db0ef68a965be3752a305fe24178bcb7951b75#52db0ef68a965be3752a305fe24178bcb7951b75"
 dependencies = [
- "pyglot-runtime",
  "regex-automata",
  "regex-syntax",
  "thiserror 1.0.69",
 ]
-
-[[package]]
-name = "pyglot-runtime"
-version = "0.1.0"
-source = "git+https://github.com/pyglot-systems/pyglot?rev=db891b08aa9e1fa27413a3fd6bd830ac7e871b06#db891b08aa9e1fa27413a3fd6bd830ac7e871b06"
 
 [[package]]
 name = "quote"

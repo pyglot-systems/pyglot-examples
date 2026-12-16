@@ -210,9 +210,9 @@ class LocalCoreValidationTests(unittest.TestCase):
             return []
         return [json.loads(line) for line in self.log.read_text().splitlines()]
 
-    def test_draft_compatibility_workflow_covers_all_direct_core_consumers(self):
+    def test_main_compatibility_workflow_covers_all_direct_core_consumers(self):
         workflow = (ROOT / ".github" / "workflows" / "core-compat.yml").read_text(encoding="utf-8")
-        self.assertIn("ref: draft", workflow)
+        self.assertIn("ref: main", workflow)
         self.assertIn("  push:", workflow)
         self.assertIn("  pull_request:", workflow)
         self.assertIn("  schedule:", workflow)

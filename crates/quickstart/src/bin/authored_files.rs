@@ -19,9 +19,9 @@
 //! token at byte offsets one apart: the byte-offset contract is pinned by the
 //! asserted stdout, not by prose.
 
-use pyglot::lex::{GlobalScanner, GlobalScannerPlan};
-use pyglot::lexer_source;
+use pyglot::lexer::{GlobalScanner, GlobalScannerPlan};
 use pyglot::parser::{ParseFailure, ParserPlan};
+use pyglot::syntax::lexer as lexer_source;
 
 const GRAMMAR: &str = include_str!("../../language/json-like.pyglot");
 const LEXER: &str = include_str!("../../language/json-like.lex");

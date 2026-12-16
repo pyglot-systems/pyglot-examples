@@ -9,8 +9,8 @@
 //! against the native one across a corpus; these tests keep the discriminating boundaries
 //! executable in the repository afterwards, so a later notation change cannot quietly move one.
 
-use pyglot::lex::spec::LexicalSpec;
-use pyglot::lex::{GlobalScanner, GlobalScannerPlan};
+use pyglot::lexer::spec::LexicalSpec;
+use pyglot::lexer::{GlobalScanner, GlobalScannerPlan};
 use pyglot::pilot::types::{NoTokenCause, TokenSource};
 
 const JSON_LEXER: &str = include_str!("../grammars/json.lex");
@@ -20,7 +20,7 @@ const JSON_LEXER: &str = include_str!("../grammars/json.lex");
 /// offsets into the untouched input, which is what makes an exact-width escape visible and keeps
 /// a multi-byte scalar distinguishable from the bytes that encode it.
 fn scan(lexer: &str, text: &str) -> (Vec<String>, String) {
-    let spec: LexicalSpec = pyglot::lexer_source::parse(lexer).expect("lexer source parses");
+    let spec: LexicalSpec = pyglot::syntax::lexer::parse(lexer).expect("lexer source parses");
     let plan = GlobalScannerPlan::build_default(&spec).expect("scanner plan builds");
     let mut scanner = GlobalScanner::new(text, &plan);
     let mut tokens: Vec<String> = Vec::new();

@@ -37,9 +37,9 @@
 //! routes assign snapshot-local rule ids independently, and only the emitted terminal
 //! stream is a parser-facing contract.
 
-use pyglot::lex::{GlobalScanner, GlobalScannerPlan, LexError, LexicalSpec, RegularExpression};
-use pyglot::lexer_source;
+use pyglot::lexer::{GlobalScanner, GlobalScannerPlan, LexError, LexicalSpec, RegularExpression};
 use pyglot::pilot::types::{NoTokenCause, TokenSource};
+use pyglot::syntax::lexer as lexer_source;
 
 const LEXER: &str = include_str!("../../language/json-like.lex");
 const INPUT: &str = r#"{"x": 1}"#;

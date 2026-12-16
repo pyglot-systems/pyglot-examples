@@ -209,13 +209,13 @@ fn progressive_json_queries_preserve_grouped_captures_spans_and_schema() {
 
 #[test]
 fn cli_orders_nested_members_by_span_without_changing_core_postorder() {
-    use pyglot::lex::GlobalScannerPlan;
+    use pyglot::lexer::GlobalScannerPlan;
     use pyglot::parser::ParserPlan;
     use pyglot::structural::{compile_query, query, StructuralDocument, StructuralPlan};
 
     let source = include_str!("fixtures/nested-members.json");
     let parser = ParserPlan::build(include_str!("../grammars/json.pyglot")).unwrap();
-    let lexer = pyglot::lexer_source::parse(include_str!("../grammars/json.lex")).unwrap();
+    let lexer = pyglot::syntax::lexer::parse(include_str!("../grammars/json.lex")).unwrap();
     let scanner = GlobalScannerPlan::build_default(&lexer).unwrap();
     let structural = StructuralPlan::new(&parser);
     let syntax = compile_query("(component:Member)").unwrap();

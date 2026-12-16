@@ -339,8 +339,8 @@ and query execution. The API code below omits application-specific error
 handling for brevity:
 
 ```rust
-use pyglot::lex::GlobalScannerPlan;
-use pyglot::lexer_source;
+use pyglot::lexer::GlobalScannerPlan;
+use pyglot::syntax::lexer as lexer_source;
 use pyglot::parser::ParserPlan;
 use pyglot::structural::{compile_query, query, StructuralDocument, StructuralPlan};
 

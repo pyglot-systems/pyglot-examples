@@ -168,7 +168,7 @@ def _run_cargo(argv: list[str], *, cwd: Path, env: dict[str, str], timeout: floa
     except OSError as exc:
         raise ValidationError(f"could not start cargo {phase}: {exc}") from exc
     if result.returncode != 0:
-        details = result.stderr.strip() or result.stdout.strip()
+        details = "\n".join(filter(None, (result.stderr.strip(), result.stdout.strip())))
         raise ValidationError(f"cargo {phase} exited {result.returncode}: {details}")
     return result
 

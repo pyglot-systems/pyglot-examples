@@ -11,8 +11,8 @@
 
 #[test]
 fn readme_combined_source_builds_and_captures_through_the_product() {
-    use pyglot::source_environment::{BuildOptions, TextLanguage};
     use pyglot::structural::{query, StructuralDocument, StructuralPlan};
+    use pyglot::syntax::environment::{BuildOptions, TextLanguage};
 
     const SOURCE: &str = "lexer\nNUMBER = [0-9]+ -> NUMBER\nWS = [\\x20]+ -> skip\n\
         parser\naxiom Pair\nPair = @left NUMBER @right NUMBER\n";
@@ -52,8 +52,8 @@ fn readme_combined_source_builds_and_captures_through_the_product() {
 
 #[test]
 fn readme_combined_source_handle_route_keeps_the_explicit_controls() {
-    use pyglot::source_environment::{self, BuildOptions, TextLanguage, TextLanguageBuildError};
     use pyglot::structural::{StructuralDocument, StructuralPlan};
+    use pyglot::syntax::environment::{self, BuildOptions, TextLanguage, TextLanguageBuildError};
 
     const SOURCE: &str = "lexer\nNUMBER = [0-9]+ -> NUMBER\nWS = [\\x20]+ -> skip\n\
         parser\naxiom Pair\nPair = @left NUMBER @right NUMBER\n";
@@ -62,7 +62,7 @@ fn readme_combined_source_handle_route_keeps_the_explicit_controls() {
         authored_roles: true,
         ..BuildOptions::default()
     };
-    let linked = source_environment::compile_with(SOURCE, evidence).expect("compiles");
+    let linked = environment::compile_with(SOURCE, evidence).expect("compiles");
     assert!(
         linked.lexical_spec().is_some(),
         "the lexer section lowered a LexicalSpec"

@@ -4,8 +4,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use pyglot::lex::{GlobalScanner, GlobalScannerPlan, LexicalSpec};
-use pyglot::lexer_source;
+use pyglot::lexer::{GlobalScanner, GlobalScannerPlan, LexicalSpec};
 use pyglot::parser::{
     ParseFailure, ParseFailureKind, ParserBuildError, ParserConflictKind, ParserPlan,
     SourceParseEvent, SourceParseObserver,
@@ -15,6 +14,7 @@ use pyglot::pilot::types::{NoTokenCause, TokenSource};
 use pyglot::structural::{
     compile_query, query, StructuralDocument, StructuralError, StructuralPlan,
 };
+use pyglot::syntax::lexer as lexer_source;
 use pyglot_lab::query_file::QueryFileSource;
 use pyglot_lab::recipe::{self, RecipeRunError};
 use serde_json::{json, Value};

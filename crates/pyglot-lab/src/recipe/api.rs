@@ -14,11 +14,11 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
-use pyglot::lex::GlobalScannerPlan;
-use pyglot::lexer_source;
+use pyglot::lexer::GlobalScannerPlan;
 use pyglot::parser::{ParseFailure, ParseFailureKind, ParserBuildError, ParserPlan};
 use pyglot::pilot::token::TargetSpan;
 use pyglot::structural::{StructuralDocument, StructuralError, StructuralPlan};
+use pyglot::syntax::lexer as lexer_source;
 use serde_json::{json, Value};
 
 use super::checked_edit::SourceSnapshot;

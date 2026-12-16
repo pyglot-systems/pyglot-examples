@@ -18,9 +18,9 @@ use std::fmt;
 use std::io::{self, Read};
 use std::process::ExitCode;
 
-use pyglot::lex::{GlobalScanner, GlobalScannerPlan};
-use pyglot::lexer_source;
+use pyglot::lexer::{GlobalScanner, GlobalScannerPlan};
 use pyglot::parser::{ParseFailure, ParserPlan, SourceParseEvent, SourceParseObserver};
+use pyglot::syntax::lexer as lexer_source;
 
 const GRAMMAR: &str = include_str!("../grammars/calculator.pyglot");
 const LEXER: &str = include_str!("../grammars/tokens.lex");

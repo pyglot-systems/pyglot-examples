@@ -7,8 +7,8 @@ use std::{
 };
 
 use pyglot::{
-    lex::{GlobalScanner, GlobalScannerPlan},
-    lexer_source,
+    lexer::{GlobalScanner, GlobalScannerPlan},
+    syntax::lexer as lexer_source,
     parser::{ParserPlan, SourceParseEvent, SourceParseObserver},
 };
 

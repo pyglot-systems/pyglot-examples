@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use pyglot::{
-    lex::GlobalScannerPlan,
+    lexer::GlobalScannerPlan,
     parser::ParserPlan,
     pilot::token::TargetSpan,
     structural::{
@@ -457,7 +457,7 @@ fn is_budget_failure(error: &QueryError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pyglot::{lex::GlobalScannerPlan, lexer_source, parser::ParserPlan};
+    use pyglot::{lexer::GlobalScannerPlan, parser::ParserPlan, syntax::lexer as lexer_source};
 
     const GROUP_GRAMMAR: &str = "axiom Document\nterminal OPEN\nterminal BASE\nterminal CLOSE\n\nDocument = Node*\nNode = OPEN Node CLOSE | BASE\n";
     const GROUP_LEXER: &str =

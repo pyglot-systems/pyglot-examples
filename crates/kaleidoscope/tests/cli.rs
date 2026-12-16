@@ -33,6 +33,7 @@ fn run_repl(input: &str) -> std::process::Output {
     run_stdin_mode("repl", input)
 }
 
+#[cfg(feature = "llvm")]
 fn run_jit_repl(input: &str) -> std::process::Output {
     run_stdin_mode("jit-repl", input)
 }
@@ -187,7 +188,7 @@ fn compiled_modes_are_explicitly_unavailable_without_llvm_feature() {
         .unwrap()
         .contains("requires the optional 'llvm' feature"));
 
-    let repl = run_jit_repl("2 + 3\n");
+    let repl = run(&["jit-repl"]);
     assert!(!repl.status.success());
     assert!(String::from_utf8(repl.stderr)
         .unwrap()

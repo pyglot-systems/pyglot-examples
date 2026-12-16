@@ -10,14 +10,14 @@ use csharp_mode::{
 };
 use csharp_modernize::{ByteSpan, CSharpFrontend, SyntaxElement, SyntaxNode, TokenClass};
 use eframe::egui;
-use pyglot::lex::{GlobalScanner, GlobalScannerPlan};
-use pyglot::lexer_source;
+use pyglot::lexer::{GlobalScanner, GlobalScannerPlan};
 use pyglot::parser::{
     InspectedLookahead, ParseFailure, ParserInspection, ParserPlan, SourceParseEvent,
     SourceParseObserver,
 };
 use pyglot::pilot::token::TargetSpan;
 use pyglot::pilot::types::{NoTokenCause, TokenSource};
+use pyglot::syntax::lexer as lexer_source;
 use std::collections::VecDeque;
 use std::env;
 use std::fs;

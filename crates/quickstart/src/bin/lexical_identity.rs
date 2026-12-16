@@ -34,8 +34,8 @@
 //! output is a stream of terminal names that any compatible token consumer can
 //! accept.
 
-use pyglot::lex::{GlobalScanner, GlobalScannerPlan};
-use pyglot::lexer_source;
+use pyglot::lexer::{GlobalScanner, GlobalScannerPlan};
+use pyglot::syntax::lexer as lexer_source;
 // `peek`/`bump` come from the token-source interface the scanner implements, so
 // a program that walks tokens itself imports the trait rather than a scanner type.
 use pyglot::pilot::types::TokenSource;

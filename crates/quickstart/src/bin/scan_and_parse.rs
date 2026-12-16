@@ -18,9 +18,9 @@
 //! calculator example uses `parse_observed` instead because it folds values from
 //! reduction events; here there is nothing to fold.
 
-use pyglot::lex::{GlobalScanner, GlobalScannerPlan};
-use pyglot::lexer_source;
+use pyglot::lexer::{GlobalScanner, GlobalScannerPlan};
 use pyglot::parser::ParserPlan;
+use pyglot::syntax::lexer as lexer_source;
 
 fn main() {
     let grammar = r#"

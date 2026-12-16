@@ -1,10 +1,12 @@
 use crate::{build_error, parse_failure, read_file, scanner_plan_with_spec, ToolError};
 use pyglot::{
-    lex::{GlobalScanner, GlobalScannerPlan, LexicalSpec},
+    lexer::{GlobalScanner, GlobalScannerPlan, LexicalSpec},
     parser::{ParserPlan, SourceParseEvent, SourceParseObserver},
     pilot::token::TargetSpan,
     pilot::types::{NoTokenCause, TokenSource},
-    source_environment::{self, CombinedSourceError, CombinedSourceErrorKind},
+    syntax::environment::{
+        self as source_environment, CombinedSourceError, CombinedSourceErrorKind,
+    },
 };
 use serde::Deserialize;
 use serde_json::{json, Value};

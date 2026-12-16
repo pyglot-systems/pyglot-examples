@@ -8,8 +8,7 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use pyglot::lex::{GlobalScanner, GlobalScannerPlan, LexError};
-use pyglot::lexer_source;
+use pyglot::lexer::{GlobalScanner, GlobalScannerPlan, LexError};
 use pyglot::parser::{
     ParseFailure, ParseFailureKind, ParserBuildError, ParserConflictKind, ParserPlan,
     SourceParseEvent, SourceParseObserver, UnsupportedGrammar,
@@ -17,6 +16,7 @@ use pyglot::parser::{
 use pyglot::pilot::token::TargetSpan;
 use pyglot::pilot::types::{NoTokenCause, TokenSource};
 use pyglot::structural::{StructuralPlan, StructuralSchema};
+use pyglot::syntax::lexer as lexer_source;
 use serde::Serialize;
 
 /// Half-open UTF-8 byte range in the exact source string passed to the analysis API.

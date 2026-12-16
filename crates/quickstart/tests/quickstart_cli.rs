@@ -18,9 +18,9 @@
 
 use std::process::Command;
 
-use pyglot::lex::{GlobalScanner, GlobalScannerPlan, LexError};
-use pyglot::lexer_source;
+use pyglot::lexer::{GlobalScanner, GlobalScannerPlan, LexError};
 use pyglot::pilot::types::TokenSource;
+use pyglot::syntax::lexer as lexer_source;
 
 const GRAMMAR_FILE: &str = include_str!("../language/json-like.pyglot");
 const LEXER_FILE: &str = include_str!("../language/json-like.lex");

@@ -1,13 +1,13 @@
 use std::{cell::RefCell, collections::HashMap};
 
 use pyglot::{
-    lex::{GlobalScanner, GlobalScannerPlan},
-    lexer_source,
+    lexer::{GlobalScanner, GlobalScannerPlan},
     parser::{ParseFailure, ParseFailureKind, ParserPlan, SourceParseEvent, SourceParseObserver},
     pilot::{
         token::{TargetSpan, TerminalSymbol},
         types::{NoTokenCause, TokenSource},
     },
+    syntax::lexer as lexer_source,
 };
 
 const GRAMMAR: &str = include_str!("../grammars/target_typed_new.pyglot");

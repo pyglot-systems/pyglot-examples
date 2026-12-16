@@ -12,13 +12,13 @@
 //! bare `(NUMBER)` field matches either child. Preparing it needs the authored
 //! role projection, and the combined front end embeds that projection in the
 //! compiled plan only for a build that opts in —
-//! `source_environment::compile_with` with `BuildOptions { authored_roles:
+//! `environment::compile_with` with `BuildOptions { authored_roles:
 //! true, .. }`, the intermediate-handle route (the one-call product entry
 //! `TextLanguage::build_with` composes the identical opt-in); the corpus runner
 //! itself stays on the recognition-only `compile` default.
 
-use pyglot::source_environment::{self, BuildOptions};
 use pyglot::structural::{compile_query, query, StructuralDocument, StructuralPlan};
+use pyglot::syntax::environment::{self, BuildOptions};
 use std::process::Command;
 
 const COMBINED: &str = include_str!("../grammars/number-pairs-combined.pyglot");
@@ -130,7 +130,7 @@ fn corpus_runner_reports_pair_acceptance_and_the_eof_refusal() {
 /// regenerated the grammar-side preparation its queries were resolved against.
 #[test]
 fn role_qualified_captures_reuse_prepared_artifacts_and_fold_arithmetically() {
-    let language = source_environment::compile_with(COMBINED, authored_roles())
+    let language = environment::compile_with(COMBINED, authored_roles())
         .expect("combined description compiles with authored roles");
     assert!(
         language.parser().authored_roles().is_some(),
@@ -216,8 +216,7 @@ fn role_qualified_captures_reuse_prepared_artifacts_and_fold_arithmetically() {
 /// end, not the standalone builder.
 #[test]
 fn authored_role_projection_is_opt_in_for_combined_sources() {
-    let recognition_only =
-        source_environment::compile(COMBINED).expect("combined description compiles");
+    let recognition_only = environment::compile(COMBINED).expect("combined description compiles");
     assert!(
         recognition_only.parser().authored_roles().is_none(),
         "the default build stays recognition-only"

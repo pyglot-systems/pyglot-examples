@@ -7,7 +7,7 @@ use std::{
     thread::{self, JoinHandle},
 };
 
-use pyglot::{lex::GlobalScannerPlan, lexer_source, parser::ParserPlan};
+use pyglot::{lexer::GlobalScannerPlan, parser::ParserPlan, syntax::lexer as lexer_source};
 
 use crate::structural_query::{
     StructuralQuerySession, StructuralQueryStatus, StructuralQueryViewModel,

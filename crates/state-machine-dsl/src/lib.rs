@@ -18,14 +18,14 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::sync::Arc;
 
-use pyglot::lex::GlobalScannerPlan;
-use pyglot::lexer_source;
+use pyglot::lexer::GlobalScannerPlan;
 use pyglot::parser::{ParseFailureKind, ParserPlan};
 use pyglot::pilot::token::TargetSpan;
 use pyglot::structural::{
     query, FieldOutcome, QueryMatch, StructuralDocument, StructuralError, StructuralNodeView,
     StructuralPlan, StructuralRole,
 };
+use pyglot::syntax::lexer as lexer_source;
 
 const GRAMMAR: &str = include_str!("../grammars/state-machine.pyglot");
 const LEXER: &str = include_str!("../grammars/state-machine.lex");
@@ -1433,13 +1433,13 @@ mod tests {
         );
         let parser = pyglot::parser::ParserPlan::build_with_roles(grammar)
             .expect("grammar with a role inside repetition compiles");
-        let mut lexical = pyglot::lex::LexicalSpec::builder();
+        let mut lexical = pyglot::lexer::LexicalSpec::builder();
         lexical.emit_literal("{", "LBRACE");
         lexical.emit_literal("}", "RBRACE");
         lexical.emit_literal("a", "a");
         lexical.emit_literal("b", "b");
         lexical.skip_regex(r"\s+");
-        let scanner = pyglot::lex::GlobalScannerPlan::build_default(&lexical.build())
+        let scanner = pyglot::lexer::GlobalScannerPlan::build_default(&lexical.build())
             .expect("scanner for the authored grammar compiles");
         // The structural constructor reads the authored projection out of the very plan
         // it is handed, so this schema is the one `build_with_roles` prepared from this

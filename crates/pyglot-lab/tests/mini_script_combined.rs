@@ -20,11 +20,11 @@
 //! authored role projection is wanted, and the lab corpus runner for the
 //! command-line route.
 
-use pyglot::lex::GlobalScanner;
+use pyglot::lexer::GlobalScanner;
 use pyglot::parser::ParseFailureKind;
 use pyglot::pilot::types::TokenSource;
-use pyglot::source_environment::{BuildOptions, TextLanguage};
 use pyglot::structural::{compile_query, query, StructuralDocument, StructuralPlan};
+use pyglot::syntax::environment::{BuildOptions, TextLanguage};
 use std::process::Command;
 
 const MINI_SCRIPT: &str = include_str!("../grammars/mini-script-combined.pyglot");

@@ -10,7 +10,7 @@
 // the snapshot projection and complete version-1 JSON report contract.
 #![allow(dead_code)]
 
-use pyglot::lex::GlobalScannerPlan;
+use pyglot::lexer::GlobalScannerPlan;
 use pyglot::parser::ParserPlan;
 use pyglot_lab::analysis::{
     AnalysisDiagnostic, ByteSpan, DefinitionCache, InspectionReport, StructureNode,

@@ -200,7 +200,7 @@ description — a `lexer` section and a `parser` section, like the lab's
 then the ordinary entry is one call:
 
 ```rust
-use pyglot::source_environment::{BuildOptions, TextLanguage};
+use pyglot::syntax::environment::{BuildOptions, TextLanguage};
 use pyglot::structural::{query, StructuralDocument, StructuralPlan};
 
 const SOURCE: &str = "lexer\nNUMBER = [0-9]+ -> NUMBER\nWS = [\\x20]+ -> skip\n\
@@ -253,7 +253,7 @@ The multi-step route stays the explicit-control path, and composes the identical
 product:
 
 ```rust
-use pyglot::source_environment::{self, BuildOptions, TextLanguage, TextLanguageBuildError};
+use pyglot::syntax::environment::{self as source_environment, BuildOptions, TextLanguage, TextLanguageBuildError};
 use pyglot::structural::{StructuralDocument, StructuralPlan};
 
 const SOURCE: &str = "lexer\nNUMBER = [0-9]+ -> NUMBER\nWS = [\\x20]+ -> skip\n\

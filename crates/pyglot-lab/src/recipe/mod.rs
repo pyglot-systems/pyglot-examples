@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use checked_edit::{CheckedEdit, CheckedEditError, EditSet, SourceSnapshot};
 
-use pyglot::lex::GlobalScannerPlan;
+use pyglot::lexer::GlobalScannerPlan;
 use pyglot::structural::{
     compile_query, query_with_budgets, QueryFailureCause, QueryMatch, StructuralDocument,
     StructuralPlan, StructuralQuery,
@@ -1341,8 +1341,8 @@ mod tests {
         let lexer_source = std::fs::read_to_string("grammars/json.lex").unwrap();
         let parser = pyglot::parser::ParserPlan::build(&grammar_source).unwrap();
         let structural = super::StructuralPlan::new(&parser);
-        let scanner = pyglot::lex::GlobalScannerPlan::build_default(
-            &pyglot::lexer_source::parse(&lexer_source).unwrap(),
+        let scanner = pyglot::lexer::GlobalScannerPlan::build_default(
+            &pyglot::syntax::lexer::parse(&lexer_source).unwrap(),
         )
         .unwrap();
         let document =
@@ -1393,8 +1393,8 @@ mod tests {
         let lexer_source = std::fs::read_to_string("grammars/json.lex").unwrap();
         let parser = pyglot::parser::ParserPlan::build(&grammar_source).unwrap();
         let structural = super::StructuralPlan::new(&parser);
-        let scanner = pyglot::lex::GlobalScannerPlan::build_default(
-            &pyglot::lexer_source::parse(&lexer_source).unwrap(),
+        let scanner = pyglot::lexer::GlobalScannerPlan::build_default(
+            &pyglot::syntax::lexer::parse(&lexer_source).unwrap(),
         )
         .unwrap();
         let recipe_bytes = std::fs::read("tests/recipe-fixtures/rename-key.recipe.json").unwrap();
